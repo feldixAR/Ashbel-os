@@ -240,3 +240,80 @@ def test_conversation_provider_timeout_uses_valid_secondary_model(monkeypatch):
     assert [call.args[0].model_id for call in provider.call_args_list] == [
         "claude-sonnet-4-6", "claude-haiku-4-5-20251001",
     ]
+
+
+def test_owner_dialogue_keeps_clarification_and_older_turn_after_retry(webhook, monkeypatch):
+    from copy import deepcopy
+    from api.middleware import _error
+    from api.routes import owner_chat
+
+    client, headers, state = webhook
+    monkeypatch.setenv("ASHBEL_TELEGRAM_CEO_CHAT_ENABLED", "true")
+    state.update(last_request="השווה שתי חלופות", last_answer="החלופה השנייה תלויה במדידה.")
+    seen = []
+
+    def respond(text, memory):
+        seen.append(deepcopy(memory["turns"]))
+        if text == "ואם נחכה?":
+            return _error("לאיזו חלופה התכוונת?", 422)
+        return ok({"intent": "business_answer", "message": "המדידה היא התנאי הבא."})
+
+    monkeypatch.setattr(owner_chat, "respond", respond)
+    telegram_owner.reply.side_effect = [None, 100, 101]
+    payload = message("ואם נחכה?", 4)
+    assert client.post(telegram_owner.WEBHOOK_PATH, json=payload, headers=headers).status_code == 503
+    assert "turns" not in state
+    client.post(telegram_owner.WEBHOOK_PATH, json=payload, headers=headers)
+    client.post(telegram_owner.WEBHOOK_PATH, json=message("לשנייה", 5), headers=headers)
+    assert seen[0] == seen[1]
+    assert seen[2] == [seen[0][0], {"user": "ואם נחכה?", "assistant": "לאיזו חלופה התכוונת?"}]
+
+
+def test_owner_compares_live_tool_results_and_exposes_a_failed_check(webhook, monkeypatch):
+    import json
+
+    from api.routes import owner_chat
+    from routing.model_router import model_router
+
+    client, headers, state = webhook
+    state["turns"] = [{"user": "יש לי שעה פנויה", "assistant": "נתעדף לפי מה שיכול להזיז עסקה."}]
+    monkeypatch.setenv("ASHBEL_TELEGRAM_CEO_CHAT_ENABLED", "true")
+    monkeypatch.setenv("ASHBEL_CRM_WRITEBACK_SOURCE", "owner_internal")
+    monkeypatch.setattr(owner_chat.runtime, "enabled", lambda: True)
+    rows = [
+        {"subject": name, "kind": "customer", "disposition": "actionable", "blocked_reasons": [],
+         "status": status, "action": "לברר את החסם", "due_date": None}
+        for name, status in [("מעוז", "ממתין לבחירת פרופיל"), ("מנדל", "אפשר לבדוק פתחים")]
+    ]
+    monkeypatch.setattr(owner_chat, "load_business_context", lambda: {
+        "health": "read_ok", "actions": rows, "decisions": [], "capacity_state": "confirmed",
+    })
+    review = Mock(side_effect=[{"intent": "business_review", "event_id": "review-1"}, None])
+    monkeypatch.setattr(owner_chat, "_review", review)
+    monkeypatch.setattr(owner_chat.runtime, "get_event", lambda event: {
+        "output": {"departments": {"engineering": {"summary": "נדרשת בחירת פרופיל", "status": "missing_data"}}},
+    })
+    writeback = Mock(side_effect=AssertionError("Unexpected writeback"))
+    monkeypatch.setattr(owner_chat, "_record_owner_update", writeback)
+
+    def provider(model, system, prompt, *_args, **_kwargs):
+        context = json.loads(prompt)
+        assert "שעה פנויה" in context["recent_turns"][0]["user"]
+        results = context["tool_results"]
+        if results is None:
+            return json.dumps({"intent": "investigate", "steps": [
+                {"intent": "project", "subject": "מעוז", "departments": ["engineering", "auditor"]},
+                {"intent": "project", "subject": "מנדל"},
+            ]})
+        assert "ממתין לבחירת פרופיל" in results[0]["detail"]
+        assert results[0]["findings"]["engineering"]["status"] == "missing_data"
+        assert results[1]["status"] == "unverified"
+        return json.dumps({"intent": "answer", "answer": "במעוז בחירת הפרופיל היא התנאי. מצב מנדל טרם אומת."})
+
+    monkeypatch.setattr(model_router, "call_model", provider)
+    response = client.post(telegram_owner.WEBHOOK_PATH,
+                           json=message("בצע השוואה: איפה השעה הזאת תשבור את צוואר הבקבוק?"), headers=headers)
+    assert response.status_code == 200
+    assert review.call_args_list[0].kwargs["roles"] == ("engineering",)
+    assert "מצב מנדל טרם אומת" in telegram_owner.reply.call_args.args[2]
+    writeback.assert_not_called()

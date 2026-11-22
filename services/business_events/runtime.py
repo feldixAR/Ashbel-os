@@ -166,12 +166,16 @@ def process_event(event_id, context=None, clock=None):
             _finish(event_id, token, status='blocked', last_error_code='business_source_unavailable',
                     attempts=max(0, event['attempts'] - 1), next_attempt_at=(clock + dt.timedelta(minutes=15)).isoformat())
             return {'id': event_id, 'status': 'blocked', 'reason': 'business_source_unavailable'}
-        from services.business_events.departments import ROLES, register_department_experts, roles_for
+        from services.business_events.departments import ROLES, register_department_experts, review_roles, roles_for
         register_department_experts()
         trace_id = new_uuid()
         event_scope = event['facts'].get('review_scope')
-        departments = {role: _run_role(role, event, context, trace_id)
-                       for role in roles_for(event['event_type'], event_scope)}
+        selected_roles = roles_for(event['event_type'], event_scope)
+        if (event['event_type'] == 'source.snapshot'
+                and event_scope in {'portfolio', 'deal', 'deal_priorities'}
+                and 'review_roles' in event['facts']):
+            selected_roles = review_roles(event_scope, event['facts']['review_roles'])
+        departments = {role: _run_role(role, event, context, trace_id) for role in selected_roles}
         from services.integrations.business_source import context_plan
         plan = context_plan(context)
         top = plan['priority_items'][0] if plan['priority_items'] else None

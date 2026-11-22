@@ -50,6 +50,13 @@ def roles_for(event_type, review_scope=None):
     return [role for role in ROLES[:-1] if role in roles]
 
 
+def review_roles(scope, requested):
+    required = {"pmo", "knowledge"}
+    if scope in {"deal", "deal_priorities"}:
+        required.add("sales")
+    return [role for role in ROLES[:-1] if role in required or role in requested]
+
+
 def supplier_prices(event):
     if event['event_type'] != 'supplier.updated':
         return {}

@@ -213,7 +213,7 @@ def _review_intent(words):
     return None
 
 
-def _business_review(runtime, source, context, item, review, source_ref, *, areas=()):
+def _business_review(runtime, source, context, item, review, source_ref, *, areas=(), roles=None):
     snapshot = context["snapshot_sha256"]
     subject = item["subject"] if item else None
     now = runtime.now()
@@ -224,13 +224,16 @@ def _business_review(runtime, source, context, item, review, source_ref, *, area
         key = hashlib.sha256(f"{source_ref}\n{key}".encode()).hexdigest()
     if areas:
         key = hashlib.sha256(f"{key}\n{areas}".encode()).hexdigest()
+    if roles is not None:
+        key = hashlib.sha256(f"{key}\n{roles}".encode()).hexdigest()
     receipt = runtime.ingest_event({
         "source": source, "source_event_id": f"chat-review-{key}",
         "source_ref": source_ref, "event_type": "source.snapshot",
         "occurred_at": now.isoformat(),
         "facts": {"review_scope": scope, "work_item_subject": subject,
                   "snapshot_sha256": snapshot, "external_contact_authorized": False,
-                  **({"areas": list(areas)} if areas else {})},
+                  **({"areas": list(areas)} if areas else {}),
+                  **({"review_roles": list(roles)} if roles is not None else {})},
     })
     event_id = receipt["id"]
     runtime.process_event(event_id, context=context)

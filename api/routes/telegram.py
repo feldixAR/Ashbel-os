@@ -141,6 +141,8 @@ def telegram_owner_webhook():
         try:
             ceo_enabled = os.getenv("ASHBEL_TELEGRAM_CEO_CHAT_ENABLED") == "true"
             if ceo_enabled:
+                if "turns" not in state and state.get("last_request") and state.get("last_answer"):
+                    state["turns"] = [{"user": state["last_request"], "assistant": state["last_answer"]}]
                 from api.routes.owner_chat import respond
                 response, status = respond(text, {**state, "delivery_id": f"telegram-owner-{owner}-{message_id}"})
             else:
@@ -174,6 +176,10 @@ def telegram_owner_webhook():
             reply_text = result["error"]
             if status == 422 and not ceo_enabled:
                 state["pending_message"] = text if len(text) > 80 else state.get("pending_message", text)
+
+        if ceo_enabled and (status == 422 or (status == 200 and trace.get("intent") != "business_conversation_fallback")):
+            recent = state.get("turns", [])[-5:]
+            state["turns"] = recent + [{"user": text[:1800], "assistant": reply_text[:1600]}]
 
     reply_id = telegram_owner.reply(owner, message_id, reply_text)
     if not reply_id:
