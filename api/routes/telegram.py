@@ -186,8 +186,9 @@ def telegram_owner_webhook():
         return _error("Telegram did not confirm delivery", 503)
     state["last_message_id"] = message_id
     MemoryStore.write(namespace, key, state, updated_by="telegram")
-    log.log(logging.INFO if log.isEnabledFor(logging.INFO) else logging.WARNING, "Telegram owner replied message_id=%s event_id=%s intent=%s queue=%s crm_readback=%s",
-             reply_id, trace.get("event_id"), trace.get("intent"), trace.get("queue_route"), bool(trace.get("crm_cell")))
+    log.log(logging.INFO if log.isEnabledFor(logging.INFO) else logging.WARNING, "Telegram owner replied message_id=%s event_id=%s intent=%s queue=%s crm_readback=%s engine_status=%s",
+             reply_id, trace.get("event_id"), trace.get("intent"), trace.get("queue_route"),
+             bool(trace.get("crm_cell")), status if text and not text.startswith("/") else None)
     return ok({"status": "replied"})
 
 

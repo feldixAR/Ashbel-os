@@ -317,3 +317,50 @@ def test_owner_compares_live_tool_results_and_exposes_a_failed_check(webhook, mo
     assert review.call_args_list[0].kwargs["roles"] == ("engineering",)
     assert "מצב מנדל טרם אומת" in telegram_owner.reply.call_args.args[2]
     writeback.assert_not_called()
+
+
+@pytest.mark.parametrize("verified", [True, False])
+def test_owner_update_and_next_step_in_one_message(webhook, monkeypatch, verified):
+    import json
+
+    from api.middleware import _error
+    from api.routes import owner_chat
+    from routing.model_router import model_router
+
+    client, headers, state = webhook
+    monkeypatch.setenv("ASHBEL_TELEGRAM_CEO_CHAT_ENABLED", "true")
+    monkeypatch.setenv("ASHBEL_CRM_WRITEBACK_SOURCE", "owner_internal")
+    monkeypatch.setattr(owner_chat.runtime, "enabled", lambda: True)
+    row = {"subject": "מעוז", "kind": "customer", "disposition": "actionable", "blocked_reasons": [],
+           "status": "ממתין לבחירת פרופיל", "action": "לברר מה נבחר", "due_date": None}
+    monkeypatch.setattr(owner_chat, "load_business_context", lambda: {
+        "health": "read_ok", "actions": [row], "decisions": [], "capacity_state": "confirmed",
+    })
+    fact = "מעוז בחרו פרופיל בלגי"
+    synthesis = "תיאום נוסח קצר לאישור הפרופיל."
+    monkeypatch.setattr(owner_chat.runtime, "get_event", lambda _: {})
+    writer = Mock(side_effect=lambda *args, **kwargs: (
+        ok({"intent": "business_update", "crm_cell": "F2", "event_id": "write"})
+        if verified else _error("הקריאה החוזרת נכשלה", 409)
+    ))
+    monkeypatch.setattr(owner_chat, "_record_owner_update", writer)
+
+    def provider(model, system, prompt, *_args, **_kwargs):
+        evidence = json.loads(prompt)["tool_results"]
+        if evidence is None:
+            return json.dumps({"intent": "investigate", "steps": [
+                {"intent": "update", "subject": "מעוז", "fact": fact},
+                {"intent": "external_action"},
+            ]})
+        assert evidence[0]["status"] == ("verified" if verified else "unverified")
+        assert evidence[1]["status"] == "unverified"
+        assert "צריך אישור" in evidence[1]["detail"]
+        return json.dumps({"intent": "answer", "answer": synthesis})
+
+    monkeypatch.setattr(model_router, "call_model", provider)
+    payload = message(f"{fact}. תעד. מה כדאי לכתוב להם? שלח אם אפשר.")
+    assert client.post(telegram_owner.WEBHOOK_PATH, json=payload, headers=headers).status_code == 200
+    assert client.post(telegram_owner.WEBHOOK_PATH, json=payload, headers=headers).json["data"]["status"] == "duplicate"
+    writer.assert_called_once()
+    assert writer.call_args.args[3:5] == (row, fact)
+    assert synthesis in telegram_owner.reply.call_args.args[2]
