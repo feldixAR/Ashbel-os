@@ -18,7 +18,7 @@ from services.integrations.business_source import context_plan, load_business_co
 log = logging.getLogger(__name__)
 SOURCE_REF = "ashbelos:owner-telegram"
 _QUEUE_TOOLS = {"tasks", "all_tasks", "more", "calls", "all_calls", "deals"}
-_ACTION_TOOLS = _QUEUE_TOOLS | {"contact_cards", "prospecting", "project", "changes", "update", "external_action"}
+_ACTION_TOOLS = _QUEUE_TOOLS | {"contact_cards", "call_brief", "prospecting", "project", "changes", "update", "external_action"}
 _RESPONSE_TOOLS = {"answer", "research", "draft", "revision"}
 _INVESTIGATION_TOOLS = {"project", "changes", "prospecting", "tasks", "deals", "calls", "update", "external_action"}
 
@@ -189,13 +189,13 @@ def _model_answer(message, state, context, candidates, item, *, tool_results=Non
                     if re.search(r"₪|אומדן|מתקין|חשמל|שלט", line)]
         links.update(link.rstrip(".,;)") for link in _URL.findall(raw.get("source_reference", "")))
         evidence.append({**{k: row.get(k) for k in ("subject", "action", "status", "owner", "due_date", "disposition")},
-                         "history_start": history[:350], "history_end": history[-600:],
-                         "relevant_evidence": "\n".join(relevant[-3:])[-920:], "row": raw.get("range")})
+                         "history_end": history[-(600 if row is item else 250):],
+                         "relevant_evidence": "\n".join(relevant[-2:])[-(920 if row is item else 380):], "row": raw.get("range")})
     prompt = json.dumps({"message": message, "focus": item["subject"] if item else None,
-                         "recent_turns": state.get("turns", []),
+                         "recent_turns": state.get("turns", [])[-4:],
                          "tool_results": tool_results,
                          "previous_request": state.get("last_request", ""),
-                         "last_answer": state.get("last_answer", ""),
+                         "last_answer": state.get("last_answer", "")[-1800:],
                          "previous_contacts": {key: row["subject"] for key, row in previous_contacts(context, state).items()},
                          "last_queue": state.get("last_queue"), "tasks_already_shown": state.get("task_offset", 0),
                          "known_projects": [row["subject"] for row in context.get("actions", [])
@@ -226,7 +226,10 @@ def _model_answer(message, state, context, candidates, item, *, tool_results=Non
         "בקשה לשנות את ההצגה של פרטי קשר שכבר הוצגו היא contact_cards. השתמש בה גם לבקשה להעתיק או לחייג בעצמו. "
         "בחר contact_ids מתוך previous_contacts לפי הרשומות המבוקשות, לפי סדרן, או את כולן כשהבקשה כללית. "
         "שינוי הצגה אחר של תשובה קודמת הוא revision גם כאשר נושא התשובה הקודמת היה תור השיחות. "
-        "calls = לראות את השיחות שכבר ממתינות בתור; אין להשתמש בו לאיתור לקוחות. "
+        "calls = להציג תור שיחות; call_brief = להמליץ על לקוח אחד מתוך המעקבים עם טלפון ומשפט פתיחה. "
+        "בחר call_brief גם אם הבעלים מסייג לא להמליץ על מעקבים ישנים. אם הוא מבקש בחירה מתוך הרשימה הקודמת בלבד החזר only_previous=true. "
+        "contact_cards מיועד להצגת פרטים של אדם שכבר נבחר, בלי תעדוף או המלצה. "
+        "אין להשתמש בתור שיחות לאיתור לקוחות חדשים. "
         "tasks = סדר עדיפויות חדש, all_tasks = מלוא הרשימה לרבות המתנה, מעקבים ועתיד. "
         "אם כבר הוצגו משימות והבעלים מציין שחסרים פריטים או מבקש את היתרה, בחר more להמשך. "
         "all_calls = כל השיחות, more = המשך הרשימה הקודמת, deals = עסקאות פעילות לקידום, "
@@ -237,11 +240,11 @@ def _model_answer(message, state, context, candidates, item, *, tool_results=Non
         "ל־prospecting מותר להחזיר areas רק עבור מיקומים מפורשים בבקשה או בבקשת האיתור הקודמת. "
         "ציין subject רק אם זו בדיוק רשומה אחת מ־known_projects שהבקשה עוסקת בה. "
         "ל־update החזר fact שהוא ציטוט רציף ומדויק של עובדה מדווחת בהודעה הנוכחית. "
-        "החזר JSON בלבד: intent, subject (מחרוזת או null), areas (רשימת מחרוזות), contact_ids (מזהי הרשומות שנבחרו), steps, fact, answer. "
+        "החזר JSON בלבד: intent, subject (מחרוזת או null), areas (רשימת מחרוזות), contact_ids (מזהי הרשומות שנבחרו), only_previous, steps, fact, answer. "
         "מלא answer רק עבור answer, research, draft או revision, עד 1000 תווים, או 1800 אם ביקש להרחיב."
     )
     user_prompt = _PRIVATE.sub("[פרטי קשר הוסרו]", prompt)
-    for model_key, timeout in (("claude_sonnet", 18), ("claude_haiku", 7)):
+    for model_key, timeout in (("claude_sonnet", 18), ("claude_haiku", 12)):
         try:
             payload = model_router.call_model(get_model(model_key), system, user_prompt, 900, timeout=timeout)
             payload = payload.strip().removeprefix("```json").removesuffix("```").strip()
@@ -268,6 +271,8 @@ def _model_answer(message, state, context, candidates, item, *, tool_results=Non
                 plan = {"intent": intent, "subject": subject, "areas": result.get("areas") or []}
                 if isinstance(result.get("departments"), list):
                     plan["departments"] = result["departments"][:4]
+                if intent == "call_brief" and result.get("only_previous") is True:
+                    plan["only_previous"] = True
                 if intent == "contact_cards":
                     ids = result.get("contact_ids")
                     if isinstance(ids, list):
@@ -364,6 +369,25 @@ def _execute_plan(plan, source, context, items, item, state, message):
             item = None
     if route == "external_action":
         return _error("כדי לפנות או להתחייב צריך אישור לפעולה המדויקת. אפשר להכין טיוטה כאן.", 403)
+    if route == "call_brief":
+        today = context.get("as_of_date_il")
+        candidates = [row for row in context.get("lead_followups", [])
+                      if today and row.get("due_date") == today and row.get("disposition") == "actionable"
+                      and not row.get("blocked_reasons")
+                      and re.fullmatch(r"(?:0|\+972[ -]?)\d{1,2}[ -]?\d{7}", row.get("phone") or "")]
+        if plan.get("only_previous"):
+            allowed = previous_contacts(context, state).values()
+            candidates = [lead for lead in candidates if lead in allowed]
+        if not candidates:
+            return _receipt({"intent": "business_call_brief"},
+                            "לא מצאתי מעקב טלפוני שמתאים להיום. הצעד הבא הוא לבדוק ברשומות המעקב אם כבר בוצעה שיחה ולעדכן את מועד החזרה.")
+        lead = candidates[0]
+        name = lead["subject"].splitlines()[0]
+        detail = _short(lead["action"], 170)
+        reply = (f"{name} · מעקב מתועד להיום\n{lead['phone']}\n"
+                 f"{detail}\n"
+                 "פתיחה מוצעת: שלום, מדבר עמית. רציתי לשמוע איפה אתם עומדים עם האלומיניום ולבדוק מה יעזור להתקדם.\nהכנה בלבד. פנייה חיצונית כפופה לאישור.")
+        return _receipt({"intent": "business_call_brief"}, reply, lead["subject"])
     if route == "contact_cards":
         contacts = previous_contacts(context, state)
         ids = plan.get("contact_ids", [])

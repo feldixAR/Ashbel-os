@@ -364,3 +364,31 @@ def test_owner_update_and_next_step_in_one_message(webhook, monkeypatch, verifie
     writer.assert_called_once()
     assert writer.call_args.args[3:5] == (row, fact)
     assert synthesis in telegram_owner.reply.call_args.args[2]
+
+
+@pytest.mark.parametrize("eligible", [True, False])
+def test_call_brief_uses_current_customer_followup_and_excludes_overdue_leads(webhook, monkeypatch, eligible):
+    from api.routes import owner_chat
+
+    client, headers, _ = webhook
+    monkeypatch.setenv("ASHBEL_TELEGRAM_CEO_CHAT_ENABLED", "true")
+    monkeypatch.setenv("ASHBEL_CRM_WRITEBACK_SOURCE", "owner_internal")
+    monkeypatch.setattr(owner_chat.runtime, "enabled", lambda: True)
+    today = "2026-11-22"
+    due = {"subject": "הלקוח הנוכחי", "action": "לבדוק אם יש תוכנית פתחים", "phone": "0501234567",
+           "due_date": today if eligible else "2026-11-12", "disposition": "actionable"}
+    old = {**due, "subject": "ליד ישן", "due_date": "2026-11-10", "disposition": "needs_review"}
+    monkeypatch.setattr(owner_chat, "load_business_context", lambda: {
+        "health": "read_ok", "actions": [], "lead_followups": [old, due], "as_of_date_il": today,
+        "decisions": [], "capacity_state": "confirmed",
+    })
+    monkeypatch.setattr(owner_chat, "_model_answer", lambda *args: {"intent": "call_brief"})
+    assert client.post(telegram_owner.WEBHOOK_PATH, headers=headers, json=message(
+        "תבחר מישהו אחד לחזור אליו ותכין פתיח קצר",
+    )).status_code == 200
+    reply = telegram_owner.reply.call_args.args[2]
+    assert "ליד ישן" not in reply
+    if eligible:
+        assert "\n0501234567\n" in reply and "פתיחה מוצעת" in reply
+    else:
+        assert "לא מצאתי" in reply and "0501234567" not in reply
