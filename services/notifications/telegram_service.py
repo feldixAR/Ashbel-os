@@ -215,13 +215,13 @@ def _format_message(data: dict) -> str:
     rev_24h = f"₪{r24.get('revenue_ils', 0):,} ({r24.get('closed_won', 0)} עסקאות)"
     rev_7d = f"₪{r7d.get('revenue_ils', 0):,} ({r7d.get('closed_won', 0)} עסקאות)"
     error = data.get("error")
-    note = f"\\n⚠️ שגיאת נתונים: {str(error)[:80]}" if error else ""
+    note = f"\n⚠️ שגיאת נתונים: {str(error)[:80]}" if error else ""
     return (
-        f"📊 AshbelOS — סיכום למידה יומי\\n"
-        f"🏆 ערוץ מוביל: {ch_line}\\n"
-        f"👥 קהל מוביל: {aud_line}\\n"
-        f"💰 הכנסות 24 שעות: {rev_24h}\\n"
-        f"💰 הכנסות 7 ימים: {rev_7d}\\n"
+        f"📊 AshbelOS — סיכום למידה יומי\n"
+        f"🏆 ערוץ מוביל: {ch_line}\n"
+        f"👥 קהל מוביל: {aud_line}\n"
+        f"💰 הכנסות 24 שעות: {rev_24h}\n"
+        f"💰 הכנסות 7 ימים: {rev_7d}\n"
         f"⏰ עודכן: {time_str} IL{note}"
     )
 
