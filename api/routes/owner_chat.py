@@ -340,6 +340,17 @@ def respond(text, state):
     if not plan:
         return _receipt({"intent": "business_conversation_fallback"},
                         "ניתוח הבקשה התעכב. אפשר לנסות שוב בעוד רגע.")
+    # Independent execution gate: a persuasive free-text model response is
+    # not evidence of a priced opening. Require the live workbook tool.
+    pricing_input = (
+        re.search(r"(?:תמחור|לתמחר|מחיר|הצעת מחיר|מפרט חדש|קיבלתי מפרט)", message)
+        and (re.search(r"\d{3,4}\s*[×xX*]\s*\d{3,4}", message)
+             or "מפרט חדש" in message or "קיבלתי מפרט" in message)
+    )
+    if pricing_input and plan["intent"] not in {"pricing", "investigate"}:
+        return _receipt({"intent": "business_pricing", "pricing_status": "blocked"},
+                        "מפרט חדש מחייב חילוץ כל הפתחים ובדיקת מחיר מקור לפני סכום. "
+                        "הכלי לא אימת עדיין מחיר לכל הפרטים, לכן לא נוצר תמחור או הצעה.")
     if plan["intent"] != "investigate":
         return _execute_plan(plan, source, context, items, item, state, message)
 
