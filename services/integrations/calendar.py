@@ -240,3 +240,50 @@ class CalendarService:
 
 
 calendar_service = CalendarService()
+
+
+def sync_owner_work_item(item: dict, *, today=None) -> dict:
+    """Reconcile an existing dated CRM owner task; never manufacture a date.
+
+    Only CRM work-queue items explicitly assigned to the owner are eligible.
+    Idempotent task identity survives a row move and avoids calendar duplicates.
+    No calendar writes occur without an authenticated, explicitly chosen owner
+    calendar. Historical/overdue tasks never silently move into the future.
+    """
+    if not (GOOGLE_CALENDAR_TOKEN or _service_account_calendar_configured()):
+        return {"status": "not_verified", "reason": "calendar_not_connected"}
+    if not isinstance(item, dict):
+        return {"status": "skipped", "reason": "missing_work_item"}
+    owner = str(item.get("owner") or "")
+    if not any(name in owner for name in ("עמית", "בעלים", "בעל העסק")):
+        return {"status": "skipped", "reason": "not_owner_action"}
+    if item.get("disposition") == "completed":
+        return {"status": "skipped", "reason": "completed_task_requires_event_reconciliation"}
+    subject = str(item.get("subject") or "").strip()
+    date = str(item.get("due_date") or "").strip()
+    if not subject or not date:
+        return {"status": "skipped", "reason": "missing_dated_task"}
+    try:
+        due = datetime.date.fromisoformat(date)
+    except ValueError:
+        return {"status": "skipped", "reason": "invalid_dated_task"}
+    now_date = today or datetime.datetime.now(ZoneInfo("Asia/Jerusalem")).date()
+    if due < now_date:
+        return {"status": "skipped", "reason": "overdue_requires_owner_review"}
+    action = str(item.get("action") or "").strip()
+    original = str((item.get("evidence") or {}).get("range") or "")
+    title = "אסיף | " + subject[:180]
+    notes = ("מעקב פנימי מתוך ה־CRM של אסיף, לא מועד שהלקוח הסכים לו.\n"
+             + "פעולה: " + action[:350] + "\nמקור: " + original[:160])
+    event = CalendarEvent(
+        title=title, date=date, time="10:00", duration_min=30,
+        notes=notes, task_id="ASIF:work_queue:" + subject,
+    )
+    receipt = calendar_service.create_event(event)
+    if receipt.success and receipt.mode == "api" and receipt.event_id:
+        return {"status": "verified", "event_id": receipt.event_id}
+    return {"status": "not_verified",
+            "reason": receipt.error or "calendar_readback_not_verified"}
+
+
+
