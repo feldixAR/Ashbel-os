@@ -3,8 +3,8 @@ services/notifications/telegram_service.py — Batch 10.1: Daily Learning Push.
 
 send_daily_learning_report():
   Pulls data from the learning engine directly (no HTTP roundtrip),
-  formats a professional Hebrew Markdown digest, and sends it via
-  the Telegram Bot API using TELEGRAM_BOT_TOKEN / TELEGRAM_CHAT_ID.
+  formats a safe plain-text Hebrew digest, and sends only via the
+  existing outbound-permission-gated TelegramService.
 
 Environment variables required:
     TELEGRAM_BOT_TOKEN  — bot token from @BotFather
@@ -23,7 +23,6 @@ import datetime
 import logging
 import os
 
-import httpx
 try:
     import pytz
 except ImportError:
@@ -32,7 +31,6 @@ from sqlalchemy.exc import IntegrityError
 
 log = logging.getLogger(__name__)
 _IL_TZ       = (pytz.timezone("Asia/Jerusalem") if pytz else __import__("datetime").timezone(__import__("datetime").timedelta(hours=3)))
-_TG_API      = "https://api.telegram.org/bot{token}/sendMessage"
 _AVG_DEAL    = 15_000   # ILS — Ashbal Aluminum baseline
 
 # Sentinel key used in sent_notifications to deduplicate the learning report.
@@ -43,74 +41,55 @@ _DEDUP_KEY   = "__daily_learning_report__"
 # ── Public entry point ─────────────────────────────────────────────────────────
 
 def send_daily_learning_report() -> dict:
-    """
-    Fetch today's learning KPIs, format Hebrew Markdown digest, send via Telegram.
+    """Send a daily owner digest only when outbound is explicitly enabled.
 
-    Cross-process deduplication:
-        Uses the same DB-lock pattern as Axis 6 (telegram_delivery).
-        All Gunicorn workers race to INSERT SentNotificationModel(
-            lead_id='__daily_learning_report__', delivery_date=<today_IL>
-        ).
-        UNIQUE(lead_id, delivery_date) ensures exactly one INSERT wins.
-        Losers receive IntegrityError → skipped immediately.
-
-    Returns:
-        dict with keys: success (bool), message_id (str), error (str),
-                        skipped (bool, True when dedup lock was held by another worker)
+    Claim is pending before sending and becomes sent only after provider success.
+    Failure is recorded and may be claimed again without lying about delivery.
     """
-    token   = os.getenv("TELEGRAM_BOT_TOKEN", "")
+    from services.telegram_service import telegram_service
+
+    # Check permission BEFORE touching the database or assembling a message.
+    # The sender itself also checks the gate, preventing bypasses.
+    if telegram_service._outbound_blocked():
+        return {"success": False, "skipped": True,
+                "message_id": "", "error": "outbound_disabled"}
+
+    token = os.getenv("TELEGRAM_BOT_TOKEN", "")
     chat_id = os.getenv("TELEGRAM_CHAT_ID", "")
-
     if not token or not chat_id:
-        log.warning(
-            "[DailyLearning] TELEGRAM_BOT_TOKEN or TELEGRAM_CHAT_ID not set — "
-            "daily learning report skipped"
-        )
+        log.warning("[DailyLearning] Missing Telegram owner configuration")
         return {"success": False, "skipped": True,
                 "message_id": "", "error": "missing_env_vars"}
 
-    # ── 1. Acquire cross-process dedup lock ───────────────────────────────────
-    today_il = datetime.datetime.now(_IL_TZ).date()   # datetime.date, Israel TZ
-    lock_acquired = _acquire_dedup_lock(_DEDUP_KEY, today_il)
-
-    if not lock_acquired:
-        log.info(
-            f"[DailyLearning] pid={os.getpid()} — "
-            f"duplicate detected for date={today_il}, skipping"
-        )
+    today_il = datetime.datetime.now(_IL_TZ).date()
+    if not _acquire_dedup_lock(_DEDUP_KEY, today_il):
         return {"success": True, "skipped": True,
                 "message_id": "", "error": ""}
 
-    log.info(
-        f"[DailyLearning] pid={os.getpid()} — "
-        f"lock acquired for date={today_il}, sending report"
-    )
+    try:
+        data = _collect_report_data()
+        result = _send(_format_message(data))
+    except Exception as exc:
+        log.exception("[DailyLearning] Report generation/delivery failed")
+        result = {"success": False, "message_id": "",
+                  "error": type(exc).__name__}
 
-    # ── 2. Gather data ────────────────────────────────────────────────────────
-    data = _collect_report_data()
-
-    # ── 3. Format Telegram message ────────────────────────────────────────────
-    text = _format_message(data)
-
-    # ── 4. Send ───────────────────────────────────────────────────────────────
-    result = _send(token, chat_id, text)
+    # A provider error must never be recorded as a successfully sent message.
+    if not _set_delivery_status(_DEDUP_KEY, today_il,
+                                "sent" if result["success"] else "failed"):
+        log.error("[DailyLearning] Could not persist provider delivery result")
+        result["success"] = False
+        result["error"] = "delivery_status_unconfirmed"
     result["skipped"] = False
     return result
-
 
 # ── Dedup lock ─────────────────────────────────────────────────────────────────
 
 def _acquire_dedup_lock(job_key: str, delivery_date) -> bool:
-    """
-    Attempt to INSERT a SentNotificationModel row with the given sentinel key
-    and today's Israel-timezone date.
+    """Claim one delivery per day using the existing database unique key.
 
-    Returns True  — this worker won the race; proceed with delivery.
-    Returns False — IntegrityError: another worker already inserted; skip.
-
-    The UNIQUE constraint idx_lead_delivery_date_unique on
-    (lead_id, delivery_date) is the atomic gate. Both SQLite and
-    PostgreSQL enforce this at the storage engine level.
+    Failed attempts can be reclaimed by exactly one worker. Pending and sent
+    deliveries cannot be taken concurrently or replayed.
     """
     from services.storage.db import SessionLocal
     from services.storage.models.notification import SentNotificationModel
@@ -118,18 +97,47 @@ def _acquire_dedup_lock(job_key: str, delivery_date) -> bool:
     db = SessionLocal()
     try:
         db.add(SentNotificationModel(
-            lead_id=job_key,
-            delivery_date=delivery_date,
-            status="sent",
+            lead_id=job_key, delivery_date=delivery_date, status="pending",
         ))
         db.commit()
-        return True                  # lock acquired
+        return True
     except IntegrityError:
         db.rollback()
-        return False                 # another worker holds the lock
+        updated = (
+            db.query(SentNotificationModel)
+            .filter_by(lead_id=job_key, delivery_date=delivery_date,
+                       status="failed")
+            .update({"status": "pending"}, synchronize_session=False)
+        )
+        db.commit()
+        return updated == 1
     finally:
         db.close()
 
+
+def _set_delivery_status(job_key: str, delivery_date, status: str) -> bool:
+    """Persist the real provider outcome; never mark sent before delivery."""
+    if status not in {"sent", "failed"}:
+        raise ValueError("Invalid notification delivery status")
+    from services.storage.db import SessionLocal
+    from services.storage.models.notification import SentNotificationModel
+
+    db = SessionLocal()
+    try:
+        updated = (
+            db.query(SentNotificationModel)
+            .filter_by(lead_id=job_key, delivery_date=delivery_date,
+                       status="pending")
+            .update({"status": status}, synchronize_session=False)
+        )
+        db.commit()
+        return updated == 1
+    except Exception:
+        db.rollback()
+        log.exception("[DailyLearning] Delivery status write failed")
+        return False
+    finally:
+        db.close()
 
 # ── Data collector ─────────────────────────────────────────────────────────────
 
@@ -184,82 +192,52 @@ def _collect_report_data() -> dict:
 # ── Message formatter ──────────────────────────────────────────────────────────
 
 def _format_message(data: dict) -> str:
-    now_il   = datetime.datetime.now(_IL_TZ)
+    """Plain text only: arbitrary customer/business characters cannot break Telegram."""
+    now_il = datetime.datetime.now(_IL_TZ)
     time_str = now_il.strftime("%d/%m/%Y %H:%M")
 
-    # Top channel block
-    ch = data.get("top_channel")
-    if ch:
-        conv_pct    = round(ch["conversion_rate"] * 100, 1)
-        ch_line     = f"*{ch['dim_value'].capitalize()}* — המרה {conv_pct}% ({ch['total_won']} עסקאות)"
+    channel = data.get("top_channel")
+    if channel:
+        conv_pct = round(channel["conversion_rate"] * 100, 1)
+        ch_line = f"{channel['dim_value'].capitalize()} — המרה {conv_pct}% ({channel['total_won']} עסקאות)"
     else:
-        ch_line     = "_אין מספיק נתונים עדיין_"
+        ch_line = "אין מספיק נתונים עדיין"
 
-    # Top audience block
-    aud = data.get("top_audience")
-    if aud:
-        aud_conv    = round(aud["conversion_rate"] * 100, 1)
-        aud_line    = f"*{_heb_audience(aud['dim_value'])}* — {aud['total_won']} עסקאות ({aud_conv}% המרה)"
+    audience = data.get("top_audience")
+    if audience:
+        conv_pct = round(audience["conversion_rate"] * 100, 1)
+        aud_line = f"{_heb_audience(audience['dim_value'])} — {audience['total_won']} עסקאות ({conv_pct}% המרה)"
     else:
-        aud_line    = "_אין מספיק נתונים עדיין_"
+        aud_line = "אין מספיק נתונים עדיין"
 
-    # Revenue blocks
     r24 = data.get("revenue_24h", {})
-    r7d = data.get("revenue_7d",  {})
-    rev_24h_str = f"₪{r24.get('revenue_ils', 0):,} ({r24.get('closed_won', 0)} עסקאות)"
-    rev_7d_str  = f"₪{r7d.get('revenue_ils', 0):,} ({r7d.get('closed_won', 0)} עסקאות)"
-
-    # Error notice (appended silently if data collection had issues)
-    err_note = ""
-    if data.get("error"):
-        err_note = f"\n⚠️ _שגיאת נתונים: {data['error'][:80]}_"
-
+    r7d = data.get("revenue_7d", {})
+    rev_24h = f"₪{r24.get('revenue_ils', 0):,} ({r24.get('closed_won', 0)} עסקאות)"
+    rev_7d = f"₪{r7d.get('revenue_ils', 0):,} ({r7d.get('closed_won', 0)} עסקאות)"
+    error = data.get("error")
+    note = f"\\n⚠️ שגיאת נתונים: {str(error)[:80]}" if error else ""
     return (
-        f"📊 *AshbelOS \\- סיכום למידה יומי*\n"
-        f"━━━━━━━━━━━━━━━━\n\n"
-        f"🏆 *ערוץ מוביל:*\n"
-        f"  {ch_line}\n\n"
-        f"👥 *קהל מוביל:*\n"
-        f"  {aud_line}\n\n"
-        f"💰 *הכנסות:*\n"
-        f"  • 24 שעות: {rev_24h_str}\n"
-        f"  • 7 ימים: {rev_7d_str}\n\n"
-        f"━━━━━━━━━━━━━━━━\n"
-        f"🔒 *סטטוס:* מערכת פעילה ✅\n"
-        f"⏰ *עודכן:* {time_str} IL"
-        f"{err_note}"
+        f"📊 AshbelOS — סיכום למידה יומי\\n"
+        f"🏆 ערוץ מוביל: {ch_line}\\n"
+        f"👥 קהל מוביל: {aud_line}\\n"
+        f"💰 הכנסות 24 שעות: {rev_24h}\\n"
+        f"💰 הכנסות 7 ימים: {rev_7d}\\n"
+        f"⏰ עודכן: {time_str} IL{note}"
     )
-
 
 # ── Sender ─────────────────────────────────────────────────────────────────────
 
-def _send(token: str, chat_id: str, text: str) -> dict:
-    """POST message to Telegram Bot API. Returns result dict."""
-    url = _TG_API.format(token=token)
-    try:
-        resp = httpx.post(
-            url,
-            json={
-                "chat_id":                  chat_id,
-                "text":                     text,
-                "parse_mode":               "MarkdownV2",
-                "disable_web_page_preview": True,
-            },
-            timeout=10.0,
-        )
-        resp.raise_for_status()
-        data       = resp.json()
-        message_id = str(data.get("result", {}).get("message_id", ""))
-        log.info(f"[DailyLearning] Telegram sent message_id={message_id}")
-        return {"success": True, "message_id": message_id, "error": ""}
-    except httpx.HTTPStatusError as e:
-        err = f"HTTP {e.response.status_code}: {e.response.text[:200]}"
-        log.error(f"[DailyLearning] Telegram HTTP error: {err}")
-        return {"success": False, "message_id": "", "error": err}
-    except Exception as e:
-        log.error(f"[DailyLearning] Telegram send failed: {e}", exc_info=True)
-        return {"success": False, "message_id": "", "error": str(e)}
+def _send(text: str) -> dict:
+    """Always use the central permission gate; send literal plain text."""
+    from services.telegram_service import telegram_service
 
+    result = telegram_service.send(text, parse_mode=None)
+    if result.success:
+        log.info("[DailyLearning] Telegram sent message_id=%s", result.message_id)
+    else:
+        log.warning("[DailyLearning] Telegram not sent: %s", result.error)
+    return {"success": result.success, "message_id": result.message_id,
+            "error": result.error}
 
 # ── Audience label helper ──────────────────────────────────────────────────────
 
