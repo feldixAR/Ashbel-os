@@ -141,5 +141,11 @@ def write_review_note(event, context, decision):
             replies = response.json().get('replies') or [{}]
             return replies[0].get('findReplace', {}).get('occurrencesChanged', 0)
 
-        return _append_once(read_rows, replace, int(sheet_id), item['subject'],
-                            item.get('evidence', {}).get('range'), marker, summary)
+        receipt = _append_once(read_rows, replace, int(sheet_id), item['subject'],
+                               item.get('evidence', {}).get('range'), marker, summary)
+        # Calendar is a separate verified side effect of an already verified CRM
+        # change. Never report it as synchronized when the provider is unconnected.
+        if receipt['status'] == 'verified':
+            from services.integrations.calendar import sync_owner_work_item
+            receipt['calendar_sync'] = sync_owner_work_item(item)
+        return receipt
