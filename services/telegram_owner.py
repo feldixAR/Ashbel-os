@@ -134,6 +134,40 @@ def reply(chat_id, message_id, text):
     return result.get("message_id") if isinstance(result, dict) else None
 
 
+def ensure_owner_webhook(domain):
+    """Verify existing owner-bot delivery route; repair only the SAME bot/domain.
+
+    Never take over another bot owner, unrelated domain or arbitrary webhook.
+    No message is sent; only Telegram's administrative getWebhookInfo/setWebhook.
+    """
+    if os.getenv("TELEGRAM_OWNER_CHAT_ENABLED", "").lower() != "true":
+        return "disabled"
+    if not re.fullmatch(r"[a-zA-Z0-9.-]+", domain):
+        return "invalid_domain"
+    if not owner_chat_id() or not webhook_secret():
+        return "credentials_unavailable"
+    current = _api("getWebhookInfo")
+    if not isinstance(current, dict):
+        return "unverified_provider"
+    proposed = "https://" + domain + WEBHOOK_PATH
+    current_url = str(current.get("url", ""))
+    if current_url == proposed and current.get("max_connections") == 1:
+        return "verified"
+    previous = urlsplit(current_url)
+    if current_url and (
+        previous.hostname != domain.lower()
+        or previous.path not in {WEBHOOK_PATH, "/api/telegram/webhook"}
+    ):
+        return "blocked_other_webhook"
+    # Registration is idempotent and verifies Telegram provider readback.
+    try:
+        register_webhook(domain)
+    except (ValueError, requests.RequestException) as exc:
+        log.warning("Telegram owner webhook setup unverified: %s", type(exc).__name__)
+        return "unverified_provider"
+    return "registered_and_verified"
+
+
 def register_webhook(domain):
     secret, owner = webhook_secret(), owner_chat_id()
     if not secret or owner is None or not re.fullmatch(r"[a-zA-Z0-9.-]+", domain):
