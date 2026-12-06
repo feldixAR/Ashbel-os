@@ -23,26 +23,30 @@ class GenericTaskAgent(BaseAgent):
     def execute(self, task: TaskModel) -> ExecutionResult:
         try:
             return self._run(task)
-        except Exception as e:
-            log.error(f"[GenericAgent] error task={task.id}: {e}", exc_info=True)
-            return ExecutionResult(success=False,
-                                   message=f"שגיאה כללית: {e}",
-                                   output={"error": str(e)})
+        except Exception as exc:
+            log.warning("[GenericAgent] unavailable task=%s reason=%s",
+                        task.id, type(exc).__name__)
+            return ExecutionResult(
+                success=False, message="הפעולה לא בוצעה: שגיאה פנימית.",
+                output={"error_code": "generic_agent_error",
+                        "external_execution": False},
+            )
 
     def _run(self, task: TaskModel) -> ExecutionResult:
         action    = task.action
         task_type = task.type
-        params    = self._input_params(task)
-        log.info(f"[GenericAgent] ({task_type},{action}) task={task.id}")
+        log.info(f"[GenericAgent] (%s,%s) task=%s", task_type, action, task.id)
 
         if action == "read_data":
             return self._handle_read(task_type)
 
+        # A fallback router is NOT an implementation. Never record phantom work.
         return ExecutionResult(
-            success=True,
-            message=f"פעולה '{action}' התקבלה",
-            output={"task_type": task_type, "action": action, "params": params,
-                    "note": "handler ייעודי יתווסף בשלבים הבאים"},
+            success=False,
+            message="אין מנגנון מחובר לפעולה המבוקשת. לא בוצעה פעולה.",
+            output={"task_type": task_type, "action": action,
+                    "error_code": "handler_not_implemented",
+                    "external_execution": False},
         )
 
     def _handle_read(self, task_type: str) -> ExecutionResult:
@@ -53,8 +57,10 @@ class GenericTaskAgent(BaseAgent):
             agents = AgentRepository().get_active()
             return ExecutionResult(
                 success=True,
-                message=f"{len(leads)} לידים, {len(agents)} סוכנים",
+                message=f"מאגר מקומי בלבד: {len(leads)} לידים ו־{len(agents)} סוכנים. לא אומת מול CRM Google Sheets.",
                 output={
+                    "source": "local_database_cache_not_authoritative",
+                    "external_execution": False,
                     "leads":  [{"id": l.id, "name": l.name,
                                 "status": l.status, "score": l.score}
                                for l in leads],
@@ -63,5 +69,10 @@ class GenericTaskAgent(BaseAgent):
                                for a in agents],
                 },
             )
-        return ExecutionResult(success=True, message="נתונים נקראו",
-                               output={"task_type": task_type})
+        return ExecutionResult(
+            success=False,
+            message="מקור הנתונים המבוקש אינו מחובר למסלול הזה. לא בוצעה קריאה.",
+            output={"task_type": task_type,
+                    "error_code": "data_source_not_implemented",
+                    "external_execution": False},
+        )
