@@ -94,13 +94,19 @@ class DynamicAgent:
             return ExecutionResult(success=False, message=str(e), output={"error": str(e)})
 
     def _run(self, task) -> "ExecutionResult":
-        from services.execution.result  import ExecutionResult
-        from services.storage.repositories.agent_repo import AgentRepository
+        """Only report success when the AI provider returned real content.
 
-        params  = (task.input_data or {}).get("params", {})
+        This agent provides an advisory text artifact, never external execution.
+        The model fallback sentinel and connection/auth failures are failures,
+        not synthetic "agent completed" events or completed-task counters.
+        """
+        from services.execution.result import ExecutionResult
+        from services.storage.repositories.agent_repo import AgentRepository
+        from routing.fallback_policy import FALLBACK_RESPONSE
+
+        params = (task.input_data or {}).get("params", {})
         command = (task.input_data or {}).get("command", "")
 
-        # Try AI execution via model_router if available
         try:
             from routing.model_router import model_router
             user_msg = f"פקודה: {command}\nפרמטרים: {params}"
@@ -110,27 +116,34 @@ class DynamicAgent:
                 user_prompt=user_msg,
                 max_tokens=500,
             )
-            AgentRepository().increment_tasks(self._model.id)
+        except Exception as exc:
+            log.warning("[DynamicAgent:%s] model unavailable: %s",
+                        self.name, type(exc).__name__)
             return ExecutionResult(
-                success=True,
-                message=response,
-                output={"agent": self.name, "response": response, "ai_powered": True},
+                success=False,
+                message="סוכן AI לא החזיר תוצאה מאומתת. לא בוצעה פעולה.",
+                output={"agent": self.name, "department": self.department,
+                        "ai_powered": False, "external_execution": False,
+                        "error_code": "model_unavailable"},
             )
-        except Exception as e:
-            log.warning(f"[DynamicAgent:{self.name}] model_router unavailable: {e}")
 
-        # Fallback: structured response
+        if (not isinstance(response, str) or not response.strip()
+                or response.strip() == FALLBACK_RESPONSE):
+            return ExecutionResult(
+                success=False,
+                message="מנוע AI אינו זמין כרגע. אין תוצר סוכן.",
+                output={"agent": self.name, "department": self.department,
+                        "ai_powered": False, "external_execution": False,
+                        "error_code": "model_fallback_exhausted"},
+            )
+
         AgentRepository().increment_tasks(self._model.id)
         return ExecutionResult(
             success=True,
-            message=f"סוכן {self.name} ביצע את הפעולה",
-            output={
-                "agent":      self.name,
-                "department": self.department,
-                "action":     task.action,
-                "params":     params,
-                "note":       "AI execution יופעל כשמפתח API מחובר",
-            },
+            message=response.strip(),
+            output={"agent": self.name, "department": self.department,
+                    "response": response.strip(), "ai_powered": True,
+                    "artifact_type": "advisory_text", "external_execution": False},
         )
 
     def __repr__(self):
