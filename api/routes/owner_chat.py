@@ -470,6 +470,10 @@ def _execute_plan(plan, source, context, items, item, state, message):
         return _receipt({**data, "intent": "business_prospecting"}, data["message"])
 
     if route == "update":
+        # An uploaded document is evidence to review, never an owner-reported
+        # completed business action. Prevent model-extracted updates and writes.
+        if state.get("read_only_document"):
+            return _error("מסמך שהועלה אינו אישור לעדכן CRM. אפשר לבדוק את המפרט ללא שינוי נתונים.", 403)
         fact = plan.get("fact")
         if (not isinstance(fact, str) or len(fact.strip()) < 8 or fact.strip() not in message
                 or "?" in fact or "？" in fact):
