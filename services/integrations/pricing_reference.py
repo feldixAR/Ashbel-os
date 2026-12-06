@@ -102,6 +102,24 @@ def evaluate_openings(message, openings, *, rows=None):
                 or not 200 <= height <= 9000 or not 1 <= quantity <= 30):
             missing.append({"line": index, "reason": "package_or_dimensions_unverified"})
             continue
+        # The model must not infer a more expensive/cheaper product variant.
+        # Require its material features in the owner's actual message.
+        required_features = {
+            "7000 מונובלוק בידודית": ("מונובלוק", "בידודית"),
+            "4500 קיפ בידודית חלבית": ("קיפ", "בידודית", "חלבי"),
+            "7000 ללא תריס": ("ללא תריס",),
+            "7000 מונובלוק טריפלקס": ("מונובלוק", "טריפלקס"),
+            "7000 מונובלוק קבוע תחתון": ("מונובלוק", "קבוע תחתון"),
+        }
+        if not all(feature in message for feature in required_features[package]):
+            missing.append({"line": index, "reason": "package_features_not_in_owner_message"})
+            continue
+        if quantity > 1 and not re.search(
+                r"(?:×|x|\\*)\\s*" + str(quantity) + r"(?=\\D|$)|"
+                + str(quantity) + r"\\s*(?:יחידות|חלונות|פתחים)",
+                message):
+            missing.append({"line": index, "reason": "quantity_not_in_owner_message"})
+            continue
         # Both dimensions must have been given as one pair by the owner.
         dimensions = re.compile(r"(?<!\d)" + str(width) + r"\s*(?:×|x|X|\*|על|ב|/|-)\s*"
                                 + str(height) + r"(?!\d)")
