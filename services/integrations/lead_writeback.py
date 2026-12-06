@@ -17,6 +17,7 @@ SCOPE = "https://www.googleapis.com/auth/spreadsheets"
 LEDGER = "ashbel-lead-contact"
 LEAD_RANGE = re.compile(r"^'לידים'!A([2-9]\d*):AE\1$")
 CALL = re.compile(r"(?:דיברתי|דיברנו|שוחחתי|שוחחנו|התקשרתי|חייגתי|צלצלתי|ניסיתי להשיג|ניסיתי להתקשר)")
+NEGATED_CALL = re.compile(r"(?:לא|טרם|עדיין לא)\s+(?:דיברתי|דיברנו|שוחחתי|שוחחנו|התקשרתי|חייגתי|צלצלתי|ניסיתי)")
 NO_ANSWER = re.compile(r"(?:לא ענה|לא ענו|לא השיב|אין מענה|לא היה מענה)")
 CLOSED = re.compile(r"(?:סגר(?:ו)?\s+(?:עם|אצל)\s+(?:אחר|מישהו אחר|חברה אחרת)|כבר סגר(?:ו)? את האלומיניום|לא רלוונטי)")
 NEGATION = re.compile(r"(?:לא סגר|טרם סגר|עוד לא סגר|לא סגרו)")
@@ -35,7 +36,7 @@ def _facts(fact: str, today: dt.date) -> dict:
             or "\n" in fact or "\r" in fact or "[ashbel" in fact.lower()
             or "?" in fact or "？" in fact or fact.lstrip().startswith("=")):
         return {}
-    call = bool(CALL.search(fact))
+    call = bool(CALL.search(fact)) and not bool(NEGATED_CALL.search(fact))
     close = bool(CLOSED.search(fact)) and not bool(NEGATION.search(fact))
     missed = bool(NO_ANSWER.search(fact)) and call and not close
     changes = {}
