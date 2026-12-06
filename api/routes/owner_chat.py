@@ -229,6 +229,10 @@ def _model_answer(message, state, context, candidates, item, *, tool_results=Non
         "ורק במידות שמופיעות בהודעת המשתמש. חבילות מותרות: 7000 מונובלוק בידודית, 4500 קיפ בידודית חלבית, "
         "7000 ללא תריס, 7000 מונובלוק טריפלקס, 7000 מונובלוק קבוע תחתון. "
         "אין להמיר הצעות לקוח לעלות ייצור או להמציא מחיר ממפרט חסר; הכלי יחסום התאמה חלקית. "
+        "רק אם הבעלים מסר במפורש עלויות לפני מע״מ להובלה, התקנה, יתר עלויות, רזרבה ומחיר מכירה, "
+        "אפשר להחזיר scenario עם שדות installation_ils_ex_vat, transport_ils_ex_vat, "
+        "ancillary_ils_ex_vat, contingency_ils_ex_vat, sale_ils_ex_vat ו-procurement_discount_pct. "
+        "אין להניח אפס, אחוז הנחה, התקנה כלולה או סכום שלא נאמר בהודעה הנוכחית; הכלי יאמת כל שדה. "
         "בהודעת PDF או תוכנית חדשה ללא פרטי פתחים בתוכן נדרש חילוץ קובץ, לא מחיר משוער. "
         "לכל שלב אפשר לציין departments רק אם נדרשת מומחיות נוספת: "
         "sales, engineering, procurement, pricing, operations, finance, marketing, strategy, pmo, knowledge. "
@@ -253,7 +257,7 @@ def _model_answer(message, state, context, candidates, item, *, tool_results=Non
         "ל־prospecting מותר להחזיר areas רק עבור מיקומים מפורשים בבקשה או בבקשת האיתור הקודמת. "
         "ציין subject רק אם זו בדיוק רשומה אחת מ־known_projects שהבקשה עוסקת בה. "
         "ל־update החזר fact שהוא ציטוט רציף ומדויק של עובדה מדווחת בהודעה הנוכחית. "
-        "החזר JSON בלבד: intent, subject (מחרוזת או null), areas (רשימת מחרוזות), contact_ids (מזהי הרשומות שנבחרו), only_previous, steps, fact, openings, answer. "
+        "החזר JSON בלבד: intent, subject (מחרוזת או null), areas (רשימת מחרוזות), contact_ids (מזהי הרשומות שנבחרו), only_previous, steps, fact, openings, scenario, answer. "
         "מלא answer רק עבור answer, research, draft או revision, עד 1000 תווים, או 1800 אם ביקש להרחיב."
     )
     user_prompt = _PRIVATE.sub("[פרטי קשר הוסרו]", prompt)
@@ -287,6 +291,8 @@ def _model_answer(message, state, context, candidates, item, *, tool_results=Non
                     plan["departments"] = result["departments"][:4]
                 if intent == "pricing" and isinstance(result.get("openings"), list):
                     plan["openings"] = result["openings"][:20]
+                    if isinstance(result.get("scenario"), dict):
+                        plan["scenario"] = result["scenario"]
                 if intent == "call_brief" and result.get("only_previous") is True:
                     plan["only_previous"] = True
                 if intent == "contact_cards":
@@ -405,7 +411,8 @@ def _execute_plan(plan, source, context, items, item, state, message):
             item = None
     if route == "pricing":
         from services.integrations.pricing_reference import evaluate_openings
-        analysis = evaluate_openings(message, plan.get("openings"))
+        analysis = evaluate_openings(message, plan.get("openings"),
+                                     scenario=plan.get("scenario"))
         if analysis["status"] != "reference_only":
             details = ", ".join(str(part.get("line")) for part in analysis.get("missing", []))
             return _receipt({"intent": "business_pricing", "pricing_status": "blocked",
@@ -421,11 +428,20 @@ def _execute_plan(plan, source, context, items, item, state, message):
         ]
         text = ("התאמה לצילום מקור OZ2075 בלבד, לא מחיר ספק מאומת למפרט חדש:\n"
                 + "\n".join(lines)
-                + f"\nסך ייצור להשוואה בלבד: ₪{analysis['reference_manufacturing_ils_ex_vat']:,} לפני מע״מ."
-                + "\nהתקנה, יתר עלויות, רזרבה ותנאי תשלום חסרים. "
-                "אין עדיין מחיר מכירה או רווח מאומת ולא ניתן לשלוח הצעה מחייבת."
-                + "\nמקור: " + analysis["source"])
+                + f"\nסך ייצור להשוואה בלבד: ₪{analysis['reference_manufacturing_ils_ex_vat']:,} לפני מע״מ.")
+        scenario_result = analysis.get("scenario") or {}
+        if scenario_result.get("status") == "illustrative_only":
+            text += (f"\nתרחיש בדיקה בלבד, לפני מע״מ: עלות מלאה ₪{scenario_result['full_cost_ils_ex_vat']:,}, "
+                     f"מכירה מתוכננת ₪{scenario_result['sale_scenario_ils_ex_vat']:,}, "
+                     f"תרומה אפשרית ₪{scenario_result['contribution_ils_ex_vat']:,} "
+                     f"({scenario_result['contribution_margin_pct']}%).")
+            text += "\nלא אומתו הצעת ספק, תכולת התקנה, תנאי תשלום, גבייה או רווח בפועל."
+        else:
+            text += ("\nהתקנה, יתר עלויות, רזרבה ותנאי תשלום חסרים או לא הוכחו בשלמותם. "
+                     "אין עדיין מחיר מכירה או רווח מאומת.")
+        text += "\nלא ניתן לשלוח הצעה מחייבת.\nמקור: " + analysis["source"]
         return _receipt({"intent": "business_pricing", "pricing_status": "reference_only",
+                         "scenario_status": (analysis.get("scenario") or {}).get("status"),
                          "source_url": analysis["source"]}, text)
     if route == "external_action":
         return _error("כדי לפנות או להתחייב צריך אישור לפעולה המדויקת. אפשר להכין טיוטה כאן.", 403)
