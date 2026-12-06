@@ -129,3 +129,17 @@ def test_two_mentioned_leads_cannot_be_mutated_using_remembered_subject():
         {"prospect_records": [FAKE, second]},
     )
     assert result is None
+
+
+def test_roadblock_regression_real_lead_rows_10_126_and_855():
+    for row in (2, 10, 35, 92, 126, 199, 855):
+        identity = lead._identity({
+            "id": "BIL-2026-08-048",
+            "name": "בדיקת זיהוי בלבד",
+            "range": "'לידים'!A%s:AE%s" % (row, row),
+        })
+        assert identity and identity[0] == row
+    assert lead._identity({
+        "id": "BIL-2026-08-048", "name": "השם",
+        "range": "'לידים'!A1:AE1",
+    }) is None

@@ -15,7 +15,7 @@ from zoneinfo import ZoneInfo
 
 SCOPE = "https://www.googleapis.com/auth/spreadsheets"
 LEDGER = "ashbel-lead-contact"
-LEAD_RANGE = re.compile(r"^'לידים'!A([2-9]\d*):AE\1$")
+LEAD_RANGE = re.compile(r"^'לידים'!A([1-9]\d*):AE\1$")
 CALL = re.compile(r"(?:דיברתי|דיברנו|שוחחתי|שוחחנו|התקשרתי|חייגתי|צלצלתי|ניסיתי להשיג|ניסיתי להתקשר)")
 NEGATED_CALL = re.compile(r"(?:לא|טרם|עדיין לא)\s+(?:דיברתי|דיברנו|שוחחתי|שוחחנו|התקשרתי|חייגתי|צלצלתי|ניסיתי)")
 NO_ANSWER = re.compile(r"(?:לא ענה|לא ענו|לא השיב|אין מענה|לא היה מענה)")
@@ -57,7 +57,7 @@ def _identity(lead: dict):
     lead_name = str(lead.get("name") or "").strip()
     evidence = str(lead.get("range") or "").strip()
     match = LEAD_RANGE.fullmatch(evidence)
-    if not match or not re.fullmatch(r"[A-Za-z0-9_-]{6,70}", lead_id) or not lead_name:
+    if not match or int(match.group(1)) < 2 or not re.fullmatch(r"[A-Za-z0-9_-]{6,70}", lead_id) or not lead_name:
         return None
     return int(match.group(1)), lead_id, lead_name.splitlines()[0]
 
