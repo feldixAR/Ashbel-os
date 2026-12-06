@@ -67,11 +67,13 @@ def test_telegram_document_enters_same_owner_chat_without_automatic_write(monkey
     reply = Mock(return_value=73)
     monkeypatch.setattr(telegram_owner, "reply", reply)
     from api.routes import owner_chat
-    ceo = Mock(return_value=(ok({"message": "המפרט התקבל לבדיקה. אין מחיר מאומת.",
-                                 "intent": "business_pricing", "pricing_status": "blocked"}), 200))
-    monkeypatch.setattr(owner_chat, "respond", ceo)
     app = Flask("owner-document-acceptance")
     app.register_blueprint(telegram.bp, url_prefix="/api")
+    with app.app_context():
+        result = ok({"message": "המפרט התקבל לבדיקה. אין מחיר מאומת.",
+                     "intent": "business_pricing", "pricing_status": "blocked"})
+    ceo = Mock(return_value=(result, 200))
+    monkeypatch.setattr(owner_chat, "respond", ceo)
     client = app.test_client()
     body = {"message": {
         "chat": {"id": 123, "type": "private"},
@@ -99,10 +101,11 @@ def test_document_only_cannot_write_customer_crm(monkeypatch):
     monkeypatch.setattr(commands, "_record_owner_update", writer)
     fact = "דיווחתי שהלקוח אישר והתקשר"
     plan = {"intent": "update", "fact": fact}
-    result, status = owner_chat._execute_plan(
-        plan, "owner_internal", {}, [{"subject": "לקוח",
-        "history": "", "kind": "customer"}],
-        {"subject": "לקוח", "history": "", "kind": "customer"},
-        {"read_only_document": True}, fact)
+    with Flask("owner-document-write-guard").app_context():
+        result, status = owner_chat._execute_plan(
+            plan, "owner_internal", {}, [{"subject": "לקוח",
+            "history": "", "kind": "customer"}],
+            {"subject": "לקוח", "history": "", "kind": "customer"},
+            {"read_only_document": True}, fact)
     assert status == 403
     writer.assert_not_called()
