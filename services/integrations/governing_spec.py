@@ -109,6 +109,9 @@ def load_governing_spec():
         from google.auth.transport.requests import Request
 
         info = json.loads(raw)
+        email = info.get("client_email", "")
+        log.warning("Governing spec principal is CRM service account: %s",
+                    email == "ashbel-crm-agent@ashbel-crm.iam.gserviceaccount.com")
         if (info.get("type") != "service_account"
                 or info.get("token_uri") != "https://oauth2.googleapis.com/token"):
             raise ValueError("credentials_untrusted")
@@ -165,8 +168,27 @@ def load_governing_spec():
                            and re.fullmatch(r"[A-Za-z_]{2,50}", value)), "unknown")
         except Exception:
             pass
-        # Sanitized codes ONLY; no provider message, URL, body, or credentials.
-        log.warning("Governing spec provider HTTP status=%s reason=%s", status, reason)
+        # Categorize provider errors without printing response bodies or URLs.
+        category = "unknown"
+        try:
+            error = response.json().get("error") or {}
+            msg = str(error.get("message", "")).lower()
+            if any(x in msg for x in ("api has not been used", "api is disabled",
+                                      "accessnotconfigured", "service_disabled",
+                                      "has never been enabled")):
+                category = "api_not_enabled"
+            elif "insufficient authentication scopes" in msg or "insufficient permission" in msg:
+                category = "oauth_scope"
+            elif "does not have permission" in msg or "permission denied" in msg:
+                category = "permission_denied"
+            elif "quota" in msg or "rate limit" in msg:
+                category = "rate_limit"
+            elif "api key" in msg:
+                category = "credential_problem"
+        except Exception:
+            pass
+        log.warning("Governing spec provider HTTP status=%s reason=%s category=%s",
+                    status, reason, category)
         return {"health": "unavailable", "error_code": "spec_provider_http_error"}
     except Exception as exc:
         # Log only the exception class, never provider response/body/credentials.
