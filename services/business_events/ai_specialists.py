@@ -154,6 +154,32 @@ def _independent_qa(source, answers):
         return {"passed": False, "reason": type(exc).__name__, "status": "unverified"}
 
 
+def _traced_qa(event, trace_id, source, accepted):
+    from services.storage.db import get_session
+    from services.storage.models.task import TaskModel
+    from services.storage.models.base import new_uuid
+
+    tid = new_uuid()
+    with get_session() as session:
+        session.add(TaskModel(
+            id=tid, type="business_event_ai_qa", action="auditor",
+            status="running", agent_id="asif_llm_qa",
+            trace_id=trace_id, started_at=dt.datetime.now(dt.timezone.utc).isoformat(),
+            input_data={"event_id": event["id"], "source_ref": event["source_ref"],
+                        "source_fingerprint": source.get("source_fingerprint")},
+        ))
+    qa = _independent_qa(source, accepted)
+    qa["task_id"] = tid
+    qa["agent_id"] = "asif_llm_qa"
+    with get_session() as session:
+        task = session.get(TaskModel, tid)
+        task.status = "done" if qa.get("status") == "provider_checked" else "failed"
+        task.model_used = "claude_sonnet" if task.status == "done" else None
+        task.output_data = qa
+        task.completed_at = dt.datetime.now(dt.timezone.utc).isoformat()
+    return qa
+
+
 def run_for_owner_review(event, context, roles, trace_id):
     """Two genuine model specialists in parallel plus independent model QA.
 
@@ -189,7 +215,7 @@ def run_for_owner_review(event, context, roles, trace_id):
         answers = {r: job.result() for r, job in jobs.items()}
     accepted = {r: value for r, value in answers.items()
                 if value.get("status") == "completed_advice_only"}
-    qa = _independent_qa(source, accepted)
+    qa = _traced_qa(event, trace_id, source, accepted)
     return {"status": "qa_verified_advice_only" if qa["passed"] else "unverified",
             "specialists": answers, "qa": qa,
             "external_execution": False,
