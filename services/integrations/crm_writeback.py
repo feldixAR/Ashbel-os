@@ -146,6 +146,9 @@ def write_review_note(event, context, decision):
         # Calendar is a separate verified side effect of an already verified CRM
         # change. Never report it as synchronized when the provider is unconnected.
         if receipt['status'] == 'verified':
-            from services.integrations.calendar import sync_owner_work_item
-            receipt['calendar_sync'] = sync_owner_work_item(item)
+            from services.integrations import calendar
+            # Preserve existing source_writeback receipt shape when the owner
+            # has not connected a calendar. Do not fabricate a failed sync.
+            if calendar.GOOGLE_CALENDAR_TOKEN or calendar._service_account_calendar_configured():
+                receipt['calendar_sync'] = calendar.sync_owner_work_item(item)
         return receipt
