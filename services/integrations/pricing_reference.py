@@ -115,8 +115,8 @@ def evaluate_openings(message, openings, *, rows=None):
             missing.append({"line": index, "reason": "package_features_not_in_owner_message"})
             continue
         if quantity > 1 and not re.search(
-                r"(?:×|x|\\*)\\s*" + str(quantity) + r"(?=\\D|$)|"
-                + str(quantity) + r"\\s*(?:יחידות|חלונות|פתחים)",
+                r"(?:×|x|\*)\s*" + str(quantity) + r"(?=\D|$)|"
+                + str(quantity) + r"\s*(?:יחידות|חלונות|פתחים)",
                 message):
             missing.append({"line": index, "reason": "quantity_not_in_owner_message"})
             continue
