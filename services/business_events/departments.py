@@ -51,9 +51,18 @@ def roles_for(event_type, review_scope=None):
 
 
 def review_roles(scope, requested):
+    """Choose real domain experts by business purpose, not by keyword-only routes.
+
+    Portfolio: sales and finance review pipeline quality and money separately.
+    Deal: sales, finance and delivery assess an active opportunity.
+    Work-list view: knowledge and PMO suffice unless explicitly requested.
+    The independent auditor is appended by the runtime, never requested here.
+    """
     required = {"pmo", "knowledge"}
     if scope in {"deal", "deal_priorities"}:
-        required.add("sales")
+        required.update({"sales", "finance", "operations"})
+    elif scope == "portfolio":
+        required.update({"sales", "finance"})
     return [role for role in ROLES[:-1] if role in required or role in requested]
 
 

@@ -215,7 +215,7 @@ def _review_intent(words):
     return None
 
 
-def _business_review(runtime, source, context, item, review, source_ref, *, areas=(), roles=None):
+def _business_review(runtime, source, context, item, review, source_ref, *, areas=(), roles=None, question=None):
     snapshot = context["snapshot_sha256"]
     subject = item["subject"] if item else None
     now = runtime.now()
@@ -228,6 +228,13 @@ def _business_review(runtime, source, context, item, review, source_ref, *, area
         key = hashlib.sha256(f"{key}\n{areas}".encode()).hexdigest()
     if roles is not None:
         key = hashlib.sha256(f"{key}\n{roles}".encode()).hexdigest()
+    owner_question = (
+        question.strip()[:650]
+        if source_ref in {"ashbelos:owner-telegram", "ashbelos:owner-console"}
+        and isinstance(question, str) else ""
+    )
+    if owner_question:
+        key = hashlib.sha256((key + "\n" + owner_question).encode()).hexdigest()
     receipt = runtime.ingest_event({
         "source": source, "source_event_id": f"chat-review-{key}",
         "source_ref": source_ref, "event_type": "source.snapshot",
@@ -235,7 +242,8 @@ def _business_review(runtime, source, context, item, review, source_ref, *, area
         "facts": {"review_scope": scope, "work_item_subject": subject,
                   "snapshot_sha256": snapshot, "external_contact_authorized": False,
                   **({"areas": list(areas)} if areas else {}),
-                  **({"review_roles": list(roles)} if roles is not None else {})},
+                  **({"review_roles": list(roles)} if roles is not None else {}),
+                  **({"owner_question": owner_question} if owner_question else {})},
     })
     event_id = receipt["id"]
     runtime.process_event(event_id, context=context)
