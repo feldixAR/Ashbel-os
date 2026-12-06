@@ -23,6 +23,42 @@ log = logging.getLogger(__name__)
 GOOGLE_CALENDAR_TOKEN = os.getenv("GOOGLE_CALENDAR_TOKEN", "")
 GOOGLE_CALENDAR_ID    = os.getenv("GOOGLE_CALENDAR_ID", "primary")
 
+def _service_account_calendar_configured() -> bool:
+    """Opt-in: same CRM service account, an explicit owner calendar only.
+
+    The owner must share the existing Google Calendar with this account. Never
+    guess an ID or write into a service-account implicit primary calendar.
+    """
+    target = os.getenv("ASHBEL_CALENDAR_OWNER_ID", "").strip()
+    return (
+        os.getenv("ASHBEL_CALENDAR_SYNC_ENABLED", "").strip().lower() == "true"
+        and bool(target) and target != "primary"
+        and bool(os.getenv("ASHBEL_SHEETS_SERVICE_ACCOUNT_JSON"))
+    )
+
+
+def _calendar_authorization() -> tuple[str, str]:
+    """Resolve the existing authorized identity without exposing bearer secrets."""
+    if GOOGLE_CALENDAR_TOKEN:
+        return GOOGLE_CALENDAR_TOKEN, GOOGLE_CALENDAR_ID
+    if not _service_account_calendar_configured():
+        raise ValueError("calendar_owner_permission_not_configured")
+
+    raw = os.getenv("ASHBEL_SHEETS_SERVICE_ACCOUNT_JSON", "")
+    info = json.loads(raw)
+    if (info.get("type") != "service_account"
+            or info.get("token_uri") != "https://oauth2.googleapis.com/token"):
+        raise ValueError("calendar_credentials_invalid")
+    from google.oauth2.service_account import Credentials
+    from google.auth.transport.requests import Request
+    credentials = Credentials.from_service_account_info(
+        info, scopes=["https://www.googleapis.com/auth/calendar.events"])
+    credentials.refresh(Request())
+    if not credentials.token:
+        raise ValueError("calendar_authorization_failed")
+    return credentials.token, os.getenv("ASHBEL_CALENDAR_OWNER_ID", "").strip()
+
+
 
 @dataclass
 class CalendarEvent:
@@ -50,7 +86,7 @@ class EventResult:
 class CalendarService:
 
     def create_event(self, event: CalendarEvent) -> EventResult:
-        if GOOGLE_CALENDAR_TOKEN:
+        if GOOGLE_CALENDAR_TOKEN or _service_account_calendar_configured():
             return self._create_via_api(event)
         return self._create_via_deeplink(event)
 
@@ -138,10 +174,15 @@ class CalendarService:
                           "overrides": [{"method": "popup", "minutes": 10}]},
             "extendedProperties": {"private": {"asif_crm_task_id": event.task_id}},
         }
+        try:
+            bearer, calendar_id = _calendar_authorization()
+        except (ValueError, TypeError, KeyError, OSError):
+            return EventResult(success=False, mode="api",
+                               error="calendar_owner_permission_unverified")
         base = ("https://www.googleapis.com/calendar/v3/calendars/"
-                + urllib.parse.quote(GOOGLE_CALENDAR_ID, safe="") + "/events")
+                + urllib.parse.quote(calendar_id, safe="") + "/events")
         target = base + "/" + urllib.parse.quote(event_id, safe="")
-        headers = {"Authorization": "Bearer " + GOOGLE_CALENDAR_TOKEN,
+        headers = {"Authorization": "Bearer " + bearer,
                    "Content-Type": "application/json"}
 
         def request(url, method="GET", payload=None):
