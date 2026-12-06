@@ -64,6 +64,25 @@ def test_competitor_quote_must_not_become_manufacturing_cost():
     assert answer["status"] == "blocked" and answer["amount_ils"] is None
 
 
+def test_model_cannot_add_roller_shutter_or_change_glazing_from_owner_text():
+    # Even if the workbook holds such a package at this size, the owner's
+    # message lacks proof for the specific option requested by the model.
+    row = source_row("7000 מונובלוק טריפלקס", 1500, 1200, 9999)
+    answer = pricing_reference.evaluate_openings(
+        "7000 מונובלוק בידודית 1500×1200",
+        [{"package": "7000 מונובלוק טריפלקס", "width_mm": 1500,
+          "height_mm": 1200}], rows=[HEADER, row])
+    assert answer["status"] == "blocked"
+
+
+def test_model_cannot_invent_quantity_greater_than_one():
+    answer = pricing_reference.evaluate_openings(
+        "7000 מונובלוק בידודית 1500×1200",
+        [{"package": "7000 מונובלוק בידודית", "width_mm": 1500,
+          "height_mm": 1200, "quantity": 3}], rows=SOURCE)
+    assert answer["status"] == "blocked"
+
+
 def test_hallucinated_dimensions_do_not_pass_owner_text_gate():
     answer = pricing_reference.evaluate_openings(
         "7000 מונובלוק בידודית 1500×1200",
