@@ -92,6 +92,17 @@ def _export_via_drive(info):
             "text": content, "via": "drive_export"}
 
 
+def _resolved_revision(document, text: str) -> str:
+    """Prefer native Google Docs revision, otherwise fingerprint live content.
+
+    The content hash is evidence for change detection, never a saved copy.
+    """
+    revision = str(document.get("revisionId") or "").strip()
+    return revision if revision and revision != "unavailable" else (
+        "sha256:" + hashlib.sha256(text.encode("utf-8")).hexdigest()
+    )
+
+
 def load_governing_spec():
     """Fetch and validate the live Docs version for the current owner request.
 
@@ -149,7 +160,9 @@ def load_governing_spec():
                 or "11א. מבחן סיום מחייב" not in text):
             raise ValueError("spec_version_or_shape_invalid")
         return {"health": "read_ok", "document_id": DOCUMENT_ID,
-                "revision": doc.get("revisionId", "unavailable"), "text": text}
+                "revision": _resolved_revision(doc, text),
+                "content_sha256": hashlib.sha256(text.encode("utf-8")).hexdigest(),
+                "text": text}
     except requests.HTTPError as exc:
         response = getattr(exc, "response", None)
         status = getattr(response, "status_code", None)
