@@ -101,6 +101,11 @@ def load_governing_spec():
             raise ValueError("spec_version_or_shape_invalid")
         return {"health": "read_ok", "document_id": DOCUMENT_ID,
                 "revision": doc.get("revisionId", "unavailable"), "text": text}
+    except requests.HTTPError as exc:
+        status = getattr(getattr(exc, "response", None), "status_code", None)
+        # Numeric status only; never include URL, response body, or access token.
+        log.warning("Governing specification provider HTTP status=%s", status)
+        return {"health": "unavailable", "error_code": "spec_provider_http_error"}
     except Exception as exc:
         # Log only the exception class, never provider response/body/credentials.
         log.warning("Governing specification unavailable: %s", type(exc).__name__)
