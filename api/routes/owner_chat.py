@@ -54,6 +54,23 @@ def _spoken_item(message, items, active):
     return None
 
 
+def _lead_for_owner_fact(message, state, context):
+    """Require one exact live lead identity, never fuzzy-match unrelated people."""
+    leads = context.get("prospect_records") or []
+    text = " ".join(str(message or "").split())
+    explicit = [row for row in leads
+                if ((row.get("id") and row["id"] in text)
+                    or (row.get("name") and row["name"] in text))]
+    unique = {row.get("id") for row in explicit}
+    if len(unique) == 1:
+        return explicit[0]
+    if len(unique) > 1:
+        return None
+    remembered = state.get("subject")
+    candidates = [row for row in leads if row.get("name") == remembered]
+    return candidates[0] if len(candidates) == 1 else None
+
+
 def _short(value, length):
     value = " ".join(str(value or "").split())
     if len(value) <= length:
@@ -200,6 +217,14 @@ def _model_answer(message, state, context, candidates, item, *, tool_results=Non
                          "last_queue": state.get("last_queue"), "tasks_already_shown": state.get("task_offset", 0),
                          "known_projects": [row["subject"] for row in context.get("actions", [])
                                             if row.get("kind") in {"customer", "supplier"} and row.get("disposition") != "completed"],
+                         "known_recent_lead": (
+                             [state["subject"]] if state.get("subject") else []),
+                         "matching_live_leads": [
+                             {"id": row["id"], "name": row["name"]}
+                             for row in context.get("prospect_records", [])
+                             if ((row.get("id") and row["id"] in message)
+                                 or (row.get("name") and row["name"] in message))
+                         ][:3],
                          "crm": evidence, "as_of": context.get("as_of_date_il"),
                          "links": sorted(links)[:15]}, ensure_ascii=False)
     live_spec = context.get("governing_spec") or {}
@@ -497,7 +522,22 @@ def _execute_plan(plan, source, context, items, item, state, message):
         fact = fact.strip()
         words = _topic_words(fact)
         if not item:
-            return _error("לאיזה פרויקט לשייך את העדכון?", 422)
+            lead = _lead_for_owner_fact(message, state, context)
+            if lead:
+                from services.integrations.lead_writeback import write_owner_lead_fact
+                result = write_owner_lead_fact(lead, fact, context, source_ref=SOURCE_REF)
+                if result.get("status") == "verified":
+                    changed = result.get("verified_changes") or {}
+                    detail = ("; ".join(f"{key}: {value}" for key, value in changed.items())
+                              if changed else "נשמר דיווח בלבד, ללא שינוי סטטוס משוער")
+                    return _receipt({
+                        "intent": "business_lead_update", "lead_id": lead["id"],
+                        "crm_cell": result["cell"], "replayed": result["replayed"],
+                        "verified_changes": changed,
+                    }, f"{lead['name']}\nהדיווח נרשם ונקרא בחזרה ב־CRM ({result['cell']}).\n{detail}",
+                        lead["name"])
+                return _error("עדכון הליד לא אומת: " + str(result.get("reason") or "unknown"), 409)
+            return _error("לא זוהתה רשומת ליד ייחודית. ציין שם לקוח מלא או מזהה ליד.", 422)
         for line in item.get("history", "").splitlines():
             saved = re.search(r"עדכון בעלים: (.*?) \| החלטת מנכ״ל:", line)
             if saved and _topic_words(saved.group(1)) == words:
