@@ -243,10 +243,34 @@ def process_event(event_id, context=None, clock=None):
                             next_action={'event_id': event_id, 'code': 'reconcile_provider_status',
                                          'execution': 'reconcile_persisted_evidence_only'})
         auditor = _run_role('auditor', event, context, trace_id, {'departments': departments, 'ceo_decision': decision})
+        # Genuine specialists are supplementary and can never override native
+        # permission/cost QA or mutate the source of truth. Each completed
+        # provider invocation (including separate QA) has a durable task trace.
+        ai_specialists = {'status': 'blocked_native_qa', 'specialists': {}}
+        if auditor.get('passed'):
+            try:
+                from services.business_events.ai_specialists import run_for_owner_review
+                ai_specialists = run_for_owner_review(event, context, selected_roles, trace_id)
+            except Exception as exc:
+                ai_specialists = {'status': 'unverified', 'error_code': type(exc).__name__,
+                                  'specialists': {}, 'external_execution': False}
+        if (ai_specialists.get('status') == 'qa_verified_advice_only'
+                and decision.get('review_message')):
+            advice = [
+                f"{role}: {value['next_action']}"
+                for role, value in ai_specialists.get('specialists', {}).items()
+                if value.get('status') == 'completed_advice_only'
+            ]
+            if advice:
+                decision['review_message'] += (
+                    "\nמומחים עצמאיים (ייעוץ פנימי, ללא ביצוע): "
+                    + " | ".join(advice)[:320])
         from services.integrations.crm_writeback import write_review_note
         writeback = (write_review_note(event, context, decision) if auditor['passed']
                      else {'status': 'not_attempted', 'reason': 'audit_rejected'})
-        output = {'mode': 'native_deterministic', 'departments': departments, 'ceo_decision': decision,
+        output = {'mode': 'native_governance_with_optional_ai_advice',
+                  'ai_specialists': ai_specialists,
+                  'departments': departments, 'ceo_decision': decision,
                   'independent_auditor': auditor, 'source_fingerprint': context['snapshot_sha256'],
                   'not_run_roles': [role for role in ROLES if role not in departments and role != 'auditor'],
                   'source_writeback': writeback,
