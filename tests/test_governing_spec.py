@@ -73,3 +73,46 @@ def test_live_spec_parser_reflects_revisions_not_stale_text():
     second = _example_document()
     second["tabs"][0]["documentTab"]["body"]["content"][0]["paragraph"]["elements"][0]["textRun"]["content"] = "גרסה 1.3\n"
     assert governing_spec._text_from_document(first) != governing_spec._text_from_document(second)
+
+
+def test_drive_fallback_uses_same_private_doc_and_real_content_hash(monkeypatch):
+    import requests
+    from google.oauth2.service_account import Credentials
+    monkeypatch.delenv("ASHBEL_GOVERNING_SPEC_DOC_ID", raising=False)
+    monkeypatch.setenv("ASHBEL_SHEETS_SERVICE_ACCOUNT_JSON", json.dumps({
+        "type": "service_account", "token_uri": "https://oauth2.googleapis.com/token"
+    }))
+    scopes = []
+    def fake_credentials(cls, info, scopes):
+        scopes_holder = tuple(scopes)
+        used_scopes.append(scopes_holder)
+        return type("Credential", (), {
+            "token": "test-token", "refresh": lambda self, req: None
+        })()
+    used_scopes = []
+    monkeypatch.setattr(Credentials, "from_service_account_info", classmethod(fake_credentials))
+    good_text = ("אסיף אלומיניום — אפיון מחייב מאוחד\n"
+                 "9. הרשאות וסיכונים\n11א. מבחן סיום מחייב\n" + "הוראה תקפה, עדכנית ומבוקרת.\n" * 180)
+    calls = []
+    class Stub:
+        def __init__(self, ok): self.ok = ok
+        def __enter__(self): return self
+        def __exit__(self, *args): return False
+        def raise_for_status(self):
+            if not self.ok:
+                response = requests.Response()
+                response.status_code = 403
+                raise requests.HTTPError(response=response)
+        def iter_content(self, size): yield good_text.encode("utf-8")
+    def fake_get(url, **kwargs):
+        calls.append(url)
+        return Stub("drive/v3/files/" in url)
+    monkeypatch.setattr(governing_spec.requests, "get", fake_get)
+    result = governing_spec.load_governing_spec()
+    assert result["health"] == "read_ok"
+    assert result["via"] == "drive_export"
+    assert result["text"] == good_text.strip()
+    assert result["revision"].startswith("sha256:")
+    assert governing_spec.DOCUMENT_ID in calls[0] and governing_spec.DOCUMENT_ID in calls[1]
+    assert governing_spec.DOCS_SCOPE in used_scopes[0]
+    assert governing_spec.DRIVE_SCOPE in used_scopes[1]
