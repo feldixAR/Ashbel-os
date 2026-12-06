@@ -28,7 +28,7 @@ def test_read_only_owner_calendar_probe_respects_existing_service_identity(monke
     monkeypatch.setattr(urllib.request, "urlopen", query)
     assert readiness._read_calendar_access() == "read_ok_write_not_verified"
     req = query.call_args.args[0]
-    assert req.method == "GET"
+    assert req.get_method() == "GET"
     assert "feldix%40gmail.com/events?maxResults=1" in req.full_url
     assert "TEST_ONLY" in req.headers["Authorization"]
 
