@@ -222,9 +222,9 @@ def _job_telegram_delivery(force: bool = False) -> dict:
 
         # Plain text, no Markdown parsing of potentially untrusted lead names.
         message = (
-            "AshbelOS — תוכנית פעולה יומית\\n"
-            f"לקוח: {lead.lead_name}\\n"
-            f"סיבה: {lead.reason}\\n"
+            "AshbelOS — תוכנית פעולה יומית\n"
+            f"לקוח: {lead.lead_name}\n"
+            f"סיבה: {lead.reason}\n"
             f"פעולה: {lead.deep_link}"
         )
         result = telegram_service.send(message, parse_mode=None)
