@@ -65,8 +65,8 @@ def _receipt(data, text, subject=None):
     return ok({**data, "message": text, "subject": subject})
 
 
-def _review(source, context, subject=None, scope="portfolio", *, roles=()):
-    result, status = _business_review(runtime, source, context, subject, scope, SOURCE_REF, roles=roles)
+def _review(source, context, subject=None, scope="portfolio", *, roles=(), question=None):
+    result, status = _business_review(runtime, source, context, subject, scope, SOURCE_REF, roles=roles, question=question)
     return result.get_json()["data"] if status == 200 else None
 
 
@@ -134,7 +134,7 @@ def _task_page(context, state, route):
 def _queue_reply(source, context, items, state, message, route, *, roles=()):
     words = _topic_words(message)
     calls = route in {"calls", "all_calls"} or (route == "more" and state.get("last_queue") == "calls")
-    data = _review(source, context, scope="deal_priorities" if route == "deals" else "portfolio", roles=roles)
+    data = _review(source, context, scope="deal_priorities" if route == "deals" else "portfolio", roles=roles, question=message)
     if not data:
         return _error("סקירת המשימות טרם אומתה. אפשר לנסות שוב.", 503)
     data = dict(data)
@@ -479,7 +479,7 @@ def _execute_plan(plan, source, context, items, item, state, message):
                               if isinstance(region, str) and 2 <= len(region.strip()) <= 40
                               and _topic_words(region) and _topic_words(region) in query}
                              )) if isinstance(regions, (list, tuple)) else ()
-        response, status = _business_review(runtime, source, context, None, "prospecting", SOURCE_REF, areas=areas)
+        response, status = _business_review(runtime, source, context, None, "prospecting", SOURCE_REF, areas=areas, question=message)
         if status != 200:
             return response, status
         data = response.get_json()["data"]
@@ -510,7 +510,7 @@ def _execute_plan(plan, source, context, items, item, state, message):
         return _receipt(data, f"{item['subject']}\nהעדכון נרשם ואומת ב־CRM ({data['crm_cell']}).", item["subject"])
 
     if route == "changes":
-        data = _review(source, context, item, "deal", roles=roles) if item else _review(source, context, roles=roles)
+        data = _review(source, context, item, "deal", roles=roles, question=message) if item else _review(source, context, roles=roles, question=message)
         if not data:
             return _error("סקירת השינויים טרם אומתה.", 503)
         explicit = _spoken_item(message, items, None)
@@ -521,7 +521,7 @@ def _execute_plan(plan, source, context, items, item, state, message):
     if route in {"update", "project"} and not item:
         return _error("לאיזה פרויקט או לקוח התכוונת?", 422)
     if route == "project":
-        data = _review(source, context, item, "deal", roles=roles)
+        data = _review(source, context, item, "deal", roles=roles, question=message)
         if not data:
             return _error("בדיקת הפרויקט טרם אומתה. אפשר לנסות שוב.", 503)
         text = f"{item['subject']}\n{_short(item['status'], 205)}"
