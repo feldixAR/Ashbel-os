@@ -1,7 +1,17 @@
 """Acceptance safeguards for live governing spec in free-language owner chat."""
 from unittest.mock import Mock
 
+import pytest
+from flask import Flask
+
 from api.routes import owner_chat
+
+
+@pytest.fixture(autouse=True)
+def _flask_context():
+    app = Flask(__name__)
+    with app.app_context():
+        yield
 
 
 def _base(monkeypatch):
