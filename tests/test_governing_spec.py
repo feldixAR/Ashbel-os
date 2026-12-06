@@ -116,3 +116,14 @@ def test_drive_fallback_uses_same_private_doc_and_real_content_hash(monkeypatch)
     assert governing_spec.DOCUMENT_ID in calls[0] and governing_spec.DOCUMENT_ID in calls[1]
     assert governing_spec.DOCS_SCOPE in used_scopes[0]
     assert governing_spec.DRIVE_SCOPE in used_scopes[1]
+
+
+def test_revision_unavailable_is_fresh_content_hash():
+    first = "אסיף אלומיניום — גרסה תקפה א"
+    second = "אסיף אלומיניום — גרסה תקפה ב"
+    a = governing_spec._resolved_revision({}, first)
+    b = governing_spec._resolved_revision({"revisionId": "unavailable"}, second)
+    assert a.startswith("sha256:")
+    assert b.startswith("sha256:")
+    assert a != b
+    assert governing_spec._resolved_revision({"revisionId": "rev-native"}, first) == "rev-native"

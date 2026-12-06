@@ -191,7 +191,9 @@ def _record_owner_update(runtime, source, context, item, update, source_ref, del
     answer += f"\nהעדכון נשמר ונקרא בחזרה ב־CRM ({writeback['cell']})."
     return ok({"message": answer, "intent": "business_update", "event_id": event_id,
                "trace_id": record["trace_id"], "crm_cell": writeback["cell"],
-               "departments": sorted(output.get("departments", {})), "duplicate": receipt["duplicate"]})
+               "departments": sorted(output.get("departments", {})),
+                "calendar_sync": writeback.get("calendar_sync", {"status": "not_attempted"}),
+                "duplicate": receipt["duplicate"]})
 
 
 
@@ -248,7 +250,9 @@ def _business_review(runtime, source, context, item, review, source_ref, *, area
     return ok({"message": decision["review_message"], "intent": "business_review",
                "context_event_id": event_id if item else None,
                "event_id": event_id, "trace_id": event["trace_id"],
-               "departments": sorted(output.get("departments", {})), "duplicate": receipt["duplicate"]})
+               "departments": sorted(output.get("departments", {})),
+               "ai_specialists": output.get("ai_specialists", {"status": "not_run"}),
+               "duplicate": receipt["duplicate"]})
 
 
 def _topic_words(text):

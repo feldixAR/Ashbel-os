@@ -68,7 +68,94 @@ def _load_rows():
         return response.json().get("values", [])
 
 
-def evaluate_openings(message, openings, *, rows=None):
+_SCENARIO_FIELDS = {
+    "installation_ils_ex_vat": "התקנה",
+    "transport_ils_ex_vat": "הובלה",
+    "ancillary_ils_ex_vat": "יתר עלויות",
+    "contingency_ils_ex_vat": "רזרבה",
+    "sale_ils_ex_vat": "מחיר מכירה",
+}
+
+
+def _scenario_number(value, *, allow_zero=False):
+    if isinstance(value, bool):
+        return None
+    try:
+        x = float(str(value).replace(",", "").replace("₪", "").strip())
+    except (ValueError, TypeError, OverflowError):
+        return None
+    if not x.is_integer() or x > 10_000_000 or x < (0 if allow_zero else 1):
+        return None
+    return int(x)
+
+
+def _stated_in_message(message, label, value):
+    """Reject a model-supplied amount not explicitly linked to its role in source."""
+    value = str(value)
+    amount = re.escape(value)
+    # 1000 and 1,000 are the same printed amount. Do not treat a dimension
+    # as proof of a cash-flow cost without its field label.
+    if len(value) > 3:
+        amount = r"(?:%s|%s)" % (re.escape(value), re.escape(f"{int(value):,}"))
+    return bool(re.search(re.escape(label) + r"[^\n\d]{0,35}₪?\s*" + amount
+                          + r"(?!\d)", message))
+
+
+def evaluate_owner_scenario(message, reference_manufacturing, scenario):
+    """Optional owner-stated illustrative project economics, never a supplier quote.
+
+    A complete scenario requires every cost, a selling price, and an explicit
+    declaration that the numbers are before VAT. Missing data stays unknown.
+    No default discount, no inferred installation and no margin based on partial
+    source rows. A provisional procurement discount is separately labeled.
+    """
+    blocked = {"status": "blocked", "reason": "incomplete_or_unproven_scenario",
+               "full_cost_ils_ex_vat": None, "contribution_ils_ex_vat": None}
+    if (not isinstance(scenario, dict)
+            or "לפני מע" not in message
+            or not isinstance(reference_manufacturing, int)):
+        return blocked
+    costs = {}
+    for key, label in _SCENARIO_FIELDS.items():
+        amount = _scenario_number(scenario.get(key), allow_zero=(key != "sale_ils_ex_vat"))
+        if amount is None or not _stated_in_message(message, label, amount):
+            return blocked
+        costs[key] = amount
+    discount = _scenario_number(scenario.get("procurement_discount_pct", 0),
+                                allow_zero=True)
+    if discount is None or discount > 20:
+        return blocked
+    if discount and not (
+        re.search(r"הנחת רכש[^\n\d]{0,25}" + str(discount) + r"\s*%", message)
+        or re.search(str(discount) + r"\s*%[^\n]{0,25}הנחת רכש", message)
+    ):
+        return blocked
+    manufacturing_after_discount = round(reference_manufacturing * (100 - discount) / 100)
+    full_cost = manufacturing_after_discount + sum(
+        costs[key] for key in _SCENARIO_FIELDS if key != "sale_ils_ex_vat"
+    )
+    sale = costs["sale_ils_ex_vat"]
+    contribution = sale - full_cost
+    return {
+        "status": "illustrative_only",
+        "manufacturing_reference_ils_ex_vat": reference_manufacturing,
+        "procurement_discount_pct": discount,
+        "manufacturing_after_hypothetical_discount_ils_ex_vat": manufacturing_after_discount,
+        "installation_ils_ex_vat": costs["installation_ils_ex_vat"],
+        "transport_ils_ex_vat": costs["transport_ils_ex_vat"],
+        "ancillary_ils_ex_vat": costs["ancillary_ils_ex_vat"],
+        "contingency_ils_ex_vat": costs["contingency_ils_ex_vat"],
+        "full_cost_ils_ex_vat": full_cost,
+        "sale_scenario_ils_ex_vat": sale,
+        "contribution_ils_ex_vat": contribution,
+        "contribution_margin_pct": round(100 * contribution / sale, 2),
+        "supplier_price_verified": False,
+        "cashflow_verified": False,
+        "binding_quote": False,
+    }
+
+
+def evaluate_openings(message, openings, *, rows=None, scenario=None):
     """Exact supported source-row lookup, without arbitrary cost extrapolation.
 
     Validate every dimension against the original owner message rather than
@@ -153,11 +240,12 @@ def evaluate_openings(message, openings, *, rows=None):
                 "matched": matched, "missing": missing, "amount_ils": None,
                 "source": WORKBOOK_URL}
 
+    reference_total = sum(item["reference_subtotal_ils_ex_vat"] for item in matched)
     return {
         "status": "reference_only",
         "openings": matched,
-        "reference_manufacturing_ils_ex_vat": sum(
-            item["reference_subtotal_ils_ex_vat"] for item in matched),
+        "reference_manufacturing_ils_ex_vat": reference_total,
+        "scenario": evaluate_owner_scenario(message, reference_total, scenario) if scenario is not None else None,
         "total_cost_ils": None, "selling_price_ils": None, "profit_ils": None,
         "missing": ["התקנה מאומתת", "הובלה ומדידות", "יתר עלויות ורזרבה",
                     "ספק/מנוע/מינימום מאומתים", "תנאי תשלום"],
