@@ -1,0 +1,196 @@
+"""Bounded real specialist consultation with a separate model QA gate.
+
+Deterministic governance remains authoritative for money, permissions and CRM.
+Advice has no external side effects and is opt-in for verified owner reviews.
+"""
+import concurrent.futures
+import datetime as dt
+import json
+import os
+import re
+
+from services.business_events.departments import CONTRACTS
+
+ROLES = ("sales", "engineering", "procurement", "pricing", "operations",
+         "finance", "marketing", "strategy")
+UNSAFE = re.compile(r"https?://|₪|(?:שלחתי|גביתי|חתמנו|התחייבנו|הזמנתי)")
+
+
+def enabled():
+    return os.getenv("ASHBEL_AI_SPECIALISTS_ENABLED", "false").lower() == "true"
+
+
+def _invoke_model(name, system, prompt, max_tokens=360, timeout=7):
+    from routing.model_registry import get_model
+    from routing.model_router import model_router
+    from routing.fallback_policy import FALLBACK_RESPONSE
+    model = get_model(name)
+    if model is None:
+        raise RuntimeError("model_not_registered")
+    result = model_router.call_model(model, system, prompt, max_tokens,
+                                     use_cache=False, timeout=timeout)
+    if not isinstance(result, str) or not result.strip() or result.strip() == FALLBACK_RESPONSE:
+        raise RuntimeError("model_unavailable")
+    return result.strip()
+
+
+def _payload(event, context):
+    subject = (event.get("facts") or {}).get("work_item_subject")
+    work = context.get("actions") or []
+    items = ([r for r in work if r.get("subject") == subject][:1]
+             if subject else [r for r in work if r.get("disposition") != "completed"][:3])
+    evidence = []
+    refs = []
+    for item in items:
+        ref = (item.get("evidence") or {}).get("range")
+        if ref:
+            refs.append(ref)
+            evidence.append({
+                "subject": str(item.get("subject", ""))[:130],
+                "status": str(item.get("status", ""))[:220],
+                "action": str(item.get("action", ""))[:220],
+                "due_date": item.get("due_date"),
+                "owner": str(item.get("owner", ""))[:80],
+                "ref": ref,
+            })
+    rules = context.get("governing_spec") or {}
+    return {
+        "source_ref": event.get("source_ref"),
+        "source_fingerprint": context.get("snapshot_sha256"),
+        "spec_revision": rules.get("revision"),
+        "rules_excerpt": str(rules.get("text") or "")[:1100]
+            if rules.get("health") == "read_ok" else "",
+        "scope": (event.get("facts") or {}).get("review_scope"),
+        "owner_question": str((event.get("facts") or {}).get("owner_question") or "")[:650],
+        "items": evidence, "allowed_refs": refs,
+    }
+
+
+def _validated(raw, role, allowed):
+    fence = chr(96) * 3
+    data = json.loads(raw.strip().removeprefix(fence + "json")
+                      .removesuffix(fence).strip())
+    if not isinstance(data, dict) or data.get("role") != role:
+        raise ValueError("wrong_role")
+    a, step, missing, refs = (data.get(k) for k in (
+        "assessment", "next_action", "missing", "evidence_refs"))
+    if not (isinstance(a, str) and 1 <= len(a.strip()) <= 240
+            and isinstance(step, str) and 1 <= len(step.strip()) <= 180
+            and isinstance(missing, list) and len(missing) <= 3
+            and all(isinstance(v, str) and 1 <= len(v) <= 120 for v in missing)
+            and isinstance(refs, list) and refs and
+            all(isinstance(v, str) and v in allowed for v in refs)):
+        raise ValueError("unproven_or_invalid_advice")
+    if UNSAFE.search("\n".join([a, step, *missing])):
+        raise ValueError("unsupported_outbound_or_money_claim")
+    return {"role": role, "assessment": a.strip(), "next_action": step.strip(),
+            "missing": missing, "evidence_refs": list(dict.fromkeys(refs)),
+            "external_execution": False}
+
+
+def _traced(role, event, context, trace_id, source):
+    from services.storage.db import get_session
+    from services.storage.models.task import TaskModel
+    from services.storage.models.base import new_uuid
+
+    tid = new_uuid()
+    agent_id = "asif_llm_" + role
+    with get_session() as session:
+        session.add(TaskModel(
+            id=tid, type="business_event_ai_specialist", action=role,
+            status="running", agent_id=agent_id, trace_id=trace_id,
+            started_at=dt.datetime.now(dt.timezone.utc).isoformat(), risk_level=1,
+            input_data={"event_id": event["id"], "source_ref": event["source_ref"],
+                        "source_fingerprint": context.get("snapshot_sha256"),
+                        "contract": CONTRACTS[role]},
+        ))
+    output = {"status": "failed", "role": role,
+              "task_id": tid, "agent_id": agent_id}
+    try:
+        system = ("You are Asif Aluminum independent specialist for " + role +
+                  ". Contract: " + CONTRACTS[role] +
+                  ". Evidence-only, no fabricated values or completed actions. "
+                  "No contact, spending, changing records or binding quotes. "
+                  "Reply strict JSON keys role, assessment, next_action, "
+                  "missing (up to 3 strings), evidence_refs (actual source ranges).")
+        answer = _invoke_model("claude_haiku", system,
+                               json.dumps(source, ensure_ascii=False))
+        output = {**_validated(answer, role, source["allowed_refs"]),
+                  "status": "completed_advice_only", "model": "claude_haiku",
+                  "task_id": tid, "agent_id": agent_id}
+    except Exception as exc:
+        output["error_code"] = type(exc).__name__
+    finally:
+        with get_session() as session:
+            task = session.get(TaskModel, tid)
+            task.status = "done" if output["status"] == "completed_advice_only" else "failed"
+            task.output_data = output
+            task.model_used = "claude_haiku" if task.status == "done" else None
+            task.completed_at = dt.datetime.now(dt.timezone.utc).isoformat()
+    return output
+
+
+def _independent_qa(source, answers):
+    if not answers:
+        return {"passed": False, "reason": "no_verified_specialists"}
+    try:
+        raw = _invoke_model(
+            "claude_sonnet",
+            "You are independent QA. Reject unsupported specialist evidence, "
+            "money, outward action and missing source. Reply strict JSON with "
+            "passed (boolean) and reason (short text). Read-only.",
+            json.dumps({"source": source, "specialists": answers}, ensure_ascii=False),
+            max_tokens=190, timeout=6,
+        )
+        fence = chr(96) * 3
+        result = json.loads(raw.removeprefix(fence + "json").removesuffix(fence).strip())
+        if (not isinstance(result, dict) or type(result.get("passed")) is not bool
+                or not isinstance(result.get("reason"), str)
+                or len(result["reason"]) > 180):
+            raise ValueError("invalid_qa_result")
+        return {"passed": result["passed"], "reason": result["reason"],
+                "model": "claude_sonnet", "status": "provider_checked"}
+    except Exception as exc:
+        return {"passed": False, "reason": type(exc).__name__, "status": "unverified"}
+
+
+def run_for_owner_review(event, context, roles, trace_id):
+    """Two genuine model specialists in parallel plus independent model QA.
+
+    Only owner-origin read-only reviews. No background/cron AI expenditure.
+    Failures never masquerade as model success or authorize external action.
+    """
+    if not enabled():
+        return {"status": "disabled", "specialists": {}}
+    if (event.get("event_type") != "source.snapshot"
+            or event.get("source_ref") not in
+            {"ashbelos:owner-telegram", "ashbelos:owner-console"}):
+        return {"status": "not_applicable", "specialists": {}}
+    if (context.get("health") != "read_ok"
+            or not context.get("snapshot_sha256")):
+        return {"status": "blocked", "reason": "source_unavailable", "specialists": {}}
+    if (os.getenv("ASHBEL_LIVE_SPEC_REQUIRED", "false").lower() == "true"
+            and (context.get("governing_spec") or {}).get("health") != "read_ok"):
+        return {"status": "blocked", "reason": "governing_spec_unavailable", "specialists": {}}
+    selected = [r for r in ROLES if r in roles]
+    scope = (event.get("facts") or {}).get("review_scope")
+    if scope == "prospecting":
+        selected.sort(key=lambda r: 0 if r == "marketing" else 1)
+    if scope in {"deal", "deal_priorities"}:
+        selected.sort(key=lambda r: 0 if r == "sales" else 1)
+    selected = selected[:2]
+    source = _payload(event, context)
+    if not selected or not source["allowed_refs"]:
+        return {"status": "not_applicable", "specialists": {}}
+
+    with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
+        jobs = {r: pool.submit(_traced, r, event, context, trace_id, source)
+                for r in selected}
+        answers = {r: job.result() for r, job in jobs.items()}
+    accepted = {r: value for r, value in answers.items()
+                if value.get("status") == "completed_advice_only"}
+    qa = _independent_qa(source, accepted)
+    return {"status": "qa_verified_advice_only" if qa["passed"] else "unverified",
+            "specialists": answers, "qa": qa,
+            "external_execution": False,
+            "source_fingerprint": context["snapshot_sha256"]}
