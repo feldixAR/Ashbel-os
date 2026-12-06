@@ -135,7 +135,18 @@ def telegram_owner_webhook():
 
     raw_text = message.get("text")
     text = raw_text.strip() if isinstance(raw_text, str) else ""
-    reply_text = "אפשר לכתוב לי, למשל: מה המשימות שלי להיום? או לעדכן אותי מה חדש באחת העסקאות."
+    attachment = message.get("document")
+    document = isinstance(attachment, dict)
+    document_error = None
+    if document:
+        try:
+            text = telegram_owner.owner_document_as_text(attachment, message.get("caption", ""))
+        except ValueError as exc:
+            # A partial or unreadable plan must never turn into a priced quote.
+            document_error = str(exc)
+            text = ""
+    reply_text = (document_error or
+                  "אפשר לכתוב לי, למשל: מה המשימות שלי להיום? או לעדכן אותי מה חדש באחת העסקאות.")
     trace = {}
     if text and not text.startswith("/"):
         try:
@@ -144,7 +155,9 @@ def telegram_owner_webhook():
                 if "turns" not in state and state.get("last_request") and state.get("last_answer"):
                     state["turns"] = [{"user": state["last_request"], "assistant": state["last_answer"]}]
                 from api.routes.owner_chat import respond
-                response, status = respond(text, {**state, "delivery_id": f"telegram-owner-{owner}-{message_id}"})
+                response, status = respond(
+                    text, {**state, "delivery_id": f"telegram-owner-{owner}-{message_id}",
+                           "read_only_document": document})
             else:
                 response, status = _business_update(
                     text, state.get("previous_event_id"), state.get("pending_message"),
