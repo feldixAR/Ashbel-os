@@ -120,6 +120,17 @@ def create_app() -> Flask:
         from services.storage.db import health_check
         return ok({"status": "ok", "db": health_check()})
 
+    # Read-only canary: verify whether the existing Sheets service account can
+    # access the one canonical operating specification before enforcing it.
+    # No impact on owner requests until availability has been proved live.
+    try:
+        from services.integrations.governing_spec import load_governing_spec
+        spec = load_governing_spec()
+        log.warning("[App] governing_spec_canary health=%s revision=%s",
+                    spec.get("health"), spec.get("revision", "unavailable"))
+    except Exception:
+        log.warning("[App] governing_spec_canary health=unavailable")
+
     log.info("[App] AshbalOS API ready")
 
     # Start autonomous revenue scheduler

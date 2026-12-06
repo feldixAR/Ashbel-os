@@ -1,0 +1,107 @@
+"""Read the current unified owner-approved operating specification, never a copy.
+
+This adapter is read-only and fail closed. Only the configured Google Docs ID
+is accepted. The credential is the service account already used by business_source;
+no new system of record, database, token cache or scheduler is created.
+"""
+from __future__ import annotations
+
+import json
+import logging
+import os
+import re
+from urllib.parse import quote
+
+import requests
+
+log = logging.getLogger(__name__)
+
+DOCUMENT_ID = "1jb3OHxdSBFy5iQWste3L9qfcPW3hODoC7QZbropkydo"
+DOCS_SCOPE = "https://www.googleapis.com/auth/documents.readonly"
+_MAX_RESPONSE_BYTES = 750_000
+_MAX_TEXT_CHARS = 35_000
+_EXPECTED_TITLE = "אסיף אלומיניום"
+
+
+def _paragraphs(elements):
+    """Extract Google Docs paragraph text without trusting embedded links."""
+    result = []
+    for item in elements or []:
+        paragraph = item.get("paragraph", {})
+        runs = paragraph.get("elements", [])
+        text = "".join(
+            run.get("textRun", {}).get("content", "")
+            for run in runs if isinstance(run, dict)
+        ).strip()
+        if text:
+            result.append(text)
+        for cell in item.get("table", {}).get("tableRows", []):
+            for entry in cell.get("tableCells", []):
+                result.extend(_paragraphs(entry.get("content", [])))
+    return result
+
+
+def _text_from_document(doc):
+    paragraphs = _paragraphs(doc.get("body", {}).get("content", []))
+    def add_tabs(tabs):
+        for tab in tabs or []:
+            paragraphs.extend(_paragraphs(
+                tab.get("documentTab", {}).get("body", {}).get("content", [])))
+            add_tabs(tab.get("childTabs", []))
+    if not paragraphs:
+        add_tabs(doc.get("tabs", []))
+    # Preserve wording, dates, and section order from the live document.
+    return "\n".join(paragraphs).strip()
+
+
+def load_governing_spec():
+    """Fetch and validate the live Docs version for the current owner request.
+
+    Does not silently fall back to a stale/hardcoded copy; no secret values or
+    provider response bodies are logged or returned on failure.
+    """
+    if os.environ.get("ASHBEL_GOVERNING_SPEC_DOC_ID", DOCUMENT_ID) != DOCUMENT_ID:
+        return {"health": "blocked", "error_code": "unexpected_spec_document"}
+    raw = os.environ.get("ASHBEL_SHEETS_SERVICE_ACCOUNT_JSON", "")
+    if not raw:
+        return {"health": "unavailable", "error_code": "google_credentials_missing"}
+
+    try:
+        from google.oauth2.service_account import Credentials
+        from google.auth.transport.requests import Request
+
+        info = json.loads(raw)
+        if (info.get("type") != "service_account"
+                or info.get("token_uri") != "https://oauth2.googleapis.com/token"):
+            raise ValueError("credentials_untrusted")
+        credentials = Credentials.from_service_account_info(info, scopes=[DOCS_SCOPE])
+        credentials.refresh(Request(session=requests.Session()))
+        url = "https://docs.googleapis.com/v1/documents/" + quote(DOCUMENT_ID, safe="")
+        with requests.get(
+            url,
+            headers={"Authorization": "Bearer " + credentials.token},
+            params={"includeTabsContent": "true"},
+            timeout=(5, 12),
+            allow_redirects=False,
+            stream=True,
+        ) as response:
+            response.raise_for_status()
+            chunks, size = [], 0
+            for chunk in response.iter_content(64 * 1024):
+                size += len(chunk)
+                if size > _MAX_RESPONSE_BYTES:
+                    raise ValueError("spec_response_oversized")
+                chunks.append(chunk)
+        doc = json.loads(b"".join(chunks))
+        text = _text_from_document(doc)
+        if (not _EXPECTED_TITLE in doc.get("title", "")
+                or not 3000 <= len(text) <= _MAX_TEXT_CHARS
+                or "9. הרשאות וסיכונים" not in text
+                or "11א. מבחן סיום מחייב" not in text):
+            raise ValueError("spec_version_or_shape_invalid")
+        return {"health": "read_ok", "document_id": DOCUMENT_ID,
+                "revision": doc.get("revisionId", "unavailable"), "text": text}
+    except Exception as exc:
+        # Log only the exception class, never provider response/body/credentials.
+        log.warning("Governing specification unavailable: %s", type(exc).__name__)
+        return {"health": "unavailable", "error_code": "spec_read_failed"}
