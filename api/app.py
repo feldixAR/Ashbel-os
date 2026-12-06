@@ -141,6 +141,27 @@ def create_app() -> Flask:
         except Exception:
             log.warning("[App] source_readiness unavailable")
 
+    # The existing owner chatbot already has its own private reply route;
+    # scheduled/customer Telegram sends remain independently disabled.
+    # Reconcile Telegram's real webhook in an asynchronous, fail-closed boot
+    # check, never in tests. No new scheduler, service or customer message.
+    if (os.getenv("ENV", "").lower() not in {"test", "testing"}
+            and os.getenv("TELEGRAM_OWNER_CHAT_ENABLED", "").lower() == "true"):
+        from threading import Thread
+        from services.telegram_owner import ensure_owner_webhook
+
+        def owner_webhook_boot_check():
+            # The exact service domain was verified against the EXISTING
+            # Railway service; never overwrite an unrelated webhook.
+            try:
+                status = ensure_owner_webhook("ashbel-os-production.up.railway.app")
+            except Exception as exc:
+                status = "unverified_" + type(exc).__name__
+            log.warning("[App] owner_webhook_canary status=%s", status)
+
+        Thread(target=owner_webhook_boot_check,
+               name="owner-webhook-once", daemon=True).start()
+
     log.info("[App] AshbalOS API ready")
 
     # Start autonomous revenue scheduler
