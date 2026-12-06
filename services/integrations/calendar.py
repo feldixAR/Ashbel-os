@@ -83,6 +83,58 @@ class EventResult:
     error:      Optional[str]  = None
 
 
+def _find_existing_owner_calendar_event(get, base: str,
+                                        event: CalendarEvent):
+    """Find an already-linked task by private marker, then adopt one legacy event.
+
+    A unique historical event must have the same date, a name contained in the
+    title, the canonical CRM document link in its description, and no guests.
+    In case of ambiguity BLOCK instead of duplicating or overwriting it.
+    """
+    private_query = urllib.parse.urlencode({
+        "privateExtendedProperty": "asif_crm_task_id=" + event.task_id,
+        "maxResults": "20", "showDeleted": "false",
+    })
+    marked = get(base + "?" + private_query).get("items", [])
+    if len(marked) > 1:
+        return None, "calendar_existing_identity_ambiguous"
+    if len(marked) == 1:
+        return marked[0], None
+
+    name = event.task_id.removeprefix("ASIF:work_queue:").split(" · ")[0].strip()
+    if len(name) < 5:
+        return None, None
+    local_day = datetime.date.fromisoformat(event.date)
+    local_start = datetime.datetime.combine(
+        local_day, datetime.time.min, ZoneInfo("Asia/Jerusalem"))
+    local_end = local_start + datetime.timedelta(days=1)
+    query = urllib.parse.urlencode({
+        "q": name, "timeMin": local_start.isoformat(),
+        "timeMax": local_end.isoformat(), "maxResults": "50",
+        "singleEvents": "true", "showDeleted": "false",
+    })
+    candidates = get(base + "?" + query).get("items", [])
+    # Existing manually created but CRM-linked reminders are not new tasks.
+    crm_document = "1Ky38uQqsT1un6HwiDauuiKmgOg398dj7Z2hRkc2PVrU"
+    matching = []
+    for candidate in candidates:
+        if (candidate.get("status") == "cancelled"
+                or candidate.get("attendees")
+                or name not in candidate.get("summary", "")
+                or crm_document not in candidate.get("description", "")):
+            continue
+        start = candidate.get("start") or {}
+        if str(start.get("dateTime") or start.get("date") or "")[:10] != event.date:
+            continue
+        prior = (candidate.get("extendedProperties") or {}).get("private") or {}
+        if prior.get("asif_crm_task_id") not in (None, event.task_id):
+            return None, "calendar_existing_identity_conflict"
+        matching.append(candidate)
+    if len(matching) > 1:
+        return None, "calendar_existing_identity_ambiguous"
+    return (matching[0] if matching else None), None
+
+
 class CalendarService:
 
     def create_event(self, event: CalendarEvent) -> EventResult:
@@ -198,14 +250,46 @@ class CalendarService:
                 if exc.code != 404:
                     raise
                 existing = None
+            # A real owner calendar may already contain reminders created from
+            # the same CRM before this application obtained calendar access.
+            # Search/adopt by task marker before ever POSTing a new event.
+            if existing is None and _service_account_calendar_configured():
+                candidate, conflict = _find_existing_owner_calendar_event(
+                    request, base, event)
+                if conflict:
+                    return EventResult(success=False, mode="api", error=conflict)
+                if candidate:
+                    candidate_id = str(candidate.get("id") or "")
+                    if not candidate_id or len(candidate_id) > 300:
+                        return EventResult(success=False, mode="api",
+                                           error="calendar_candidate_id_invalid")
+                    event_id = candidate_id
+                    target = base + "/" + urllib.parse.quote(event_id, safe="")
+                    existing = candidate
+                    # Preserve manually written context and the selected
+                    # time when the date itself has not changed.
+                    body["summary"] = str(existing.get("summary") or event.title)[:200]
+                    previous = str(existing.get("description") or "")
+                    if event.notes and event.notes not in previous:
+                        body["description"] = (previous + "\n\n" + event.notes).strip()[:3000]
+                    else:
+                        body["description"] = previous
+                    start = existing.get("start") or {}
+                    end = existing.get("end") or {}
+                    if (str(start.get("dateTime") or "")[:10] == event.date
+                            and start.get("dateTime") and end.get("dateTime")):
+                        body["start"] = start
+                        body["end"] = end
             if existing:
                 # Do not overwrite events if someone repurposed the same ID.
                 if (existing.get("extendedProperties", {}).get("private", {})
-                        .get("asif_crm_task_id") != event.task_id):
+                        .get("asif_crm_task_id") not in (None, event.task_id)):
                     return EventResult(success=False, mode="api",
                                        error="calendar_event_identity_mismatch")
-                if any(existing.get(key) != body.get(key) for key in
-                       ("summary", "description", "start", "end", "colorId", "reminders")):
+                if (any(existing.get(key) != body.get(key) for key in
+                        ("summary", "description", "start", "end", "colorId", "reminders"))
+                        or (existing.get("extendedProperties") or {}).get(
+                            "private", {}).get("asif_crm_task_id") != event.task_id):
                     request(target, "PATCH", {key: body[key] for key in
                             ("summary", "description", "start", "end",
                              "colorId", "attendees", "reminders", "extendedProperties")})
