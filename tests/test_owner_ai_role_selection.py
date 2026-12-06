@@ -1,6 +1,8 @@
 """Owner review must select genuine relevant business experts, preserve question."""
 import datetime as dt
 from unittest.mock import Mock
+from flask import Flask
+import pytest
 
 from services.business_events.departments import review_roles
 from api.routes import commands
@@ -11,6 +13,13 @@ def test_portfolio_and_deal_have_real_business_specialists_by_default():
     assert {"sales", "finance", "operations"}.issubset(set(review_roles("deal", [])))
     assert "auditor" not in review_roles("deal", [])
     assert "finance" not in review_roles("all_tasks", [])
+
+
+@pytest.fixture(autouse=True)
+def flask_context():
+    app = Flask(__name__)
+    with app.app_context():
+        yield
 
 
 def test_owner_question_is_bounded_in_source_event_and_changes_fingerprint(monkeypatch):
