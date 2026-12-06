@@ -184,116 +184,85 @@ def _job_learning_cycle():
 
 
 def _job_telegram_delivery(force: bool = False) -> dict:
-    """
-    Axis 6 — automated Telegram delivery of top daily lead.
-
-    Idempotency: distributed DB lock via INSERT + IntegrityError.
-    All Gunicorn workers race to INSERT a SentNotification row for
-    (lead_id, delivery_date). The UNIQUE constraint ensures exactly one
-    worker succeeds; the rest receive IntegrityError and skip delivery.
-
-    force=True skips the DB lock (used by /api/tasks/run-scheduler-now).
-    """
+    """Owner-only daily lead brief; no outgoing sends without explicit opt-in."""
     import pytz
-    from sqlalchemy.exc import IntegrityError
 
-    pid   = os.getpid()
+    from services.telegram_service import telegram_service
+
+    # Do not calculate a lead plan or mark delivery in the database while
+    # outgoing messaging is disabled. This must not trigger contact with leads.
+    if telegram_service._outbound_blocked():
+        log.info("[Scheduler] telegram_delivery_job: skipped — outbound disabled")
+        return {"status": "skipped", "reason": "outbound_disabled"}
+
+    pid = os.getpid()
     il_tz = pytz.timezone("Asia/Jerusalem")
-    today = datetime.datetime.now(il_tz).strftime("%Y-%m-%d")
+    today_date = datetime.datetime.now(il_tz).date()
+    today = today_date.isoformat()
 
-    log.info(f"[Scheduler] telegram_delivery_job: job_started pid={pid} date={today}")
-
+    log.info("[Scheduler] telegram_delivery_job: job_started pid=%s date=%s", pid, today)
     try:
-        # ── 1. Generate plan ──────────────────────────────────────────────────
         from engines.outreach_engine import daily_outreach_summary
         summary = daily_outreach_summary()
-        log.info(
-            f"[Scheduler] telegram_delivery_job: plan_generated "
-            f"pid={pid} leads={len(summary.top_priorities)} date={today}"
-        )
+        log.info("[Scheduler] telegram_delivery_job: plan_generated pid=%s leads=%s",
+                 pid, len(summary.top_priorities))
 
         if not summary.top_priorities:
-            log.info(f"[Scheduler] telegram_delivery_job: no leads in plan pid={pid}, skipping")
             return {"status": "skipped", "reason": "no_leads", "date": today}
 
         lead = summary.top_priorities[0]
 
-        # ── 2. Race INSERT — only the winning worker proceeds ─────────────────
+        # Reuse the existing UNIQUE(lead_id, delivery_date) claim table.
+        # A failed send becomes retryable rather than recorded as sent.
         if not force:
-            from services.storage.db import SessionLocal
-            from services.storage.models.notification import SentNotificationModel
-            import datetime as _dt
-
-            today_date = datetime.datetime.now(il_tz).date()   # datetime.date object
-            db = SessionLocal()
-            try:
-                db.add(SentNotificationModel(
-                    lead_id=lead.lead_id,
-                    delivery_date=today_date,
-                    status="sent",
-                ))
-                db.commit()
-                log.info(
-                    f"[Scheduler] Worker {pid} - Lock acquired. "
-                    f"Sending Telegram delivery..."
-                )
-            except IntegrityError:
-                db.rollback()
-                log.info(
-                    f"[Scheduler] Worker {pid} - Duplicate detected. "
-                    f"Skipping delivery for Lead {lead.lead_id}."
-                )
-                return {"status": "skipped", "reason": "already_sent_today",
+            from services.notifications.telegram_service import _acquire_dedup_lock
+            if not _acquire_dedup_lock(lead.lead_id, today_date):
+                return {"status": "skipped", "reason": "already_claimed_today",
                         "lead_id": lead.lead_id, "date": today}
-            finally:
-                db.close()
 
-        # ── 3. Format message (exact Axis 5 format — unchanged) ───────────────
+        # Plain text, no Markdown parsing of potentially untrusted lead names.
         message = (
-            "🚀 *AshbelOS: Daily Action Plan*\n\n"
-            f"*Lead:* {lead.lead_name}\n"
-            f"*Reason:* {lead.reason}\n"
-            f"*Action:* [Click to Chat]({lead.deep_link})"
+            "AshbelOS — תוכנית פעולה יומית\n"
+            f"לקוח: {lead.lead_name}\n"
+            f"סיבה: {lead.reason}\n"
+            f"פעולה: {lead.deep_link}"
         )
+        result = telegram_service.send(message, parse_mode=None)
 
-        # ── 4. Send via Telegram ──────────────────────────────────────────────
-        from services.telegram_service import telegram_service
-        result = telegram_service.send(message)
+        if not force:
+            from services.notifications.telegram_service import _set_delivery_status
+            if not _set_delivery_status(
+                lead.lead_id, today_date,
+                "sent" if result.success else "failed"
+            ):
+                log.error("[Scheduler] telegram_delivery_job: delivery state unconfirmed")
+                return {"status": "failed", "error": "delivery_status_unconfirmed",
+                        "lead_id": lead.lead_id}
 
         if result.success:
-            log.info(
-                f"[Scheduler] telegram_delivery_job: delivery_sent "
-                f"pid={pid} lead={lead.lead_name} message_id={result.message_id} date={today}"
-            )
             from events.event_bus import event_bus
             import events.event_types as ET
             event_bus.publish(
                 ET.SCHEDULER_JOB_RAN,
                 payload={
-                    "job":        "telegram_delivery",
-                    "date":       today,
-                    "lead_name":  lead.lead_name,
-                    "channel":    lead.channel,
+                    "job": "telegram_delivery", "date": today,
+                    "lead_name": lead.lead_name, "channel": lead.channel,
                     "message_id": result.message_id,
                 },
             )
-            return {
-                "status":     "success",
-                "message_id": result.message_id,
-                "lead_name":  lead.lead_name,
-                "channel":    lead.channel,
-                "date":       today,
-            }
+            log.info("[Scheduler] telegram_delivery_job: delivered pid=%s message_id=%s",
+                     pid, result.message_id)
+            return {"status": "success", "message_id": result.message_id,
+                    "lead_name": lead.lead_name, "channel": lead.channel,
+                    "date": today}
 
-        log.error(
-            f"[Scheduler] telegram_delivery_job: delivery_failed "
-            f"pid={pid} lead={lead.lead_name} error={result.error}"
-        )
+        log.warning("[Scheduler] telegram_delivery_job: not sent pid=%s error=%s",
+                    pid, result.error)
         return {"status": "failed", "error": result.error, "lead_name": lead.lead_name}
 
-    except Exception as e:
-        log.error(f"[Scheduler] telegram_delivery_job crashed pid={pid}: {e}", exc_info=True)
-        return {"status": "error", "error": str(e)}
+    except Exception as exc:
+        log.exception("[Scheduler] telegram_delivery_job crashed pid=%s", pid)
+        return {"status": "error", "error": type(exc).__name__}
     finally:
         _record_last_run("telegram_delivery")
 

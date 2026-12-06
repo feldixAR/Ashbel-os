@@ -49,7 +49,7 @@ class TelegramService:
         log.info(f"[TelegramService] {msg}")
         return TelegramResult(success=False, error=msg)
 
-    def send(self, text: str, parse_mode: str = "Markdown") -> TelegramResult:
+    def send(self, text: str, parse_mode: str | None = "Markdown") -> TelegramResult:
         """
         Send a text message to the configured chat.
         Returns TelegramResult(success=True, message_id=...) on success.
@@ -66,10 +66,12 @@ class TelegramService:
 
         url = _TELEGRAM_API.format(token=self._token)
         payload = {
-            "chat_id":    self._chat_id,
-            "text":       text,
-            "parse_mode": parse_mode,
+            "chat_id": self._chat_id,
+            "text": text,
         }
+        # None means literal plain text. Do not send an empty/invalid parse mode.
+        if parse_mode:
+            payload["parse_mode"] = parse_mode
 
         try:
             resp = httpx.post(url, json=payload, timeout=10.0)
