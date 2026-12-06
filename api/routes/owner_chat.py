@@ -18,9 +18,9 @@ from services.integrations.business_source import context_plan, load_business_co
 log = logging.getLogger(__name__)
 SOURCE_REF = "ashbelos:owner-telegram"
 _QUEUE_TOOLS = {"tasks", "all_tasks", "more", "calls", "all_calls", "deals"}
-_ACTION_TOOLS = _QUEUE_TOOLS | {"contact_cards", "call_brief", "prospecting", "project", "changes", "update", "external_action"}
+_ACTION_TOOLS = _QUEUE_TOOLS | {"contact_cards", "call_brief", "prospecting", "project", "changes", "update", "external_action", "pricing"}
 _RESPONSE_TOOLS = {"answer", "research", "draft", "revision"}
-_INVESTIGATION_TOOLS = {"project", "changes", "prospecting", "tasks", "deals", "calls", "update", "external_action"}
+_INVESTIGATION_TOOLS = {"project", "changes", "prospecting", "tasks", "deals", "calls", "update", "external_action", "pricing"}
 
 # Conversation requirements from the unified AshbelOS specification, §2–5.
 _OPERATING_RULES = (
@@ -224,7 +224,12 @@ def _model_answer(message, state, context, candidates, item, *, tool_results=Non
         "אם ניתן לענות מהראיות, ענה ישירות. אם נדרש מידע מכלים, בחר כלים לפי מטרת המשתמש. "
         "לבדיקה אחת ולהצגת תוצאתה השתמש ישירות ב-intent המתאים. להשוואה, החלטה או שילוב תוצאות "
         "החזר intent=investigate ו-steps עם 1–3 אובייקטים עם intent ו-subject לפי הצורך. "
-        "ב-steps מותר project, changes, prospecting, tasks, deals, calls, update, external_action. בשילוב תיעוד עם בקשת טיוטה או ניתוח, בחר update עם fact ו-subject והשלם את יתר הבקשה בתשובה לאחר הכלים. external_action מסמן חלק שדורש אישור, ומאפשר להשלים את החלק הפנימי. "
+        "ב-steps מותר project, changes, prospecting, tasks, deals, calls, update, external_action, pricing. בשילוב תיעוד עם בקשת טיוטה או ניתוח, בחר update עם fact ו-subject והשלם את יתר הבקשה בתשובה לאחר הכלים. external_action מסמן חלק שדורש אישור, ומאפשר להשלים את החלק הפנימי. "
+        "תמחור פתחים חדשים = pricing. קלוט openings כרשימה של אובייקטים עם package, width_mm, height_mm, quantity, "
+        "ורק במידות שמופיעות בהודעת המשתמש. חבילות מותרות: 7000 מונובלוק בידודית, 4500 קיפ בידודית חלבית, "
+        "7000 ללא תריס, 7000 מונובלוק טריפלקס, 7000 מונובלוק קבוע תחתון. "
+        "אין להמיר הצעות לקוח לעלות ייצור או להמציא מחיר ממפרט חסר; הכלי יחסום התאמה חלקית. "
+        "בהודעת PDF או תוכנית חדשה ללא פרטי פתחים בתוכן נדרש חילוץ קובץ, לא מחיר משוער. "
         "לכל שלב אפשר לציין departments רק אם נדרשת מומחיות נוספת: "
         "sales, engineering, procurement, pricing, operations, finance, marketing, strategy, pmo, knowledge. "
         "בקרת מקור ו-QA מופעלות במנוע. "
@@ -242,13 +247,13 @@ def _model_answer(message, state, context, candidates, item, *, tool_results=Non
         "אם כבר הוצגו משימות והבעלים מציין שחסרים פריטים או מבקש את היתרה, בחר more להמשך. "
         "all_calls = כל השיחות, more = המשך הרשימה הקודמת, deals = עסקאות פעילות לקידום, "
         "project = לשלוף מצב קיים של לקוח או ספק, changes = שינוי מאז אתמול, "
-        "update = בעל העסק מדווח עובדה עסקית שהתרחשה ומבקש לתעד, external_action = לבצע פנייה או התחייבות, "
+        "update = בעל העסק מדווח עובדה עסקית שהתרחשה ומבקש לתעד, pricing = בדיקת תמחור ממקור חי למפרט חדש, external_action = לבצע פנייה או התחייבות, "
         "draft = להכין תוצר או טיוטה, revision = לשכתב תוצר קודם, research = לנתח מידע או לחקור שאלה, answer = שיחה אחרת. "
         "בקשה להכין טיוטת פנייה אינה external_action. תיקון כוונה אינו עדכון CRM. "
         "ל־prospecting מותר להחזיר areas רק עבור מיקומים מפורשים בבקשה או בבקשת האיתור הקודמת. "
         "ציין subject רק אם זו בדיוק רשומה אחת מ־known_projects שהבקשה עוסקת בה. "
         "ל־update החזר fact שהוא ציטוט רציף ומדויק של עובדה מדווחת בהודעה הנוכחית. "
-        "החזר JSON בלבד: intent, subject (מחרוזת או null), areas (רשימת מחרוזות), contact_ids (מזהי הרשומות שנבחרו), only_previous, steps, fact, answer. "
+        "החזר JSON בלבד: intent, subject (מחרוזת או null), areas (רשימת מחרוזות), contact_ids (מזהי הרשומות שנבחרו), only_previous, steps, fact, openings, answer. "
         "מלא answer רק עבור answer, research, draft או revision, עד 1000 תווים, או 1800 אם ביקש להרחיב."
     )
     user_prompt = _PRIVATE.sub("[פרטי קשר הוסרו]", prompt)
@@ -280,6 +285,8 @@ def _model_answer(message, state, context, candidates, item, *, tool_results=Non
                 plan = {"intent": intent, "subject": subject, "areas": result.get("areas") or []}
                 if isinstance(result.get("departments"), list):
                     plan["departments"] = result["departments"][:4]
+                if intent == "pricing" and isinstance(result.get("openings"), list):
+                    plan["openings"] = result["openings"][:20]
                 if intent == "call_brief" and result.get("only_previous") is True:
                     plan["only_previous"] = True
                 if intent == "contact_cards":
@@ -333,6 +340,17 @@ def respond(text, state):
     if not plan:
         return _receipt({"intent": "business_conversation_fallback"},
                         "ניתוח הבקשה התעכב. אפשר לנסות שוב בעוד רגע.")
+    # Independent execution gate: a persuasive free-text model response is
+    # not evidence of a priced opening. Require the live workbook tool.
+    pricing_input = (
+        re.search(r"(?:תמחור|לתמחר|מחיר|הצעת מחיר|מפרט חדש|קיבלתי מפרט)", message)
+        and (re.search(r"\d{3,4}\s*[×xX*]\s*\d{3,4}", message)
+             or "מפרט חדש" in message or "קיבלתי מפרט" in message)
+    )
+    if pricing_input and plan["intent"] not in {"pricing", "investigate"}:
+        return _receipt({"intent": "business_pricing", "pricing_status": "blocked"},
+                        "מפרט חדש מחייב חילוץ כל הפתחים ובדיקת מחיר מקור לפני סכום. "
+                        "הכלי לא אימת עדיין מחיר לכל הפרטים, לכן לא נוצר תמחור או הצעה.")
     if plan["intent"] != "investigate":
         return _execute_plan(plan, source, context, items, item, state, message)
 
@@ -385,6 +403,30 @@ def _execute_plan(plan, source, context, items, item, state, message):
             item = matching[0]
         elif route in {"update", "project", "changes"}:
             item = None
+    if route == "pricing":
+        from services.integrations.pricing_reference import evaluate_openings
+        analysis = evaluate_openings(message, plan.get("openings"))
+        if analysis["status"] != "reference_only":
+            details = ", ".join(str(part.get("line")) for part in analysis.get("missing", []))
+            return _receipt({"intent": "business_pricing", "pricing_status": "blocked",
+                             "pricing_reason": analysis.get("reason")},
+                            "אי אפשר לתמחר את כל הפתחים על סמך המחירון הנוכחי. "
+                            "חסרים מפרט מלא או שורות מקור תואמות"
+                            + (f" (פתחים: {details})." if details else ".")
+                            + "\nלא הוצגה עלות חסרה כאפס ולא נוצרה הצעה מחייבת.")
+        lines = [
+            f"{row['line']}. {row['package']} {row['width_mm']}×{row['height_mm']} "
+            f"×{row['quantity']}: ₪{row['reference_subtotal_ils_ex_vat']:,}"
+            for row in analysis["openings"]
+        ]
+        text = ("התאמה לצילום מקור OZ2075 בלבד, לא מחיר ספק מאומת למפרט חדש:\n"
+                + "\n".join(lines)
+                + f"\nסך ייצור להשוואה בלבד: ₪{analysis['reference_manufacturing_ils_ex_vat']:,} לפני מע״מ."
+                + "\nהתקנה, יתר עלויות, רזרבה ותנאי תשלום חסרים. "
+                "אין עדיין מחיר מכירה או רווח מאומת ולא ניתן לשלוח הצעה מחייבת."
+                + "\nמקור: " + analysis["source"])
+        return _receipt({"intent": "business_pricing", "pricing_status": "reference_only",
+                         "source_url": analysis["source"]}, text)
     if route == "external_action":
         return _error("כדי לפנות או להתחייב צריך אישור לפעולה המדויקת. אפשר להכין טיוטה כאן.", 403)
     if route == "call_brief":

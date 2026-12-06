@@ -131,6 +131,16 @@ def create_app() -> Flask:
     except Exception:
         log.warning("[App] governing_spec_canary health=unavailable")
 
+    # Read-only existing-source probe; this never creates CRM records or quotes.
+    if os.getenv("ENV", "").lower() not in {"test", "testing"}:
+        try:
+            from services.integrations.source_readiness import assess_readiness
+            checks = assess_readiness()
+            log.warning("[App] source_readiness crm=%s pricing=%s calendar=%s business_acceptance=%s",
+                        checks["crm"], checks["pricing"], checks["calendar"], checks["business_acceptance"])
+        except Exception:
+            log.warning("[App] source_readiness unavailable")
+
     log.info("[App] AshbalOS API ready")
 
     # Start autonomous revenue scheduler

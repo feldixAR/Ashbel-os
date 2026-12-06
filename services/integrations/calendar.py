@@ -8,7 +8,12 @@ Two modes:
 
 import logging
 import urllib.parse
+import hashlib
+import json
+import urllib.request
+import urllib.error
 import os
+from zoneinfo import ZoneInfo
 from dataclasses import dataclass, field
 from typing import Optional
 import datetime
@@ -29,6 +34,7 @@ class CalendarEvent:
     attendee_phone: str      = ""
     notes:       str         = ""
     lead_id:     Optional[str] = None
+    task_id:     Optional[str] = None  # stable CRM action identity; never a new event ID on date change
 
 
 @dataclass
@@ -89,51 +95,107 @@ class CalendarService:
             "needs_approval":  True,
             "next_step":       "approve_and_open",
             "api_ready":       bool(GOOGLE_CALENDAR_TOKEN),
+            "event_created":   False,
         }
+
+    @staticmethod
+    def _stable_event_id(task_id: str) -> str:
+        """Google Calendar-compatible base32hex-subset ID bound to CRM task identity."""
+        if not isinstance(task_id, str) or not 8 <= len(task_id.strip()) <= 300:
+            raise ValueError("missing_stable_crm_task_id")
+        return "asif" + hashlib.sha256(task_id.encode("utf-8")).hexdigest()[:40]
 
     def _create_via_api(self, event: CalendarEvent) -> EventResult:
-        """Create event via Google Calendar API."""
-        import json, urllib.request, urllib.error
+        """Upsert one event per existing CRM task; verify the provider readback.
+
+        Never create a second event when a task date or title changes. Reuse the
+        existing primary calendar, no attendees, one popup, Eucalyptus color.
+        This is NOT activated unless the account has a valid Calendar token.
+        """
         try:
-            date     = datetime.date.fromisoformat(event.date)
-            h, m     = map(int, event.time.split(":"))
-            start_dt = datetime.datetime(date.year, date.month, date.day, h, m)
-            end_dt   = start_dt + datetime.timedelta(minutes=event.duration_min)
-        except Exception as e:
-            return EventResult(success=False, mode="api", error=str(e))
+            event_id = self._stable_event_id(event.task_id)
+            date = datetime.date.fromisoformat(event.date)
+            h, m = map(int, event.time.split(":"))
+            start_dt = datetime.datetime(date.year, date.month, date.day, h, m,
+                                         tzinfo=ZoneInfo("Asia/Jerusalem"))
+            end_dt = start_dt + datetime.timedelta(minutes=event.duration_min)
+            if not (0 <= h <= 23 and 0 <= m <= 59 and 5 <= event.duration_min <= 240):
+                raise ValueError("calendar_time_invalid")
+        except (ValueError, TypeError) as exc:
+            return EventResult(success=False, mode="api", error=type(exc).__name__)
 
         body = {
-            "summary":     event.title,
+            "id": event_id,
+            "summary": event.title,
             "description": event.notes,
-            "start":  {"dateTime": start_dt.isoformat(), "timeZone": "Asia/Jerusalem"},
-            "end":    {"dateTime": end_dt.isoformat(),   "timeZone": "Asia/Jerusalem"},
+            "start": {"dateTime": start_dt.isoformat(),
+                      "timeZone": "Asia/Jerusalem"},
+            "end": {"dateTime": end_dt.isoformat(),
+                    "timeZone": "Asia/Jerusalem"},
+            "colorId": "2",
+            "attendees": [],
+            "reminders": {"useDefault": False,
+                          "overrides": [{"method": "popup", "minutes": 10}]},
+            "extendedProperties": {"private": {"asif_crm_task_id": event.task_id}},
         }
-        if event.attendee_phone:
-            body["description"] += f"\nטלפון: {event.attendee_phone}"
+        base = ("https://www.googleapis.com/calendar/v3/calendars/"
+                + urllib.parse.quote(GOOGLE_CALENDAR_ID, safe="") + "/events")
+        target = base + "/" + urllib.parse.quote(event_id, safe="")
+        headers = {"Authorization": "Bearer " + GOOGLE_CALENDAR_TOKEN,
+                   "Content-Type": "application/json"}
 
-        url = (f"https://www.googleapis.com/calendar/v3/calendars/"
-               f"{GOOGLE_CALENDAR_ID}/events")
-        req = urllib.request.Request(
-            url, data=json.dumps(body).encode(), method="POST",
-            headers={"Authorization": f"Bearer {GOOGLE_CALENDAR_TOKEN}",
-                     "Content-Type": "application/json"})
+        def request(url, method="GET", payload=None):
+            data = json.dumps(payload, ensure_ascii=False).encode("utf-8") if payload is not None else None
+            req = urllib.request.Request(url, data=data, method=method, headers=headers)
+            with urllib.request.urlopen(req, timeout=15) as response:
+                return json.loads(response.read())
+
         try:
-            with urllib.request.urlopen(req) as r:
-                data = json.loads(r.read())
-                log.info(f"[Calendar] event created id={data.get('id')}")
-                return EventResult(
-                    success=True, mode="api",
-                    event_id=data.get("id"),
-                    event_url=data.get("htmlLink"),
-                )
-        except urllib.error.HTTPError as e:
-            err = e.read().decode()
-            log.error(f"[Calendar] API error: {err}")
-            return EventResult(success=False, mode="api", error=err)
+            try:
+                existing = request(target)
+            except urllib.error.HTTPError as exc:
+                if exc.code != 404:
+                    raise
+                existing = None
+            if existing:
+                # Do not overwrite events if someone repurposed the same ID.
+                if (existing.get("extendedProperties", {}).get("private", {})
+                        .get("asif_crm_task_id") != event.task_id):
+                    return EventResult(success=False, mode="api",
+                                       error="calendar_event_identity_mismatch")
+                if any(existing.get(key) != body.get(key) for key in
+                       ("summary", "description", "start", "end", "colorId", "reminders")):
+                    request(target, "PATCH", {key: body[key] for key in
+                            ("summary", "description", "start", "end",
+                             "colorId", "attendees", "reminders", "extendedProperties")})
+            else:
+                try:
+                    request(base, "POST", body)
+                except urllib.error.HTTPError as exc:
+                    # Race with an identical concurrent event: reconcile by GET.
+                    if exc.code != 409:
+                        raise
+            verified = request(target)
+            checks = ("summary", "description", "start", "end",
+                      "colorId", "reminders")
+            if (any(verified.get(key) != body[key] for key in checks)
+                    or verified.get("extendedProperties", {}).get("private", {})
+                        .get("asif_crm_task_id") != event.task_id
+                    or verified.get("status") == "cancelled"):
+                return EventResult(success=False, mode="api",
+                                   error="calendar_readback_mismatch")
+            return EventResult(success=True, mode="api", event_id=event_id,
+                               event_url=verified.get("htmlLink"))
+        except (urllib.error.HTTPError, urllib.error.URLError, TimeoutError, ValueError):
+            # Do not leak provider bodies or tokens to logs or user.
+            log.warning("[Calendar] Sync unavailable, event not verified")
+            return EventResult(success=False, mode="api", error="calendar_sync_unverified")
 
     def _create_via_deeplink(self, event: CalendarEvent) -> EventResult:
-        link = self.build_deep_link(event)
-        return EventResult(success=True, mode="deeplink", deep_link=link)
+        """A prefilled browser link is NOT a saved Calendar event."""
+        return EventResult(success=False, mode="deeplink",
+                           deep_link=self.build_deep_link(event),
+                           error="calendar_draft_not_synchronized")
 
 
 calendar_service = CalendarService()
