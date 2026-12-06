@@ -141,6 +141,18 @@ def test_model_pricing_route_with_missing_workbook_refuses_amount(controlled_own
     assert "אין" not in str(data.get("source_url", ""))
 
 
+def test_unsupported_model_answer_cannot_invent_new_spec_price(controlled_owner, monkeypatch):
+    monkeypatch.setattr(owner_chat, "_model_answer",
+                        lambda *args, **kwargs: {"intent": "answer",
+                                                  "answer": "המחיר הוא ₪8,000"})
+    response, status = owner_chat.respond(
+        "קיבלתי מפרט חדש: חלון 7000 מונובלוק בידודית 1500×1200. כמה המחיר?", {})
+    assert status == 200
+    data = response.get_json()["data"]
+    assert data["pricing_status"] == "blocked"
+    assert "8,000" not in data["message"]
+
+
 def test_pricing_unavailable_fails_closed_no_fake_amount(monkeypatch):
     monkeypatch.setattr(pricing_reference, "_load_rows",
                         Mock(side_effect=RuntimeError("sensitive-provider-details")))
