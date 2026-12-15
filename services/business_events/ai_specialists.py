@@ -274,6 +274,7 @@ def _independent_qa(source, answers, *, timeout=6, structured=False):
         instruction += (" Separately assess the CEO draft: ceo_passed only if factual claims, "
                         "figures, priority and any dependencies are supported by the included live "
                         "records. Different customers are not dependent without explicit evidence. "
+                        "Check that the draft answers the current owner question and respects any explicit length or sentence limit. "
                         "Return ceo_passed (boolean) and ceo_reason (one short Hebrew phrase). "
                         "Do not approve a draft merely because specialist answers are valid.")
     try:
