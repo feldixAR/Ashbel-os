@@ -6,64 +6,53 @@
 
 const API = (() => {
   const BASE    = '/api';
-  const SS_KEY  = 'ashbal_api_key';    // sessionStorage key (current session)
-  const LS_KEY  = 'ashbal_api_key_r';  // localStorage key  (remembered across sessions)
-  const LS_OLD  = 'api_key';           // legacy key — purge on load
-
-  // ── One-time: flush stale key from old localStorage name ─────────────────
-  try { localStorage.removeItem(LS_OLD); } catch (_) {}
-
-  // ── On load: if a remembered key exists, promote to sessionStorage ────────
+  // Legacy operator console keeps its key in RAM only. Browser owner chat
+  // exchanges the supplied key for a HttpOnly server session.
+  let legacyKey = '', csrf = '';
   try {
-    const remembered = localStorage.getItem(LS_KEY);
-    if (remembered && !sessionStorage.getItem(SS_KEY)) {
-      sessionStorage.setItem(SS_KEY, remembered);
+    for (const key of ['ashbal_api_key', 'ashbal_api_key_r', 'api_key', 'ashbelos_business_chat_event']) {
+      localStorage.removeItem(key);
+      sessionStorage.removeItem(key);
     }
   } catch (_) {}
 
-  function getKey() {
-    // sessionStorage first (current session), then localStorage (remembered)
+  async function request(method, path, body = null, loginKey = '') {
     try {
-      return sessionStorage.getItem(SS_KEY) || localStorage.getItem(LS_KEY) || '';
-    } catch (_) { return ''; }
-  }
-
-  function headers() {
-    return {
-      'Content-Type': 'application/json',
-      'X-API-Key': getKey(),
-    };
-  }
-
-  async function request(method, path, body = null) {
-    try {
-      const key  = getKey();
-      console.log('Outbound Key Len:', key.length, '| Path:', path);
-      const opts = { method, headers: { 'Content-Type': 'application/json', 'X-API-Key': key } };
-      if (body) opts.body = JSON.stringify(body);
-      const res  = await fetch(BASE + path, opts);
+      const headers = { 'Content-Type': 'application/json' };
+      if (loginKey || legacyKey) headers['X-API-Key'] = loginKey || legacyKey;
+      if (csrf) headers['X-Ashbel-CSRF'] = csrf;
+      const opts = { method, headers, credentials: 'same-origin', cache: 'no-store' };
+      if (body !== null) opts.body = JSON.stringify(body);
+      const res = await fetch(BASE + path, opts);
       const json = await res.json();
       if (!res.ok) json._status = res.status;
       return json;
     } catch (e) {
-      return { success: false, data: null, error: e.message };
+      return { success: false, error: 'החיבור לשרת לא אומת.', network: true };
     }
   }
 
+  async function session(method, loginKey = '') {
+    const res = await request(method, '/owner/session', null, loginKey);
+    if (res.success && method !== 'DELETE') csrf = res.data.csrf;
+    if ((res.success && method === 'DELETE') || res._status === 401) csrf = '';
+    return res;
+  }
+
   return {
-    _getKey: getKey,
-    setKey(key, remember = false) {
-      sessionStorage.setItem(SS_KEY, key);
-      if (remember) {
-        try { localStorage.setItem(LS_KEY, key); } catch (_) {}
-      }
-    },
-    clearKey() {
-      sessionStorage.removeItem(SS_KEY);
-      try { localStorage.removeItem(LS_KEY); } catch (_) {}
-    },
-    hasKey()          { return !!getKey(); },
-    isRemembered()    { try { return !!localStorage.getItem(LS_KEY); } catch(_){return false;} },
+    _getKey: () => legacyKey,
+    setKey(key) { legacyKey = key; },
+    clearKey() { legacyKey = ''; },
+    hasKey() { return !!legacyKey; },
+    isRemembered() { return false; },
+    ownerSession: () => session('GET'),
+    ownerLogin: key => session('POST', key),
+    ownerLogout: () => session('DELETE'),
+    newConversation: () => request('POST', '/owner/conversations', {}),
+    conversation: id => request('GET', '/owner/conversations/' + encodeURIComponent(id)),
+    ownerMessage: (id, message, requestId) => request('POST',
+      '/owner/conversations/' + encodeURIComponent(id) + '/messages',
+      { message, request_id: requestId }),
 
     // Admin
     adminStatus: () => request('GET', '/admin/status'),

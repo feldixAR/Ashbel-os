@@ -9,20 +9,24 @@ const Shell = (() => {
   let _intelOpen = false;
 
   // ── Boot ──────────────────────────────────────────────────────────────────
-  function init() {
-    if (!API.hasKey()) {
-      document.getElementById('apiModal').classList.remove('hidden');
+  const legacy = new URLSearchParams(window.location.search).get('business') === '0';
+  async function init() {
+    if (legacy) {
       _setupApiModal();
       return;
     }
-    _boot();
+    const session = await API.ownerSession();
+    if (session.success) _boot();
+    else _setupApiModal(session._status === 401 ? '' : 'לא ניתן לאמת את החיבור כרגע.');
   }
 
   function _boot() {
-    if (new URLSearchParams(window.location.search).get('business') === '1') {
+    document.getElementById('apiModal').classList.add('hidden');
+    if (!legacy) {
       _initBusinessChat();
       return;
     }
+    document.getElementById('osShell').hidden = false;
     _loadProfile();
     _initCmdBar();
     _refreshTodayStrip();
@@ -33,19 +37,31 @@ const Shell = (() => {
     if (typeof UploadModal !== 'undefined') UploadModal.init();
   }
 
-  function _setupApiModal() {
-    document.getElementById('apiKeySubmit').onclick = () => {
-      const key      = document.getElementById('apiKeyInput').value.trim();
-      const remember = document.getElementById('apiRemember').checked;
-      if (!key) return;
-      API.setKey(key, remember);
-      document.getElementById('apiModal').classList.add('hidden');
-      _boot();
+  function _setupApiModal(error = '') {
+    const modal = document.getElementById('apiModal');
+    const input = document.getElementById('apiKeyInput');
+    const submit = document.getElementById('apiKeySubmit');
+    const feedback = document.getElementById('apiLoginError');
+    feedback.textContent = error;
+    modal.classList.remove('hidden');
+    submit.onclick = async () => {
+      const key = input.value.trim();
+      if (!key || submit.disabled) return;
+      submit.disabled = true;
+      feedback.textContent = 'מאמת חיבור…';
+      try {
+        if (legacy) API.setKey(key);
+        const res = legacy ? await API.get('/status') : await API.ownerLogin(key);
+        input.value = '';
+        if (res.success) { feedback.textContent = ''; _boot(); }
+        else {
+          API.clearKey();
+          feedback.textContent = res.error || 'ההתחברות לא אומתה.';
+        }
+      } finally { submit.disabled = false; }
     };
-    document.getElementById('apiKeyInput').addEventListener('keydown', e => {
-      if (e.key === 'Enter') document.getElementById('apiKeySubmit').click();
-    });
-    if (API.isRemembered()) document.getElementById('apiRemember').checked = true;
+    input.onkeydown = e => { if (e.key === 'Enter') submit.click(); };
+    input.focus();
   }
 
   // ── Profile badge ─────────────────────────────────────────────────────────
@@ -65,7 +81,7 @@ const Shell = (() => {
     }
   }
 
-  function _initBusinessChat() {
+  async function _initBusinessChat() {
     document.getElementById('osShell').hidden = true;
     document.getElementById('businessChat').hidden = false;
     const thread = document.getElementById('chatThread');
@@ -73,71 +89,116 @@ const Shell = (() => {
     const input = document.getElementById('chatInput');
     const send = document.getElementById('chatSend');
     const reset = document.getElementById('chatReset');
-    const storageKey = 'ashbelos_business_chat_event';
-    let previous, pending;
-    try { previous = sessionStorage.getItem(storageKey) || undefined; } catch (_) {}
-
+    const logout = document.getElementById('chatLogout');
+    const status = document.getElementById('chatStatus');
+    const storageKey = 'ashbel_owner_conversation';
+    let conversation = '', pending = null;
+    try { conversation = sessionStorage.getItem(storageKey) || ''; } catch (_) {}
+    function remember(id) {
+      conversation = id;
+      try { if (id) sessionStorage.setItem(storageKey, id); else sessionStorage.removeItem(storageKey); } catch (_) {}
+    }
+    function busy(value) { send.disabled = reset.disabled = logout.disabled = input.disabled = value; }
     function bubble(text, owner = false) {
       const item = document.createElement('p');
-      item.className = owner ? 'business-chat-message owner' : 'business-chat-message';
+      item.className = 'business-chat-message' + (owner ? ' owner' : '');
       item.textContent = text;
       thread.appendChild(item);
       thread.scrollTop = thread.scrollHeight;
       return item;
     }
-
-    reset.addEventListener('click', () => {
-      previous = pending = undefined;
-      try { sessionStorage.removeItem(storageKey); } catch (_) {}
+    function showEvidence(evidence) {
+      if (!evidence || !evidence.spec_revision) return;
+      const details = document.createElement('details');
+      details.className = 'chat-evidence';
+      const title = document.createElement('summary');
+      title.textContent = evidence.model_status === 'specialist_advice_qa_verified'
+        ? 'מקורות ומומחים — הייעוץ עבר בקרת איכות' : 'מקורות ומצב הבקרה';
+      const body = document.createElement('pre');
+      body.textContent = JSON.stringify(evidence, null, 2);
+      details.append(title, body);
+      thread.appendChild(details);
+    }
+    function render(turns) {
       thread.replaceChildren();
-      bubble('מה חדש בעסק?');
-      input.value = '';
-      input.focus();
-    });
+      if (!turns.length) bubble('מה תרצה לקדם היום?');
+      for (const turn of turns) { bubble(turn.user, true); bubble(turn.assistant); showEvidence(turn.evidence); }
+    }
+    function needLogin() {
+      remember(''); pending = null; thread.replaceChildren();
+      document.getElementById('businessChat').hidden = true;
+      _setupApiModal('החיבור פג. התחבר מחדש.');
+    }
+    async function openNew() {
+      busy(true); status.textContent = 'פותח שיחה חדשה…';
+      const res = await API.newConversation();
+      if (res.success) {
+        remember(res.data.conversation_id); pending = null; render([]); input.value = '';
+        status.textContent = '';
+      } else if (res._status === 401) needLogin();
+      else status.textContent = res.error || 'לא ניתן לפתוח שיחה.';
+      busy(false); input.focus();
+    }
+    reset.onclick = () => openNew();
+    logout.onclick = async () => {
+      busy(true);
+      const res = await API.ownerLogout();
+      if (res.success || res._status === 401) {
+        remember(''); pending = null; thread.replaceChildren();
+        document.getElementById('businessChat').hidden = true;
+        _setupApiModal('');
+      } else status.textContent = res.error || 'ההתנתקות לא אומתה.';
+      busy(false);
+    };
 
-    composer.addEventListener('submit', async event => {
+    composer.onsubmit = async event => {
       event.preventDefault();
       const message = input.value.trim();
-      if (!message || send.disabled) return;
-      send.disabled = reset.disabled = true;
-      bubble(message, true);
-      input.value = '';
-      const answer = bubble('בודק את העדכון…');
-      try {
-        const res = await API.command(message, 'business_update', previous, pending);
-        if (res.success && res.data?.event_id && res.data?.message) {
-          pending = undefined;
-          const nextContext = res.data.intent === 'business_review' ? res.data.context_event_id : res.data.event_id;
-          if (nextContext) {
-            previous = nextContext;
-            try { sessionStorage.setItem(storageKey, previous); } catch (_) {}
-          }
-          answer.textContent = res.data.message;
-        } else {
-          answer.textContent = res._status === 401
-            ? 'החיבור לא אומת. רענן את הדף והתחבר שוב עם המפתח שלך.'
-            : res.error || 'לא ניתן לאשר כרגע שהעדכון הושלם.';
-          if (res._status === 401) API.clearKey();
-          if (res._status === 422) pending = message.length > 80 ? message : pending || message;
-          else input.value = message;
-        }
-      } catch (_) {
-        answer.textContent = 'החיבור נקטע. אפשר לשלוח שוב את אותה הודעה.';
-        input.value = message;
-      } finally {
-        send.disabled = reset.disabled = false;
-        thread.scrollTop = thread.scrollHeight;
-        input.focus();
+      if (!message || !conversation || send.disabled) return;
+      if (pending && pending.message !== message) {
+        status.textContent = 'יש לבדוק קודם את תוצאת ההודעה הקודמת. אל תשלח תוכן שונה עם אותו מזהה.';
+        return;
       }
-    });
-
-    input.addEventListener('keydown', event => {
+      if (!pending) {
+        pending = { message, id: crypto.randomUUID() };
+        bubble(message, true);
+      }
+      busy(true);
+      status.textContent = 'המנכ״ל בודק מקורות ומפעיל את הכלים הנדרשים…';
+      const res = await API.ownerMessage(conversation, pending.message, pending.id);
+      if (res.success && res.data?.message) {
+        bubble(res.data.message); showEvidence(res.data.evidence);
+        pending = null; input.value = ''; status.textContent = '';
+      } else if (res._status === 401) needLogin();
+      else if (res.network || res._status === 409) {
+        // Keep the same request ID for a lost transport response.
+        status.textContent = res.error || 'התגובה לא התקבלה. אפשר לבדוק שוב את אותה הודעה.';
+      } else {
+        bubble(res.error || 'תוצאת הפעולה לא אומתה.');
+        pending = null; input.value = ''; status.textContent = '';
+      }
+      busy(false); input.focus();
+    };
+    input.onkeydown = event => {
       if (event.key === 'Enter' && !event.shiftKey && !event.isComposing
           && !window.matchMedia('(pointer: coarse)').matches) {
-        event.preventDefault();
-        composer.requestSubmit();
+        event.preventDefault(); composer.requestSubmit();
       }
-    });
+    };
+    busy(true);
+    if (conversation) {
+      const res = await API.conversation(conversation);
+      if (res.success) {
+        render(res.data.turns || []);
+        status.textContent = res.data.pending
+          ? 'פעולה קודמת עדיין בבדיקה. אל תשלח אותה מחדש; רענן כדי לבדוק אם התקבלה תוצאה.' : '';
+        busy(false);
+        return;
+      }
+      if (res._status === 401) { needLogin(); busy(false); return; }
+      if (res._status !== 404) { status.textContent = res.error; busy(false); return; }
+    }
+    await openNew();
   }
 
   // ── Command bar ───────────────────────────────────────────────────────────

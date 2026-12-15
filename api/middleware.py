@@ -16,6 +16,7 @@ Auth:
 """
 
 import logging
+import hmac
 import datetime
 import functools
 import os
@@ -51,18 +52,7 @@ def require_auth(fn):
         api_key = _norm_key(raw_server)
         key     = _norm_key(raw_client)
 
-        # ── Forensic debug (safe: logs lengths + masked repr, never full value) ──
-        log.debug(
-            f"[Auth] path={request.path} "
-            f"client_len={len(key)} server_len={len(api_key)} "
-            f"client_first={repr(key[:2]) if key else 'EMPTY'} "
-            f"server_first={repr(api_key[:2]) if api_key else 'EMPTY'} "
-            f"client_last={repr(key[-1:]) if key else 'EMPTY'} "
-            f"server_last={repr(api_key[-1:]) if api_key else 'EMPTY'} "
-            f"match={key == api_key}"
-        )
-
-        if not key or not api_key or key != api_key:
+        if not key or not api_key or not hmac.compare_digest(key.encode(), api_key.encode()):
             log.warning(
                 f"[Auth] REJECTED {request.method} {request.path} "
                 f"client_len={len(key)} server_len={len(api_key)} "
