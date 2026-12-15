@@ -47,7 +47,8 @@ def _job_followup():
         from services.business_events.runtime import enabled, poll_source_and_process
         if not enabled():
             return {"status": "blocked", "reason": "business_events_disabled"}
-        return poll_source_and_process()
+        from scheduler.job_claim import full_followup_due
+        return poll_source_and_process(request_only=not full_followup_due())
     except Exception as exc:
         log.warning("[Scheduler] followup blocked: %s", type(exc).__name__)
         return {"status": "failed", "reason": "followup_failed"}
@@ -387,21 +388,22 @@ def start():
 
             il_tz = pytz.timezone("Asia/Jerusalem")
             sched = BackgroundScheduler(timezone=il_tz)
-            from scheduler.job_claim import run_scheduled_once
+            from scheduler.job_claim import FOLLOWUP_MINUTES, run_scheduled_once
 
             def add_claimed_job(callback, **options):
                 job_id = options["id"]
                 sched.add_job(run_scheduled_once, args=[job_id, callback], **options)
 
-            # Follow-up every 4 hours
+            # One existing followup job: request check every two minutes;
+            # full source sweep at the original four-hour boundary.
             add_claimed_job(
                 _job_followup,
                 trigger="interval",
-                hours=4,
+                minutes=FOLLOWUP_MINUTES,
                 start_date=datetime.datetime(2020, 1, 1, tzinfo=datetime.timezone.utc),
                 id="followup",
                 replace_existing=True,
-                misfire_grace_time=600,
+                misfire_grace_time=90,
             )
 
             # Daily plan every morning at 07:30 IL

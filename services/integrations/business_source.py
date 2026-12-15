@@ -68,7 +68,7 @@ class SourceReadError(RuntimeError):
         super().__init__("source_read_failed")
 
 
-def _read_values(spreadsheet_id: str) -> dict:
+def _read_values(spreadsheet_id: str, *, project_probe=False) -> dict:
     """Complete version check, with an independently repeated Sheets-only fallback.
 
     The canonical spreadsheet and permissions are unchanged. No fallback to a
@@ -116,6 +116,13 @@ def _read_values(spreadsheet_id: str) -> dict:
             raise SourceReadError(stage, f"HTTP_{code}" if isinstance(code, int) else "HTTP_error") from None
         except Exception as exc:
             raise SourceReadError(stage, type(exc).__name__) from None
+
+    if project_probe:
+        # This small range is a routing hint only, not a verified business snapshot.
+        # A real request still requires the existing complete version-checked read.
+        probe_range = quote("'תור עבודה'!A1:D50", safe="")
+        return get(sheet_url + "/values/" + probe_range,
+                   {"valueRenderOption": "FORMATTED_VALUE"}, "project_request_probe", token)
 
     def scan():
         metadata = get(sheet_url, {"fields":
@@ -401,6 +408,43 @@ def interpret_snapshot(payload: dict, spreadsheet_id: str, fetched_at: str) -> d
             "permissions": "read_only_no_external_actions",
             "as_of_date_il": today.isoformat(),
             "coverage": "bounded_sheet_snapshot_not_all_project_history"}
+
+
+def project_request_probe() -> dict:
+    """Read only the existing queue header/subject/action/status to route one request."""
+    from scheduler.management_review import PROJECT_SUBJECT, PROJECT_REQUEST
+    if not enabled():
+        return {"status": "blocked", "reason": "business_source_disabled"}
+    spreadsheet_id = os.getenv("ASHBEL_SOURCE_SPREADSHEET_ID", "").strip()
+    if not re.fullmatch(r"[A-Za-z0-9_-]{20,150}", spreadsheet_id) or not os.getenv("ASHBEL_SHEETS_SERVICE_ACCOUNT_JSON"):
+        return {"status": "blocked", "reason": "source_not_configured"}
+    try:
+        data = _read_values(spreadsheet_id, project_probe=True)
+        rows = data.get("values") or []
+        if not rows or rows[0][:4] != list(WORK_HEADERS[:4]) or len(rows) > 50:
+            raise ValueError("invalid_probe")
+        matches = []
+        for row in rows[1:]:
+            if row and str(row[0]).startswith(WORK_SECTION_END):
+                break
+            if row and row[0] == PROJECT_SUBJECT:
+                matches.append(row)
+        else:
+            raise ValueError("probe_boundary_missing")
+        if len(matches) != 1 or len(matches[0]) < 4:
+            raise ValueError("probe_subject_not_unique")
+        row = matches[0]
+        if _closed_status(row[3]):
+            return {"status": "idle"}
+        lines = [line.strip() for line in str(row[1]).splitlines()
+                 if "[ashbel-project-review:" in line.lower()]
+        if not lines:
+            return {"status": "idle"}
+        if len(lines) != 1 or not PROJECT_REQUEST.fullmatch(lines[0]):
+            return {"status": "blocked", "reason": "project_request_invalid_or_ambiguous"}
+        return {"status": "request", "request_id": PROJECT_REQUEST.fullmatch(lines[0]).group(1)}
+    except Exception:
+        return {"status": "blocked", "reason": "project_request_probe_unverified"}
 
 
 def load_business_context() -> dict:

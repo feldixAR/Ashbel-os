@@ -413,3 +413,24 @@ def test_explicit_marketing_pause_overrides_confirmed_capacity():
     context = interpret_snapshot(data, "synthetic", "2026-11-16T12:00:00+00:00")
     assert context["capacity_state"] == "confirmed"
     assert not context["lead_acquisition_allowed"]
+
+
+@pytest.mark.parametrize("action,expected", [
+    ("existing task", "idle"),
+    ("existing task\n[ashbel-project-review:" + "a" * 32 + "]", "request"),
+    ("[ashbel-project-review:" + "a" * 32 + "]\n[ashbel-project-review:" + "b" * 32 + "]", "blocked"),
+])
+def test_project_probe_is_only_a_small_routing_hint(monkeypatch, action, expected):
+    from scheduler.management_review import PROJECT_SUBJECT
+    from services.integrations import business_source as bs
+    monkeypatch.setenv("ASHBEL_SOURCE_CONTEXT_ENABLED", "true")
+    monkeypatch.setenv("ASHBEL_SOURCE_SPREADSHEET_ID", "synthetic-spreadsheet-id")
+    monkeypatch.setenv("ASHBEL_SHEETS_SERVICE_ACCOUNT_JSON", "synthetic")
+    rows = [list(bs.WORK_HEADERS[:4]), [PROJECT_SUBJECT, action, "", "פתוח"],
+            [bs.WORK_SECTION_END]]
+    with patch.object(bs, "_read_values", return_value={"values": rows}) as read:
+        result = bs.project_request_probe()
+    assert result["status"] == expected
+    if expected == "request":
+        assert result["request_id"] == "a" * 32
+    read.assert_called_once_with("synthetic-spreadsheet-id", project_probe=True)

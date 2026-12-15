@@ -36,14 +36,14 @@ class TestProjectFirstScheduler(unittest.TestCase):
             "apscheduler": module("apscheduler"),
             "apscheduler.schedulers": module("apscheduler.schedulers"),
             "apscheduler.schedulers.background": module("apscheduler.schedulers.background", BackgroundScheduler=FakeScheduler),
-            "scheduler.job_claim": module("scheduler.job_claim", run_scheduled_once=claim, recent_claims=lambda: []),
+            "scheduler.job_claim": module("scheduler.job_claim", FOLLOWUP_MINUTES=2, run_scheduled_once=claim, recent_claims=lambda: []),
         }
         with patch.dict(sys.modules, modules), patch.object(rs, "_started", False), patch.object(rs, "_scheduler", None):
             rs.start()
             registry = {job.id: job for job in rs._scheduler.get_jobs()}
             self.assertEqual(set(registry), {"followup", "daily_plan"})
             self.assertTrue(all(job.func is claim and job.args[0] == job.id for job in registry.values()))
-            self.assertEqual(registry["followup"].options["hours"], 4)
+            self.assertEqual(registry["followup"].options["minutes"], 2)
             self.assertEqual((registry["daily_plan"].options["hour"], registry["daily_plan"].options["minute"]), (7, 30))
             self.assertEqual(set(rs.status()["paused_jobs"]), {
                 "learning_cycle", "telegram_delivery", "daily_learning_report",
@@ -70,9 +70,12 @@ class TestProjectFirstScheduler(unittest.TestCase):
 
     def test_followup_uses_existing_inbox_when_enabled(self):
         poll = Mock(return_value={"source_health": "read_ok", "results": []})
-        with patch.dict(sys.modules, {"services.business_events.runtime": module("services.business_events.runtime", enabled=lambda: True, poll_source_and_process=poll)}):
+        with patch.dict(sys.modules, {
+            "services.business_events.runtime": module("services.business_events.runtime", enabled=lambda: True, poll_source_and_process=poll),
+            "scheduler.job_claim": module("scheduler.job_claim", full_followup_due=lambda: False),
+        }):
             self.assertEqual(rs._job_followup(), poll.return_value)
-        poll.assert_called_once_with()
+        poll.assert_called_once_with(request_only=True)
 
     def test_daily_plan_denies_legacy_fallback_if_sources_disabled(self):
         legacy = Mock(side_effect=AssertionError("legacy planning forbidden"))

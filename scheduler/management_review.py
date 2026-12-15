@@ -33,6 +33,31 @@ def project_request_id(context):
     return PROJECT_REQUEST.fullmatch(candidates[0]).group(1)
 
 
+def _background_evidence(stored):
+    """Only persisted, verified internal-analysis evidence; never a business completion."""
+    output = stored.get("output") or {}
+    facts = stored.get("facts") or {}
+    if (stored.get("status") != "analyzed" or not stored.get("trace_id")
+            or not facts.get("snapshot_sha256")
+            or output.get("source_fingerprint") != facts.get("snapshot_sha256")
+            or not facts.get("source_version") or not facts.get("spec_revision")
+            or set(facts.get("tab_digests") or {}) != {"לידים", "תור עבודה", "לוח בקרה"}
+            or not (output.get("independent_auditor") or {}).get("passed")
+            or output.get("external_execution") is not False):
+        return {}
+    counts = facts.get("lead_review") or {}
+    keys = ("identified_records", "active_unclosed_records", "missing_next_action",
+            "missing_followup_date", "dated_due_today", "dated_overdue")
+    roles = sorted((output.get("departments") or {}).keys())
+    if not roles or any(type(counts.get(key)) is not int or counts[key] < 0 for key in keys):
+        return {}
+    return {"background_review_verified": True, "qa_passed": True,
+            "source_version": facts["source_version"], "spec_revision": facts["spec_revision"],
+            "lead_review": {key: counts[key] for key in keys},
+            "executed_roles": roles, "external_execution": False,
+            "model_specialists_status": (output.get("ai_specialists") or {}).get("status")}
+
+
 def run_management_review(context, *, runtime=None, project_request=None):
     spec = context.get("governing_spec") or {}
     if spec.get("health") != "read_ok" or not spec.get("revision"):
@@ -86,7 +111,8 @@ def run_management_review(context, *, runtime=None, project_request=None):
                     "event_id": prior["id"],
                     "event_status": prior.get("status"), "trace_id": prior.get("trace_id"),
                     "writeback_status": (prior_output.get("source_writeback") or {}).get("status"),
-                    "project_request_id": project_request, "business_acceptance": False}
+                    "project_request_id": project_request, "business_acceptance": False,
+                    **_background_evidence(prior)}
     tab_digests = {name: value["sha256"] for name, value in coverage.items()}
     try:
         event = runtime.ingest_event({
@@ -138,6 +164,7 @@ def run_management_review(context, *, runtime=None, project_request=None):
     if project_request:
         receipt["execution_mode"] = output.get("mode")
         receipt["model_specialists_status"] = (output.get("ai_specialists") or {}).get("status")
+        receipt.update(_background_evidence(stored))
     if writeback.get("status") == "verified":
         from services.integrations.crm_writeback import MANAGEMENT_SUBJECT
         action = (output.get("ceo_decision") or {}).get("management_reconciliation") or {}

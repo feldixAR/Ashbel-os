@@ -7,6 +7,7 @@ repeat processing, but the same event marker cannot be appended twice.
 import datetime as dt
 import hashlib
 import json
+import logging
 import os
 import re
 from sqlalchemy import and_, or_, select, update
@@ -486,7 +487,7 @@ def _poll_source_verified(context):
                     for item in coverage.values()))
 
 
-def poll_source_and_process():
+def poll_source_and_process(*, request_only=False):
     """Existing scheduled job: fail closed before reading or draining the inbox."""
     if not enabled():
         return {'status': 'disabled'}
@@ -497,6 +498,15 @@ def poll_source_and_process():
     spec = load_governing_spec()
     if spec.get("health") != "read_ok" or not spec.get("revision"):
         return {"status": "blocked", "reason": "governing_spec_unavailable", "results": []}
+    probe_id = None
+    if request_only:
+        from services.integrations.business_source import project_request_probe
+        probe = project_request_probe()
+        if probe.get("status") == "idle":
+            return {"status": "skipped", "reason": "no_project_request", "results": []}
+        if probe.get("status") != "request":
+            return {"status": "blocked", "reason": probe.get("reason", "probe_unverified"), "results": []}
+        probe_id = probe.get("request_id")
     context = load_business_context()
     if not _poll_source_verified(context):
         return {"status": "blocked", "reason": "business_source_unverified",
@@ -510,12 +520,34 @@ def poll_source_and_process():
     except ValueError:
         request_id = None
         project_receipt = {"status": "blocked", "reason": "project_request_invalid_or_ambiguous"}
+    if request_only and (not probe_id or request_id != probe_id):
+        return {"status": "blocked", "reason": "project_request_changed", "results": []}
     if request_id:
         try:
             project_receipt = run_management_review(
                 {**context, "governing_spec": spec}, project_request=request_id)
         except Exception as exc:
             project_receipt = {"status": "blocked", "reason": type(exc).__name__}
+        # Log a bounded receipt, never CRM names, raw policy, prompts, or credentials.
+        # Readback and audit are checked in run_management_review; the separate
+        # claim receipt confirms that this scheduled occurrence finished.
+        allowed = ("status", "reason", "event_id", "event_status", "trace_id",
+                   "project_request_id", "writeback_status", "background_review_verified",
+                   "qa_passed", "source_version", "spec_revision", "lead_review",
+                   "executed_roles", "model_specialists_status", "external_execution",
+                   "business_acceptance")
+        safe = {k: project_receipt[k] for k in allowed if k in project_receipt}
+        safe["project_request_id"] = request_id
+        logging.getLogger(__name__).warning("project_background_receipt %s",
+                                             json.dumps(safe, ensure_ascii=True, sort_keys=True))
+        if request_only:
+            status = project_receipt.get("status")
+            if status == "already_recorded":
+                status = "skipped"
+            elif status not in {"internal_verified", "review_required", "blocked"}:
+                status = "review_required"
+            return {"status": status, "source_health": "read_ok", "results": [],
+                    "project_review": project_receipt}
         if project_receipt.get("status") != "already_recorded":
             # A completed or ambiguous F-note write could change the source;
             # never use the pre-attempt snapshot for the existing event poll.
