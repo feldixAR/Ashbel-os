@@ -1,6 +1,6 @@
 """Focused fixtures; no live credentials, customer writes, schedule or model calls."""
 import unittest
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
 from scheduler.management_review import PROJECT_SUBJECT, project_request_id, run_management_review
 from tests.test_management_review_gate import source, fake_runtime
@@ -102,6 +102,25 @@ class TestProjectReviewBridge(unittest.TestCase):
         from services.business_events.ai_specialists import run_for_owner_review
         result = run_for_owner_review({"facts": {"project_request_id": RID}}, {}, [], "trace")
         self.assertEqual(result["reason"], "project_review_model_budget_not_authorized")
+
+    def test_project_write_needs_exact_one_off_permission(self):
+        from services.integrations.crm_writeback import _write_authorized, write_review_note
+        e = {"source": "scheduled_management", "event_type": "source.snapshot",
+             "source_event_id": f"project-review:{RID}", "facts": {"project_request_id": RID}}
+        with patch.dict("os.environ", {"ASHBEL_CRM_WRITEBACK_ENABLED": "true",
+                                     "ASHBEL_MANAGEMENT_WRITEBACK_ENABLED": "true"}, clear=True):
+            self.assertFalse(_write_authorized(e, True))
+            self.assertEqual(write_review_note(e, {}, {})["reason"], "project_review_write_not_authorized")
+        with patch.dict("os.environ", {"ASHBEL_PROJECT_REVIEW_WRITE_REQUEST_ID": RID}, clear=True):
+            self.assertTrue(_write_authorized(e, True))
+            self.assertFalse(_write_authorized(e, False))
+            self.assertFalse(_write_authorized({**e, "source_event_id": "daily-plan:2026-12-15"}, True))
+            self.assertFalse(_write_authorized({**e, "facts": {"project_request_id": "b"*32}}, True))
+            self.assertFalse(_write_authorized({**e, "facts": {}}, True))
+            self.assertFalse(_write_authorized({"event_type": "customer.updated", "facts": {}}, False))
+            self.assertEqual(write_review_note(e, {}, {})["reason"], "no_new_management_reconciliation")
+            self.assertEqual(write_review_note(e, {}, {"management_reconciliation": {"work_item": {}}})["reason"],
+                             "crm_writer_not_configured")
 
 if __name__ == "__main__":
     unittest.main()
