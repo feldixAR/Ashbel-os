@@ -260,6 +260,14 @@ def run_for_owner_review(event, context, roles, trace_id):
     Owner-origin reviews and separately opted-in, verified management events.
     No new background cost by default. Failures never masquerade as success.
     """
+    request_id = (event.get("facts") or {}).get("project_request_id")
+    if request_id and (not re.fullmatch(r"[0-9a-f]{32}", str(request_id))
+                       or os.getenv("ASHBEL_PROJECT_REVIEW_AI_REQUEST_ID", "") != request_id):
+        # The existing daily-management model permission is not inherited by
+        # the CRM bridge. Only an explicitly authorized one-off request ID
+        # can enter the existing bounded provider gate below.
+        return {"status": "not_applicable", "reason": "project_review_model_budget_not_authorized",
+                "specialists": {}}
     if not enabled():
         return {"status": "disabled", "specialists": {}}
     scheduled = event.get("source") == "scheduled_management"
