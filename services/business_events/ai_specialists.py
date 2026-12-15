@@ -21,6 +21,19 @@ OWNER_QA_TIMEOUT = 18
 OWNER_RULES_CHARS = 2200
 OWNER_SPECIALIST_TOKENS = 480
 OWNER_QA_TOKENS = 220
+# Schema is constant and contains no live data. The server maps an index
+# chosen by the model back to the actual verified CRM range.
+OWNER_SPECIALIST_SCHEMA = {
+    "type": "object",
+    "properties": {
+        "assessment": {"type": "string"},
+        "next_action": {"type": "string"},
+        "missing": {"type": "array", "items": {"type": "string"}},
+        "evidence_index": {"type": "integer", "enum": [1, 2, 3]},
+    },
+    "required": ["assessment", "next_action", "missing", "evidence_index"],
+    "additionalProperties": False,
+}
 
 
 class IncompleteProviderOutput(RuntimeError):
@@ -54,8 +67,8 @@ def _invoke_model(name, system, prompt, max_tokens=360, timeout=7, *, structured
     if structured:
         # Reuse the provider-neutral, static result contracts. Never embed
         # CRM data or customer names in a cached schema.
-        from services.business_events.openai_responses import SPECIALIST_SCHEMA, QA_SCHEMA
-        options["output_schema"] = QA_SCHEMA if name == "claude_sonnet" else SPECIALIST_SCHEMA
+        from services.business_events.openai_responses import QA_SCHEMA
+        options["output_schema"] = QA_SCHEMA if name == "claude_sonnet" else OWNER_SPECIALIST_SCHEMA
     result = model_router.call_model(model, system, prompt, max_tokens,
                                      use_cache=False, timeout=timeout, **options)
     if getattr(result, "stop_reason", None) in {"max_tokens", "refusal"}:
@@ -113,6 +126,7 @@ def _payload(event, context):
         if ref:
             refs.append(ref)
             evidence.append({
+                "index": len(refs),
                 "subject": str(item.get("subject", ""))[:130],
                 "status": str(item.get("status", ""))[:220],
                 "action": str(item.get("action", ""))[:220],
@@ -135,21 +149,33 @@ def _payload(event, context):
     }
 
 
-def _validated(raw, role, allowed):
+def _validated(raw, role, allowed, *, indexed=False):
     fence = chr(96) * 3
     data = json.loads(raw.strip().removeprefix(fence + "json")
                       .removesuffix(fence).strip())
-    if not isinstance(data, dict) or data.get("role") != role:
+    if not isinstance(data, dict):
+        raise ValueError("invalid_object")
+    if indexed:
+        index = data.get("evidence_index")
+        if type(index) is not int or not 1 <= index <= len(allowed):
+            raise ValueError("invalid_evidence_index")
+        # The source and role come from the trusted event and source
+        # snapshot; never accept a made-up range from the model.
+        data["role"] = role
+        data["evidence_refs"] = [allowed[index - 1]]
+    elif data.get("role") != role:
         raise ValueError("wrong_role")
     a, step, missing, refs = (data.get(k) for k in (
         "assessment", "next_action", "missing", "evidence_refs"))
     if not (isinstance(a, str) and 1 <= len(a.strip()) <= 240
-            and isinstance(step, str) and 1 <= len(step.strip()) <= 180
-            and isinstance(missing, list) and len(missing) <= 3
-            and all(isinstance(v, str) and 1 <= len(v) <= 120 for v in missing)
-            and isinstance(refs, list) and refs and
+            and isinstance(step, str) and 1 <= len(step.strip()) <= 180):
+        raise ValueError("invalid_advice_length")
+    if not (isinstance(missing, list) and len(missing) <= 3
+            and all(isinstance(v, str) and 1 <= len(v) <= 120 for v in missing)):
+        raise ValueError("invalid_missing_fields")
+    if not (isinstance(refs, list) and refs and
             all(isinstance(v, str) and v in allowed for v in refs)):
-        raise ValueError("unproven_or_invalid_advice")
+        raise ValueError("invalid_source_reference")
     if UNSAFE.search("\n".join([a, step, *missing])):
         raise ValueError("unsupported_outbound_or_money_claim")
     return {"role": role, "assessment": a.strip(), "next_action": step.strip(),
@@ -177,18 +203,22 @@ def _traced(role, event, context, trace_id, source):
               "task_id": tid, "agent_id": agent_id}
     started = time.monotonic()
     try:
+        web = event.get("source_ref") == "ashbelos:owner-console"
+        indexed = web and os.getenv("ASHBEL_SPECIALIST_PROVIDER", "anthropic").strip().lower() == "anthropic"
+        contract = (
+            "Return assessment, next_action, missing, evidence_index. "
+            "Choose exactly one index actually listed in items (not a range, not a guessed index). "
+            if indexed else
+            "Return role, assessment, next_action, missing, evidence_refs (copy exact allowed_refs). ")
         system = ("You are Asif Aluminum independent specialist for " + role +
                   ". Contract: " + CONTRACTS[role] +
                   ". Evidence-only, no fabricated values or completed actions. "
-                  "No contact, spending, changing records or binding quotes. "
-                  "Reply strict JSON keys role, assessment, next_action, "
-                  "missing (up to 3 strings), evidence_refs (copy exact allowed_refs). "
-                  "Output only the JSON object. In Hebrew use at most 55 characters "
-                  "each for assessment and next_action, at most one missing item under "
-                  "30 characters (or []), exactly one relevant allowed_refs entry. "
-                  "Do not quote money amounts, URLs or claim that any action occurred.")
+                  "No contact, spending, changing records or binding quotes. " + contract +
+                  "Output only JSON. In Hebrew use at most 55 characters each for "
+                  "assessment and next_action, at most one missing item under 30 "
+                  "characters (or []). No URLs, currency symbols or completed-action claims.")
         kwargs = {}
-        if event.get("source_ref") == "ashbelos:owner-console":
+        if web:
             from routing.model_router import bounded_timeout
             kwargs.update(timeout=bounded_timeout(
                 OWNER_SPECIALIST_TIMEOUT, context.get("owner_model_deadline"), reserve=OWNER_QA_TIMEOUT),
@@ -196,13 +226,19 @@ def _traced(role, event, context, trace_id, source):
         answer = _invoke_model("claude_haiku", system,
                                json.dumps(source, ensure_ascii=False), **kwargs)
         output.update(_provider_trace(answer, "claude_haiku"))
-        output = {**_validated(answer, role, source["allowed_refs"]),
+        output = {**_validated(answer, role, source["allowed_refs"], indexed=indexed),
                   "status": "completed_advice_only",
                   **_provider_trace(answer, "claude_haiku"),
                   "task_id": tid, "agent_id": agent_id}
     except Exception as exc:
         output.update(getattr(exc, "trace", {}))
         output["error_code"] = type(exc).__name__
+        # Internal allowlisted validation reasons only; never raw model text.
+        if type(exc) is ValueError and str(exc) in {
+            "invalid_object", "wrong_role", "invalid_evidence_index", "invalid_advice_length",
+            "invalid_missing_fields", "invalid_source_reference", "unsupported_outbound_or_money_claim"
+        }:
+            output["validation_code"] = str(exc)
     finally:
         # Log only role, outcome, exception class and latency, never prompts or secrets.
         log.info("owner_ai_specialist role=%s status=%s error=%s elapsed_ms=%d",

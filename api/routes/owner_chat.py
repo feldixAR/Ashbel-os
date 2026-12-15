@@ -729,6 +729,7 @@ def _web_evidence(response, status, source, context):
                                        "provider_response_id": finding.get("provider_response_id"),
                                        "measured_usage": finding.get("measured_usage"),
                                        "error_code": finding.get("error_code"),
+                                       "validation_code": finding.get("validation_code"),
                                        "stop_reason": finding.get("stop_reason")})
             if (ai.get("status") == "qa_verified_advice_only" and ai_qa.get("passed") is True
                     and finding.get("status") == "completed_advice_only"):
