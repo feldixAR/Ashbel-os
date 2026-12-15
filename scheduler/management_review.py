@@ -10,10 +10,16 @@ from zoneinfo import ZoneInfo
 
 
 PROJECT_SUBJECT = "הפעלת החברה הרב־סוכנית — ביצוע ובקרת תוצאה"
-PROJECT_REQUEST = re.compile(r"\[ashbel-project-review:([0-9a-f]{32})\]")
+PROJECT_REQUEST = re.compile(r"\[ashbel-project-review:([0-9a-f]{32})(?::(deal-priorities))?\]")
+
+def parse_project_marker(line):
+    match = PROJECT_REQUEST.fullmatch(line)
+    if not match:
+        raise ValueError("project_request_invalid_or_ambiguous")
+    return {"request_id": match.group(1), "review_scope": "deal_priorities" if match.group(2) else "portfolio"}
 
 
-def project_request_id(context):
+def project_request_details(context):
     """Only one exact typed request on the existing internal management row.
 
     The existing Google Sheets ACL is the trust boundary. Sheet text is never
@@ -30,7 +36,12 @@ def project_request_id(context):
         return None
     if len(candidates) != 1 or not PROJECT_REQUEST.fullmatch(candidates[0]):
         raise ValueError("project_request_invalid_or_ambiguous")
-    return PROJECT_REQUEST.fullmatch(candidates[0]).group(1)
+    return parse_project_marker(candidates[0])
+
+
+def project_request_id(context):
+    request = project_request_details(context)
+    return request["request_id"] if request else None
 
 
 def _background_evidence(stored):
@@ -51,7 +62,16 @@ def _background_evidence(stored):
     roles = sorted((output.get("departments") or {}).keys())
     if not roles or any(type(counts.get(key)) is not int or counts[key] < 0 for key in keys):
         return {}
+    decision = output.get("ceo_decision") or {}
+    refs = []
+    for item in (decision.get("priority_items") or [])[:3]:
+        ref = (item.get("evidence") or {}).get("range", "")
+        if re.fullmatch(r"'(?:תור עבודה|לידים)'!A[0-9]+:[A-Z]+[0-9]+", ref):
+            refs.append({"range": ref, "disposition": item.get("disposition"), "kind": item.get("kind")})
+    # Bounded decision receipt: no customer names, contacts, history or raw prompts.
     return {"background_review_verified": True, "qa_passed": True,
+            "review_scope": facts.get("review_scope", "portfolio"),
+            "decision_code": decision.get("code"), "decision_refs": refs,
             "source_version": facts["source_version"], "spec_revision": facts["spec_revision"],
             "lead_review": {key: counts[key] for key in keys},
             "executed_roles": roles, "external_execution": False,
@@ -77,9 +97,13 @@ def run_management_review(context, *, runtime=None, project_request=None):
     slot = stamp.astimezone(ZoneInfo("Asia/Jerusalem")).date().isoformat()
     if runtime is None:
         from services.business_events import runtime
+    review_scope = "portfolio"
     if project_request is not None:
         try:
-            valid = project_request_id(context) == project_request
+            request = project_request_details(context)
+            valid = request and request["request_id"] == project_request
+            if valid:
+                review_scope = request["review_scope"]
         except ValueError:
             valid = False
         if not valid or not re.fullmatch(r"[0-9a-f]{32}", project_request):
@@ -92,6 +116,9 @@ def run_management_review(context, *, runtime=None, project_request=None):
             # to execute the same request again. Expose the persisted receipt.
             recovery_attempted = False
             prior_facts = prior.get("facts") or {}
+            if prior_facts.get("review_scope", "portfolio") != review_scope:
+                return {"status": "blocked", "reason": "project_request_scope_conflict",
+                        "project_request_id": project_request}
             if (prior.get("status") in {"pending", "retry", "blocked", "processing"}
                     and prior_facts.get("snapshot_sha256") == context["snapshot_sha256"]
                     and prior_facts.get("source_version") == context["source_version"]
@@ -128,7 +155,7 @@ def run_management_review(context, *, runtime=None, project_request=None):
                 "source_version_kind": context.get("source_version_kind"),
                 "tab_digests": tab_digests,
                 "lead_review": context.get("lead_review"),
-                "review_scope": "portfolio",
+                "review_scope": review_scope,
                 "review_roles": [],
                 "lead_count": context["lead_count"],
                 "work_count": context["work_count"],
@@ -157,6 +184,7 @@ def run_management_review(context, *, runtime=None, project_request=None):
             or (stored.get("facts") or {}).get("source_version") != context["source_version"]
             or (stored.get("facts") or {}).get("tab_digests") != tab_digests
             or (project_request is not None and (stored.get("facts") or {}).get("project_request_id") != project_request)
+            or (project_request is not None and (stored.get("facts") or {}).get("review_scope", "portfolio") != review_scope)
             or not (output.get("independent_auditor") or {}).get("passed")):
         return {**receipt, "status": "blocked", "reason": "management_evidence_mismatch"}
     writeback = output.get("source_writeback") or {}

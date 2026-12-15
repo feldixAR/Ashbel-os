@@ -412,7 +412,7 @@ def interpret_snapshot(payload: dict, spreadsheet_id: str, fetched_at: str) -> d
 
 def project_request_probe() -> dict:
     """Read only the existing queue header/subject/action/status to route one request."""
-    from scheduler.management_review import PROJECT_SUBJECT, PROJECT_REQUEST
+    from scheduler.management_review import PROJECT_SUBJECT, PROJECT_REQUEST, parse_project_marker
     if not enabled():
         return {"status": "blocked", "reason": "business_source_disabled"}
     spreadsheet_id = os.getenv("ASHBEL_SOURCE_SPREADSHEET_ID", "").strip()
@@ -442,7 +442,7 @@ def project_request_probe() -> dict:
             return {"status": "idle"}
         if len(lines) != 1 or not PROJECT_REQUEST.fullmatch(lines[0]):
             return {"status": "blocked", "reason": "project_request_invalid_or_ambiguous"}
-        return {"status": "request", "request_id": PROJECT_REQUEST.fullmatch(lines[0]).group(1)}
+        return {"status": "request", **parse_project_marker(lines[0])}
     except Exception:
         return {"status": "blocked", "reason": "project_request_probe_unverified"}
 

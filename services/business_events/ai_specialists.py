@@ -261,6 +261,10 @@ def run_for_owner_review(event, context, roles, trace_id):
     No new background cost by default. Failures never masquerade as success.
     """
     request_id = (event.get("facts") or {}).get("project_request_id")
+    if request_id and (event.get("facts") or {}).get("review_scope", "portfolio") != "portfolio":
+        # ChatGPT specialists use the existing project subscription, not a
+        # new paid provider invocation in the hosted execution layer.
+        return {"status": "not_applicable", "reason": "project_chat_specialists_only", "specialists": {}}
     if request_id and (not re.fullmatch(r"[0-9a-f]{32}", str(request_id))
                        or os.getenv("ASHBEL_PROJECT_REVIEW_AI_REQUEST_ID", "") != request_id):
         # The existing daily-management model permission is not inherited by

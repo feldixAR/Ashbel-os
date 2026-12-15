@@ -213,10 +213,12 @@ def process_event(event_id, context=None, clock=None):
             facts = event.get("facts") or {}
             request_id = facts.get("project_request_id")
             if request_id is not None or event["source_event_id"].startswith("project-review:"):
-                from scheduler.management_review import project_request_id
+                from scheduler.management_review import project_request_details
                 try:
+                    request = project_request_details(context)
                     valid_request = (isinstance(request_id, str)
-                                     and project_request_id(context) == request_id
+                                     and request and request["request_id"] == request_id
+                                     and request["review_scope"] == facts.get("review_scope", "portfolio")
                                      and event["source_event_id"] == f"project-review:{request_id}")
                 except ValueError:
                     valid_request = False
@@ -333,7 +335,8 @@ def process_event(event_id, context=None, clock=None):
             request_id = event["facts"].get("project_request_id")
             prior = (None if request_id else
                      previous_verified_reconciliation(event["source_event_id"].split(":", 1)[1]))
-            if (quality and quality == event["facts"].get("lead_review") and len(target) == 1
+            if (event["facts"].get("review_scope") == "portfolio"
+                    and quality and quality == event["facts"].get("lead_review") and len(target) == 1
                     and (request_id or prior != quality)):
                 decision["management_reconciliation"] = {
                     "work_item": target[0], "lead_review": quality,
@@ -443,7 +446,7 @@ def _owner_review(event, context, plan):
     if context["capacity_state"] != "confirmed":
         lines.append("יש לאמת קיבולת ספקים לפני הרחבת לידים.")
     return {"code": "owner_portfolio_review", "summary": plan["top_action"],
-            "review_scope": "portfolio", "review_message": "\n".join(lines),
+            "review_scope": "deal_priorities" if deals_only else "portfolio", "review_message": "\n".join(lines),
             "work_counts": counts, "priority_items": priorities}
 
 
@@ -499,6 +502,7 @@ def poll_source_and_process(*, request_only=False):
     if spec.get("health") != "read_ok" or not spec.get("revision"):
         return {"status": "blocked", "reason": "governing_spec_unavailable", "results": []}
     probe_id = None
+    probe_scope = "portfolio"
     if request_only:
         from services.integrations.business_source import project_request_probe
         probe = project_request_probe()
@@ -507,6 +511,7 @@ def poll_source_and_process(*, request_only=False):
         if probe.get("status") != "request":
             return {"status": "blocked", "reason": probe.get("reason", "probe_unverified"), "results": []}
         probe_id = probe.get("request_id")
+        probe_scope = probe.get("review_scope", "portfolio")
     context = load_business_context()
     if not _poll_source_verified(context):
         return {"status": "blocked", "reason": "business_source_unverified",
@@ -514,14 +519,20 @@ def poll_source_and_process(*, request_only=False):
     project_receipt = None
     # The existing CRM row is the sole request channel; this is the existing
     # followup poll, not another schedule or another queue.
-    from scheduler.management_review import project_request_id, run_management_review
+    from scheduler.management_review import project_request_id, project_request_details, run_management_review
     try:
         request_id = project_request_id(context)
     except ValueError:
         request_id = None
         project_receipt = {"status": "blocked", "reason": "project_request_invalid_or_ambiguous"}
-    if request_only and (not probe_id or request_id != probe_id):
-        return {"status": "blocked", "reason": "project_request_changed", "results": []}
+    if request_only:
+        try:
+            details = project_request_details(context)
+        except ValueError:
+            details = None
+        if (not probe_id or request_id != probe_id or not details
+                or details["review_scope"] != probe_scope):
+            return {"status": "blocked", "reason": "project_request_changed", "results": []}
     if request_id:
         try:
             project_receipt = run_management_review(
@@ -534,7 +545,8 @@ def poll_source_and_process(*, request_only=False):
         allowed = ("status", "reason", "event_id", "event_status", "trace_id",
                    "project_request_id", "writeback_status", "background_review_verified",
                    "qa_passed", "source_version", "spec_revision", "lead_review",
-                   "executed_roles", "model_specialists_status", "external_execution",
+                   "executed_roles", "review_scope", "decision_code", "decision_refs",
+                   "model_specialists_status", "external_execution",
                    "business_acceptance")
         safe = {k: project_receipt[k] for k in allowed if k in project_receipt}
         safe["project_request_id"] = request_id

@@ -96,6 +96,10 @@ def _write_authorized(event, management):
     """
     request_id = (event.get("facts") or {}).get("project_request_id")
     if request_id is not None:
+        # Future free-text routing remains read-only unless a narrowly defined
+        # business write path is approved separately; scoped decisions do not write.
+        if (event.get("facts") or {}).get("review_scope", "portfolio") != "portfolio":
+            return False
         return (management
                 and isinstance(request_id, str)
                 and re.fullmatch(r"[0-9a-f]{32}", request_id) is not None

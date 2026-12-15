@@ -322,7 +322,10 @@ class DepartmentExpert(BaseAgent):
                                    or reconciliation.get("trace_id") != previous.get("trace_id")
                                    or any(not item.get("task_id") for item in departments.values())):
                     violations.append("project_review_trace_mismatch")
-            if decision.get('review_scope') == 'portfolio':
+            if facts.get('project_request_id') and (decision.get('review_scope') != facts.get('review_scope', 'portfolio')
+                                                     or any(not item.get('task_id') for item in departments.values())):
+                violations.append('project_review_decision_trace_mismatch')
+            if decision.get('review_scope') in {'portfolio', 'deal_priorities'}:
                 work = [item for item in [*context['actions'], *context.get('lead_followups', [])]
                         if item['disposition'] != 'completed']
                 expected = {status: sum(item['disposition'] == status for item in work)

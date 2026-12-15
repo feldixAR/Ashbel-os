@@ -98,6 +98,31 @@ class TestProjectReviewBridge(unittest.TestCase):
         self.assertEqual(result["reason"], "project_request_changed")
         replace.assert_not_called()
 
+
+    def test_scoped_project_marker_and_scope_conflict(self):
+        from scheduler.management_review import project_request_details
+        ctx = requested()
+        ctx["actions"][0]["action"] = f"[ashbel-project-review:{RID}:deal-priorities]"
+        self.assertEqual(project_request_details(ctx), {"request_id": RID, "review_scope": "deal_priorities"})
+        runtime = fake_runtime()
+        runtime.get_source_event.return_value = {"id": "event-1", "status": "analyzed",
+                                                "facts": {"review_scope": "portfolio"}}
+        result = run_management_review(ctx, runtime=runtime, project_request=RID)
+        self.assertEqual(result["reason"], "project_request_scope_conflict")
+        runtime.process_event.assert_not_called()
+
+    def test_scoped_marker_does_not_authorize_provider_or_write_even_with_legacy_grants(self):
+        from services.business_events.ai_specialists import run_for_owner_review
+        from services.integrations.crm_writeback import _write_authorized
+        e = {"source": "scheduled_management", "event_type": "source.snapshot",
+             "source_event_id": f"project-review:{RID}",
+             "facts": {"project_request_id": RID, "review_scope": "deal_priorities"}}
+        with patch.dict("os.environ", {"ASHBEL_PROJECT_REVIEW_AI_REQUEST_ID": RID,
+                                     "ASHBEL_PROJECT_REVIEW_WRITE_REQUEST_ID": RID}, clear=True):
+            self.assertEqual(run_for_owner_review(e, {}, [], "trace")["reason"],
+                             "project_chat_specialists_only")
+            self.assertFalse(_write_authorized(e, True))
+
     def test_new_channel_does_not_authorize_model_spend(self):
         from services.business_events.ai_specialists import run_for_owner_review
         result = run_for_owner_review({"facts": {"project_request_id": RID}}, {}, [], "trace")

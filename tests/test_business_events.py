@@ -795,3 +795,59 @@ def test_request_tick_readonly_receipt_and_replay_with_real_persistence(monkeypa
     with get_session() as session:
         assert session.query(TaskModel).filter_by(trace_id=receipt["trace_id"]).count() == len(tasks)
     drain.assert_not_called()
+
+
+def test_scoped_project_deal_priorities_has_persisted_decision_and_audit(monkeypatch, caplog):
+    from scheduler.management_review import PROJECT_SUBJECT
+    from services.integrations import business_source, governing_spec
+    rid = "c" * 32
+    monkeypatch.setenv("ASHBEL_PROJECT_REVIEW_WRITE_REQUEST_ID", rid)
+    monkeypatch.setenv("ASHBEL_PROJECT_REVIEW_AI_REQUEST_ID", rid)
+    monkeypatch.setenv("ASHBEL_AI_SPECIALISTS_ENABLED", "true")
+    monkeypatch.setenv("ASHBEL_MANAGEMENT_AI_ENABLED", "true")
+    source = context()
+    source.update(spreadsheet_id="synthetic", fetched_at="2026-12-15T12:00:00+00:00",
+                  source_freshness="verified_same_version", source_version="10",
+                  source_coverage={name: {"sha256": "digest", "range_count": 2}
+                                   for name in ("לידים", "תור עבודה", "לוח בקרה")},
+                  lead_review={"identified_records": 1, "active_unclosed_records": 1,
+                               "missing_next_action": 0, "missing_followup_date": 0,
+                               "dated_due_today": 0, "dated_overdue": 0})
+    source["actions"].append({"subject": PROJECT_SUBJECT, "kind": "internal",
+        "action": f"review\n[ashbel-project-review:{rid}:deal-priorities]", "disposition": "actionable",
+        "blocked_reasons": [], "due_date": None, "evidence": {"range": "'תור עבודה'!A13:H13",
+        "note_sha256": "b" * 64}})
+    source["actions"].append({"subject": "synthetic deal", "kind": "customer",
+        "action": "review follow-up", "disposition": "actionable", "blocked_reasons": [],
+        "due_date": "2026-12-15", "evidence": {"range": "'תור עבודה'!A5:H5"}})
+    monkeypatch.setattr(business_source, "project_request_probe", lambda: {
+        "status": "request", "request_id": rid, "review_scope": "deal_priorities"})
+    monkeypatch.setattr(business_source, "load_business_context", lambda: source)
+    monkeypatch.setattr(governing_spec, "load_governing_spec", lambda: {"health": "read_ok", "revision": "v1"})
+    drain = Mock()
+    monkeypatch.setattr(rt, "process_pending", drain)
+    first = rt.poll_source_and_process(request_only=True)
+    receipt = first["project_review"]
+    assert first["status"] == "review_required" and receipt["background_review_verified"]
+    assert receipt["qa_passed"] and receipt["writeback_status"] == "not_attempted"
+    assert receipt["lead_review"] == source["lead_review"]
+    assert receipt["external_execution"] is False
+    assert receipt["model_specialists_status"] == "not_applicable"
+    assert receipt["review_scope"] == "deal_priorities"
+    assert receipt["decision_refs"] == [{"range": "'תור עבודה'!A5:H5", "disposition": "actionable", "kind": "customer"}]
+    stored = rt.get_event(receipt["event_id"])
+    assert stored["output"]["ceo_decision"]["review_scope"] == "deal_priorities"
+    assert not stored["output"]["ceo_decision"].get("management_reconciliation")
+    assert "project_background_receipt" in caplog.text and rid in caplog.text
+    with get_session() as session:
+        tasks = session.query(TaskModel).filter_by(trace_id=receipt["trace_id"]).all()
+        assert {t.action for t in tasks} == set(receipt["executed_roles"]) | {"auditor"}
+        assert all(t.status == "done" and t.model_used == "native_deterministic" for t in tasks)
+    second = rt.poll_source_and_process(request_only=True)
+    replay = second["project_review"]
+    assert second["status"] == "skipped" and replay["status"] == "already_recorded"
+    assert replay["trace_id"] == receipt["trace_id"] and replay["event_id"] == receipt["event_id"]
+    assert replay["background_review_verified"] is True
+    with get_session() as session:
+        assert session.query(TaskModel).filter_by(trace_id=receipt["trace_id"]).count() == len(tasks)
+    drain.assert_not_called()
