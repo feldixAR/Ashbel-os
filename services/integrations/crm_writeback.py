@@ -87,18 +87,39 @@ def _append_once(read_rows, replace, sheet_id, subject, expected_range, marker, 
     return _blocked('writeback_readback_mismatch')
 
 
+def _write_authorized(event, management):
+    """One owner-authorized project request, independent of daily rollout.
+
+    Separate exact request permission does not authorize any other writes or
+    model calls. The live marker, version, reconciliation and CAS guards below
+    remain mandatory; a persisted request is deduplicated by its event ID.
+    """
+    request_id = (event.get("facts") or {}).get("project_request_id")
+    if request_id is not None:
+        return (management
+                and isinstance(request_id, str)
+                and re.fullmatch(r"[0-9a-f]{32}", request_id) is not None
+                and event.get("source_event_id") == f"project-review:{request_id}"
+                and os.getenv("ASHBEL_PROJECT_REVIEW_WRITE_REQUEST_ID", "") == request_id)
+    if os.getenv("ASHBEL_CRM_WRITEBACK_ENABLED", "").lower() != "true":
+        return False
+    if management:
+        return os.getenv("ASHBEL_MANAGEMENT_WRITEBACK_ENABLED", "").lower() == "true"
+    return event.get("event_type") in SAFE_EVENTS
+
+
 def write_review_note(event, context, decision):
     management = (event.get("source") == "scheduled_management"
                   and event.get("event_type") == "source.snapshot")
-    if os.getenv('ASHBEL_CRM_WRITEBACK_ENABLED', '').lower() != 'true':
-        return {'status': 'not_attempted', 'reason': 'read_only_runtime'}
-    if management:
-        if os.getenv("ASHBEL_MANAGEMENT_WRITEBACK_ENABLED", "").lower() != "true":
-            return {'status': 'not_attempted', 'reason': 'management_writeback_disabled'}
-        if not decision.get("management_reconciliation"):
-            return {'status': 'not_attempted', 'reason': 'no_new_management_reconciliation'}
-    elif event['event_type'] not in SAFE_EVENTS:
-        return {'status': 'not_attempted', 'reason': 'read_only_runtime'}
+    if not _write_authorized(event, management):
+        reason = ("project_review_write_not_authorized" if management and
+                  (event.get("facts") or {}).get("project_request_id") is not None
+                  else "management_writeback_disabled" if management and
+                  os.getenv("ASHBEL_CRM_WRITEBACK_ENABLED", "").lower() == "true"
+                  else "read_only_runtime")
+        return {"status": "not_attempted", "reason": reason}
+    if management and not decision.get("management_reconciliation"):
+        return {"status": "not_attempted", "reason": "no_new_management_reconciliation"}
     approved_source = os.getenv('ASHBEL_CRM_WRITEBACK_SOURCE', '').strip()
     workbook = os.getenv('ASHBEL_SOURCE_SPREADSHEET_ID', '').strip()
     sheet_id = os.getenv('ASHBEL_CRM_WORK_SHEET_ID', '').strip()
