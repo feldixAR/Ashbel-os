@@ -84,6 +84,14 @@ def get_event(event_id):
         return _serialize(row) if row else None
 
 
+def get_source_event(source, source_event_id):
+    """Look up the existing durable occurrence in this tenant only."""
+    with get_session() as s:
+        row = s.query(BusinessEventModel).filter_by(
+            business_id=tenant(), source=source, source_event_id=source_event_id).one_or_none()
+        return _serialize(row) if row else None
+
+
 def previous_management_snapshot(slot):
     """Read the prior persisted source receipt, never extrapolate from chat."""
     with get_session() as s:
@@ -202,6 +210,20 @@ def process_event(event_id, context=None, clock=None):
         if event["source"] == "scheduled_management":
             spec = context.get("governing_spec") or {}
             facts = event.get("facts") or {}
+            request_id = facts.get("project_request_id")
+            if request_id is not None or event["source_event_id"].startswith("project-review:"):
+                from scheduler.management_review import project_request_id
+                try:
+                    valid_request = (isinstance(request_id, str)
+                                     and project_request_id(context) == request_id
+                                     and event["source_event_id"] == f"project-review:{request_id}")
+                except ValueError:
+                    valid_request = False
+                if not valid_request:
+                    _finish(event_id, token, status="review_required",
+                            last_error_code="project_request_not_verified", next_attempt_at=None)
+                    return {"id": event_id, "status": "review_required",
+                            "reason": "project_request_not_verified"}
             if (event["event_type"] != "source.snapshot"
                     or event["source_ref"] != context.get("spreadsheet_id")
                     or spec.get("health") != "read_ok"
@@ -307,14 +329,18 @@ def process_event(event_id, context=None, clock=None):
             target = [item for item in context["actions"]
                       if item["subject"] == MANAGEMENT_SUBJECT and item["kind"] == "internal"
                       and item["disposition"] != "completed"]
-            prior = previous_verified_reconciliation(event["source_event_id"].split(":", 1)[1])
+            request_id = event["facts"].get("project_request_id")
+            prior = (None if request_id else
+                     previous_verified_reconciliation(event["source_event_id"].split(":", 1)[1]))
             if (quality and quality == event["facts"].get("lead_review") and len(target) == 1
-                    and prior != quality):
+                    and (request_id or prior != quality)):
                 decision["management_reconciliation"] = {
                     "work_item": target[0], "lead_review": quality,
                     "source_version": context["source_version"],
+                    **({"project_request_id": request_id, "trace_id": trace_id,
+                        "executed_roles": sorted(departments)} if request_id else {}),
                 }
-        auditor = _run_role('auditor', event, context, trace_id, {'departments': departments, 'ceo_decision': decision})
+        auditor = _run_role('auditor', event, context, trace_id, {'departments': departments, 'ceo_decision': decision, 'trace_id': trace_id})
         # Genuine specialists are supplementary and can never override native
         # permission/cost QA or mutate the source of truth. Each completed
         # provider invocation (including separate QA) has a durable task trace.
@@ -337,6 +363,8 @@ def process_event(event_id, context=None, clock=None):
                 decision['review_message'] += (
                     "\nמומחים עצמאיים (ייעוץ פנימי, ללא ביצוע): "
                     + " | ".join(advice)[:320])
+        if event["facts"].get("project_request_id") and decision.get("management_reconciliation"):
+            decision["management_reconciliation"]["ai_specialists_status"] = ai_specialists.get("status")
         from services.integrations.crm_writeback import write_review_note
         writeback = (write_review_note(event, context, decision) if auditor['passed']
                      else {'status': 'not_attempted', 'reason': 'audit_rejected'})
@@ -452,5 +480,28 @@ def poll_source_and_process():
         return {'status': 'disabled'}
     from services.integrations.business_source import load_business_context
     context = load_business_context()
+    project_receipt = None
+    # The existing CRM row is the sole request channel; this is the existing
+    # followup poll, not another schedule or another queue.
+    from scheduler.management_review import project_request_id, run_management_review
+    try:
+        request_id = project_request_id(context)
+    except ValueError:
+        request_id = None
+        project_receipt = {"status": "blocked", "reason": "project_request_invalid_or_ambiguous"}
+    if request_id:
+        try:
+            from services.integrations.governing_spec import load_governing_spec
+            project_receipt = run_management_review(
+                {**context, "governing_spec": load_governing_spec()}, project_request=request_id)
+        except Exception as exc:
+            project_receipt = {"status": "blocked", "reason": type(exc).__name__}
+        if project_receipt.get("status") != "already_recorded":
+            # A completed or ambiguous F-note write could change the source;
+            # never use the pre-attempt snapshot for the existing event poll.
+            context = load_business_context()
     enqueue_source_snapshot(context)
-    return {'source_health': context.get('health'), 'results': process_pending(context=context)}
+    result = {'source_health': context.get('health'), 'results': process_pending(context=context)}
+    if project_receipt is not None:
+        result['project_review'] = project_receipt
+    return result
