@@ -222,11 +222,13 @@ def test_freeform_owner_followup_uses_provider_json_contract(monkeypatch):
     import time
     from unittest.mock import Mock
     from routing.model_router import model_router
-    model = Mock(return_value='{"intent":"answer","answer":"העסקאות נפרדות"}')
+    model = Mock(return_value='{"intent":"answer","answer":"העסקאות נפרדות","areas":["S2","S5"]}')
     monkeypatch.setattr(model_router, "call_model", model)
     response = owner_chat._model_answer("ומה לגבי העסקה האחרת?", {},
                 {"owner_model_deadline": time.monotonic() + 90}, [], None)
     assert response["answer"] == "העסקאות נפרדות"
+    assert response["evidence_refs"] == ["S2", "S5"]
+    assert "evidence_refs" not in owner_chat._OWNER_PLAN_SCHEMA["properties"]
     assert model.call_args.kwargs["output_schema"] == owner_chat._OWNER_PLAN_SCHEMA
     assert "investigate" in owner_chat._OWNER_PLAN_SCHEMA["properties"]["intent"]["enum"]
 
