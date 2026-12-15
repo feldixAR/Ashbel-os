@@ -82,7 +82,8 @@ def _payload(event, context):
     items = ([r for r in work if r.get("subject") == subject][:1]
              if subject else [r for r in work if r.get("disposition") != "completed"][:3])
     if event.get("source") == "scheduled_management" or (
-            not subject and event.get("source_ref") == "ashbelos:owner-console"):
+            not subject and event.get("source_ref") == "ashbelos:owner-console"
+            and "decisions" in context and "capacity_state" in context):
         from services.integrations.business_source import context_plan
         items = context_plan(context, limit=3)["priority_items"] or items
     evidence = []
