@@ -199,14 +199,43 @@ def test_command_daily_plan_uses_read_only_context(monkeypatch):
 
 def test_scheduler_uses_same_context_and_no_outreach(monkeypatch):
     monkeypatch.setenv("ASHBEL_SOURCE_CONTEXT_ENABLED", "true")
+    monkeypatch.setenv("ASHBEL_BUSINESS_EVENTS_ENABLED", "true")
     from scheduler.revenue_scheduler import _job_daily_plan
-    with patch("services.integrations.business_source.load_business_context", return_value=snapshot()), \
-         patch("engines.outreach_engine.outreach_engine.build_daily_summary", side_effect=AssertionError("old CRM")), \
+    source = snapshot()
+    source.update(source_freshness="verified_same_version", source_version="10",
+                  source_coverage={name: {"sha256": "digest", "range_count": 2}
+                                   for name in ("לידים", "תור עבודה", "לוח בקרה")})
+    spec = {"health": "read_ok", "revision": "v1"}
+    # Test scheduler wiring separately from the real management gate/persistence
+    # (covered by test_management_review_gate and test_business_events).
+    with patch("services.integrations.business_source.load_business_context", return_value=source) as read, \
+         patch("services.integrations.governing_spec.load_governing_spec", return_value=spec) as policy, \
+         patch("scheduler.management_review.run_management_review", return_value={"status": "review_required"}) as review, \
+         patch("engines.outreach_engine.outreach_engine.build_daily_summary", side_effect=AssertionError("old CRM")) as legacy, \
          patch("events.event_bus.event_bus.publish") as publish, \
          patch("scheduler.revenue_scheduler._record_last_run") as record:
-        _job_daily_plan()
+        assert _job_daily_plan() == {"status": "review_required"}
+    policy.assert_called_once_with()
+    read.assert_called_once_with()
+    review.assert_called_once_with({**source, "governing_spec": spec})
+    legacy.assert_not_called()
+    publish.assert_called_once()
     assert publish.call_args.kwargs["payload"]["plan"]["business_context"]["health"] == "read_ok"
     record.assert_called_once_with("daily_plan")
+
+
+def test_scheduler_does_not_publish_when_management_gate_blocks(monkeypatch):
+    monkeypatch.setenv("ASHBEL_SOURCE_CONTEXT_ENABLED", "true")
+    monkeypatch.setenv("ASHBEL_BUSINESS_EVENTS_ENABLED", "true")
+    from scheduler.revenue_scheduler import _job_daily_plan
+    denied = {"status": "blocked", "reason": "source_unverified"}
+    with patch("services.integrations.business_source.load_business_context", return_value=snapshot()), \
+         patch("services.integrations.governing_spec.load_governing_spec", return_value={"health": "read_ok", "revision": "v1"}), \
+         patch("scheduler.management_review.run_management_review", return_value=denied), \
+         patch("events.event_bus.event_bus.publish") as publish, \
+         patch("scheduler.revenue_scheduler._record_last_run"):
+        assert _job_daily_plan() == denied
+    publish.assert_not_called()
 
 
 def test_supplier_remediation_is_not_customer_spec_and_ranks_first():
