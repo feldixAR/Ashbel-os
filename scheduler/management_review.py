@@ -68,8 +68,57 @@ def _background_evidence(stored):
         ref = (item.get("evidence") or {}).get("range", "")
         if re.fullmatch(r"'(?:תור עבודה|לידים)'!A[0-9]+:[A-Z]+[0-9]+", ref):
             refs.append({"range": ref, "disposition": item.get("disposition"), "kind": item.get("kind")})
+    # Re-export only bounded, allowlisted, non-customer lifecycle evidence.
+    lifecycle = decision.get("lifecycle_summary")
+    lifecycle_receipt = {}
+    if isinstance(lifecycle, dict):
+        from services.business_events.lifecycle import SUMMARY_STAGE_ORDER, STAGES
+        counts_by_stage = lifecycle.get("stage_counts")
+        candidates = lifecycle.get("attested_candidate_counts")
+        samples = lifecycle.get("samples")
+        rows = lifecycle.get("rows_scanned")
+        interesting = lifecycle.get("interesting_rows")
+        omitted = lifecycle.get("sample_omitted")
+        statuses = {"hold_canonical_recorded_stage", "hold_attested_gate",
+                    "hold_attestation_invalid", "qa_attested_chain_complete"}
+        def valid_counts(data, keys):
+            return (isinstance(data, dict) and set(data).issubset(keys)
+                    and all(type(v) is int and v >= 0 for v in data.values()))
+        def digest(value):
+            return isinstance(value, str) and bool(re.fullmatch(r"[0-9a-f]{64}", value))
+        if (type(rows) is int and 0 <= rows <= counts["identified_records"]
+                and type(interesting) is int and 0 <= interesting <= rows
+                and type(omitted) is int and 0 <= omitted <= interesting
+                and valid_counts(counts_by_stage, SUMMARY_STAGE_ORDER)
+                and valid_counts(candidates, STAGES[1:])
+                and sum(counts_by_stage.values()) == rows
+                and sum(candidates.values()) <= rows
+                and lifecycle.get("source_snapshot_sha256") == facts["snapshot_sha256"]
+                and digest(lifecycle.get("evidence_hash"))
+                and lifecycle.get("external_execution") is False
+                and lifecycle.get("source_write") is False
+                and lifecycle.get("financial_recognition") is False
+                and isinstance(samples, list) and len(samples) <= 12
+                and len(samples) + omitted == interesting
+                and all(isinstance(item, dict)
+                        and type(item.get("row")) is int and item["row"] >= 2
+                        and item.get("stage") in SUMMARY_STAGE_ORDER
+                        and item.get("status") in statuses
+                        and (item.get("next_gate") in {*STAGES, "independent_document_verification"}
+                             or (item.get("next_gate") is None and item.get("status") == "qa_attested_chain_complete"))
+                        and item.get("attested_candidate_stage") in {None, *STAGES[1:]}
+                        and digest(item.get("evidence_hash")) for item in samples)):
+            lifecycle_receipt = {"lifecycle_review": {
+                "rows_scanned": rows, "stage_counts": counts_by_stage,
+                "attested_candidate_counts": candidates, "interesting_rows": interesting,
+                "source_snapshot_sha256": lifecycle["source_snapshot_sha256"],
+                "evidence_hash": lifecycle["evidence_hash"],
+                "samples": [{k: item.get(k) for k in ("row", "stage", "status", "next_gate",
+                            "attested_candidate_stage", "evidence_hash")} for item in samples],
+                "sample_omitted": omitted, "financial_recognition": False,
+                "external_execution": False}}
     # Bounded decision receipt: no customer names, contacts, history or raw prompts.
-    return {"background_review_verified": True, "qa_passed": True,
+    return {**lifecycle_receipt, "background_review_verified": True, "qa_passed": True,
             "review_scope": facts.get("review_scope", "portfolio"),
             "decision_code": decision.get("code"), "decision_refs": refs,
             "source_version": facts["source_version"], "spec_revision": facts["spec_revision"],
@@ -220,3 +269,4 @@ def run_management_review(context, *, runtime=None, project_request=None):
     # source.snapshot is intentionally read-only. A separate, narrowly
     # authorized business action and its readback are required for completion.
     return receipt
+

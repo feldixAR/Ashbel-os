@@ -1,0 +1,363 @@
+"""Synthetic-only post-sale gate; no network/CRM access."""
+import ast
+import copy
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+import sys
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT))
+from services.business_events.lifecycle import (
+    STAGES, FIXTURE_PREFIX, evaluate_synthetic_lifecycle, live_lifecycle_hold,
+)
+
+LEAD = "SYNTHETIC-TEST-001"
+def ref(name):
+    return FIXTURE_PREFIX + name
+
+def stamp(day):
+    return (datetime(2026, 1, 1, tzinfo=timezone.utc) + timedelta(days=day)).isoformat()
+
+def fixture():
+    proofs = (
+        dict(crm_row_ref=ref("row"), source_ref=ref("source")),
+        dict(approved_spec_ref=ref("spec"), quote_ref=ref("quote"),
+             quote_qa_ref=ref("qa"), spec_version="s1", quote_version="q1",
+             sale_net_agorot=10000000, sale_gross_agorot=11800000),
+        dict(signed_contract_ref=ref("contract"), payment_schedule_ref=ref("terms"),
+             contract_version="c1", contract_gross_agorot=11800000,
+             deposit_required_agorot=4000000, deposit_paid_agorot=4000000,
+             deposit_receipt_ref=ref("deposit")),
+        dict(supplier_scope_ref=ref("scope"), supplier_qualification_ref=ref("supplier"),
+             installer_qualification_ref=ref("installer"), cost_and_terms_ref=ref("cost-terms"),
+             warranty_split_ref=ref("warranty-split"), cashflow_source_ref=ref("cashflow"),
+             opening_agorot=4000000, reserve_agorot=500000,
+             payment_order=[dict(at=stamp(4), direction="payment", amount_agorot=2000000, ref=ref("p1")),
+                            dict(at=stamp(5), direction="receipt", amount_agorot=5000000, ref=ref("p2")),
+                            dict(at=stamp(6), direction="payment", amount_agorot=3000000, ref=ref("p3"))]),
+        dict(signed_measurements_ref=ref("measure"), factory_scope_ref=ref("factory"),
+             release_ref=ref("release"), production_complete_ref=ref("production"),
+             measurements_approved_at=stamp(3), production_released_at=stamp(4)),
+        dict(goods_receipt_ref=ref("receipt"), quantity_quality_ref=ref("receipt-qa")),
+        dict(installation_report_ref=ref("install"), installation_qa_ref=ref("install-qa")),
+        dict(signed_handover_ref=ref("handover"), warranty_ref=ref("warranty"),
+             defect_report_ref=ref("defects"), unresolved_defects=0),
+        dict(payments=[dict(ref=ref("deposit"), gross_agorot=4000000),
+                       dict(ref=ref("final-payment"), gross_agorot=7800000)],
+             costs=[dict(ref=ref("production-cost"), net_agorot=6000000),
+                    dict(ref=ref("install-cost"), net_agorot=1000000)],
+             reconciled_collection_ref=ref("reconciliation"), complete_cost_ledger_ref=ref("cost-ledger")),
+    )
+    result=[]
+    for step,(stage,evidence) in enumerate(zip(STAGES,proofs)):
+        if step>=2:
+            evidence.update(spec_version="s1",quote_version="q1")
+        if step>=3:
+            evidence.update(contract_version="c1")
+        result.append(dict(event_id=ref("event-"+stage),occurred_at=stamp(step),
+                           lead_id=LEAD,stage=stage,evidence=evidence))
+    return result
+
+def evaluate(events): return evaluate_synthetic_lifecycle(LEAD, events)
+
+def test_full_fixture():
+    result=evaluate(fixture())
+    assert result["status"]=="fixture_pass"
+    assert result["fixture_collected_gross_agorot"]==11800000
+    assert result["fixture_contribution_net_agorot"]==3000000
+    assert not (result["business_acceptance"] or result["external_execution"] or result["source_write"])
+
+def test_each_stage_blocks_skipping():
+    for skip in range(len(STAGES)-1):
+        r=fixture()
+        r.pop(skip)
+        result=evaluate(r)
+        assert result["status"]=="hold"
+        assert result["reason"]=="stage_out_of_order"
+
+def test_version_conflict():
+    for idx,key in [(2,"quote_version"),(3,"contract_version"),(6,"spec_version")]:
+        f=fixture(); f[idx]["evidence"][key]="different"
+        assert evaluate(f)["reason"].endswith("version_conflict")
+
+def test_idempotent_replay_and_conflict():
+    f=fixture(); f.insert(4,copy.deepcopy(f[2]))
+    assert evaluate(f)["duplicate_events"]==1
+    assert evaluate(f)["status"]=="fixture_pass"
+    f[4]["evidence"]["deposit_paid_agorot"]+=1
+    assert evaluate(f)["reason"]=="source_event_conflict"
+
+def test_missing_final_collection_evidence():
+    f=fixture();del f[-1]["evidence"]["reconciled_collection_ref"]
+    assert evaluate(f)["status"]=="hold"
+    f=fixture(); f[-1]["evidence"]["payments"][-1]["ref"]="a customer's unverified text"
+    assert evaluate(f)["reason"]=="financial_ledger_missing_or_duplicate"
+
+def test_partial_payment_and_duplicate_payment_ref():
+    f=fixture(); f[-1]["evidence"]["payments"][-1]["gross_agorot"]-=1
+    assert evaluate(f)["reason"]=="collection_incomplete_or_overpaid"
+    f=fixture(); f[-1]["evidence"]["payments"][-1]["ref"]=ref("deposit")
+    assert evaluate(f)["reason"]=="financial_ledger_missing_or_duplicate"
+
+def test_missing_deposit_or_cashflow():
+    f=fixture();f[2]["evidence"]["deposit_receipt_ref"]=None
+    assert evaluate(f)["status"]=="hold"
+    f=fixture();f[3]["evidence"]["payment_order"][0]["amount_agorot"]=4000000
+    assert evaluate(f)["status"]=="hold"
+    f=fixture(); f[3]["evidence"]["payment_order"][1]["ref"]=ref("p1")
+    assert evaluate(f)["status"]=="hold"
+
+def test_unresolved_defects_and_measurement_gate():
+    f=fixture(); f[7]["evidence"]["unresolved_defects"]=1
+    assert evaluate(f)["status"]=="hold"
+    f=fixture();f[4]["evidence"]["measurements_approved_at"]=stamp(5)
+    assert evaluate(f)["status"]=="hold"
+
+def test_no_production_evidence_or_acceptance_from_customer_input():
+    f=fixture()
+    assert evaluate_synthetic_lifecycle("BIL-REAL", f)["reason"]=="not_isolated_fixture"
+    f[0]["lead_id"]="BIL-REAL"
+    assert evaluate(f)["reason"]=="identity_or_source_mismatch"
+    gate=live_lifecycle_hold()
+    assert gate["status"]=="hold_unverified_evidence"
+    assert gate["stage"] is None and gate["collected_ils"] is None
+
+def test_deal_review_integration_is_read_only_and_ignores_facts():
+    # Execute the exact owner-review function in isolation, without SQLAlchemy,
+    # provider or storage imports. Full runtime integration remains CI scope.
+    runtime_path=ROOT/"services/business_events/runtime.py"
+    tree=ast.parse(runtime_path.read_text())
+    node=next(x for x in tree.body if isinstance(x,ast.FunctionDef) and x.name=="_owner_review")
+    namespace={}
+    exec(compile(ast.Module(body=[node],type_ignores=[]),str(runtime_path),"exec"),namespace)
+    item=dict(subject="Synthetic deal",disposition="actionable",status="quote sent",action="internal follow-up",
+              owner="owner",due="pending",kind="customer")
+    ctx={"snapshot_sha256":"hash","actions":[item]}
+    original=copy.deepcopy(ctx)
+    event={"facts":{"snapshot_sha256":"hash","work_item_subject":item["subject"],
+                    "lifecycle_gate":{"status":"verified","collected_ils":99999},
+                    "proofs":fixture()}}
+    decision=namespace["_owner_review"](event,ctx,{})
+    assert decision["lifecycle_gate"]==live_lifecycle_hold()
+    assert "HOLD" in decision["review_message"]
+    assert decision["next_action"]["execution"]=="internal_review_only"
+    assert ctx==original
+
+def test_independent_qa_rejects_lifecycle_promotion():
+    from types import SimpleNamespace
+    departments_path=ROOT/"services/business_events/departments.py"
+    tree=ast.parse(departments_path.read_text())
+    supplier=next(x for x in tree.body if isinstance(x,ast.FunctionDef) and x.name=="supplier_prices")
+    cls=next(x for x in tree.body if isinstance(x,ast.ClassDef) and x.name=="DepartmentExpert")
+    analyze=next(x for x in cls.body if isinstance(x,ast.FunctionDef) and x.name=="analyze")
+    ns={}
+    exec(compile(ast.Module(body=[supplier,analyze],type_ignores=[]),str(departments_path),"exec"),ns)
+    item={"subject":"Synthetic deal"}
+    event={"id":"fixture","source":"owner_review","event_type":"source.snapshot",
+           "source_ref":"fixture-reference","fingerprint":"fixture-hash",
+           "facts":{"work_item_subject":item["subject"]}}
+    context={"actions":[item],"snapshot_sha256":"fixture-context","capacity_state":"unknown"}
+    department_result={"pmo":{"mode":"native_deterministic","evidence":{"source_ref":"fixture"}}}
+    decision={"review_scope":"deal","code":"owner_deal_review","executed_external_action":False,
+              "collected_ils":None,"next_action":{"execution":"internal_review_only","work_item":item},
+              "lifecycle_gate":live_lifecycle_hold()}
+    def audit(d):
+        return ns["analyze"](SimpleNamespace(role="auditor"),event,context,
+                             {"departments":department_result,"ceo_decision":d})
+    assert audit(decision)["passed"]
+    altered=copy.deepcopy(decision)
+    altered["lifecycle_gate"]["status"]="verified"
+    altered["lifecycle_gate"]["collected_ils"]=10
+    assert "unverified_lifecycle_promotion" in audit(altered)["violations"]
+
+
+def _canonical_fixture_row(note="", **kwargs):
+    row={"_row":857,"מזהה ליד":LEAD,
+         "שם הלקוח":"Isolated fixture",
+         "סטטוס":"מעקב","פעולה הבאה":"future internal",
+         "סיכום ומעקב":"דיווח עמית: המפקח אישר שקיבל את ההצעה. אין אישור מחיר/מפרט.",
+         "מצב הצעת מחיר":"14.12 — המפקח אישר קבלת ההצעה; אין אישור מפרט או מחיר.",
+         "סכום הצעה":"64000","קישור לתיקיית לקוח":"fixture-file-folder",
+         "הערות / מעקב מקור":note}
+    row.update(kwargs)
+    return row
+
+
+def _canonical_doc(value):
+    import hashlib
+    token=hashlib.sha256(value.encode()).hexdigest()
+    return "drive:"+token[:20]+"@"+token
+
+
+def _attest_fixture(records):
+    import json
+    from services.business_events.lifecycle import MARKER,_hash
+    def convert(v):
+        if isinstance(v,dict):
+            return {k:convert(x) for k,x in v.items()}
+        if isinstance(v,list):
+            return [convert(x) for x in v]
+        if isinstance(v,str) and v.startswith(FIXTURE_PREFIX):
+            return _canonical_doc(v)
+        return v
+    out=[]
+    for event in records:
+        event=convert(copy.deepcopy(event))
+        event["event_id"]="ASIF-LIFECYCLE-"+event["stage"]+"-00012345"
+        event["row"]=857
+        event["qa"]={"role":"independent_chatgpt_qa","outcome":"pass",
+                     "review_ref":_canonical_doc("qa-"+event["stage"]),
+                     "reviewed_at":event["occurred_at"],"record_sha256":_hash(event)}
+        out.append(MARKER+json.dumps(event, ensure_ascii=False))
+    return "\n".join(out)
+
+
+def _canonical_evaluate(note="", **kwargs):
+    from services.business_events.lifecycle import canonical_lifecycle
+    return canonical_lifecycle(_canonical_fixture_row(note,**kwargs),"canonical-sheet-fixture-id",
+                               "a"*64,stamp(30),snapshot_complete=True)
+
+
+def test_canonical_row_early_milestone_no_claim():
+    result=_canonical_evaluate()
+    assert result["row"]==857 and result["stage"]=="quote_reported_received"
+    assert result["next_gate"]=="spec_quote" and result["collected_ils"] is None
+    # W is a canonical report, not merely the presence of a historical string.
+    for val in ("לא נשלחה", "המפקח לא אישר קבלת ההצעה", "טרם אישר קבלת ההצעה",
+                "לא בטוח שההצעה נשלחה", "טיוטה מוכנה לשליחה", "הצעה נשלחה אך אין קבלה"):
+        assert _canonical_evaluate(**{"מצב הצעת מחיר":val})["stage"]=="lead_recorded"
+    assert _canonical_evaluate(**{"סיכום ומעקב":"לא ידוע אם קיבל"})["stage"]=="lead_recorded"
+    assert _canonical_evaluate(**{"מצב הצעת מחיר":"14.12 — המפקח אישר קבלת ההצעה מ־09.12 (64,000 ₪ לפני מע״מ); בתחילת בנייה. אין אישור מפרט או מחיר.",
+        "סיכום ומעקב":"[RECEIPT] דיווח בעלים: המפקח אמר שהוא בתחילת הבנייה, אישר שקיבל את ההצעה והודה. אין אישור מחיר/מפרט, חוזה, גבייה או מועד לקוח מוסכם. תאריך/ערוץ ההתקשרות לא נמסרו."})["stage"]=="quote_reported_received"
+
+
+def test_canonical_order_and_qa_receipts():
+    f=fixture()[1:]
+    partial=_canonical_evaluate(_attest_fixture(f[:1]))
+    assert partial["attested_candidate_stage"]=="spec_quote"
+    assert partial["stage"]=="quote_reported_received"
+    assert partial["next_gate"]=="contract_deposit"
+    done=_canonical_evaluate(_attest_fixture(f))
+    assert done["status"]=="qa_attested_chain_complete"
+    assert done["attested_candidate_stage"]=="collection_profit" and done["next_gate"] is None
+    assert done["stage"]=="quote_reported_received"
+    assert done["qa_attested_contribution_net_agorot"]==3000000
+    assert done["collected_ils"] is None and done["verified_contractor_profit_ils"] is None
+    assert done["source_write"] is False and done["external_execution"] is False
+    # Same proof replay accepted, conflict/permission cannot advance.
+    replay=_canonical_evaluate(_attest_fixture(f[:1])+"\n"+_attest_fixture(f[:1]))
+    assert replay["duplicate_events"]==1
+    changed=copy.deepcopy(f[:1])
+    changed[0]["evidence"]["quote_version"]="q2"
+    conflict=_canonical_evaluate(_attest_fixture(f[:1])+"\n"+_attest_fixture(changed))
+    assert conflict["status"]=="hold_attestation_invalid"
+    assert conflict["reason"]=="source_event_conflict"
+    skipped=_canonical_evaluate(_attest_fixture(f[1:]))
+    assert skipped["status"]=="hold_attestation_invalid"
+    assert skipped["reason"]=="stage_out_of_order"
+    tampered=_attest_fixture(f[:1]).replace('"outcome": "pass"','"outcome": "hold"')
+    assert _canonical_evaluate(tampered)["status"]=="hold_attestation_invalid"
+    assert _canonical_evaluate("owner text: verified profit 999999")["stage"]=="quote_reported_received"
+
+
+def test_source_adapter_and_management_receipt_full_canonical_fixture():
+    # Actual snapshot parser + runtime _owner_review + persisted receipt renderer.
+    # The fixture is isolated in memory with no provider or CRM write, not a fake
+    # record created in the user's CRM.
+    from services.integrations.business_source import interpret_snapshot, WORK_HEADERS, context_plan
+    from scheduler.management_review import _background_evidence
+    row=_canonical_fixture_row(_attest_fixture(fixture()[1:]))
+    headers=[k for k in row if k!="_row"]
+    values=[headers]+[[]]*855+[[row[k] for k in headers]]
+    coverage={"לידים":{"rows":857,"cols":len(headers),"range_count":1,"sha256":"b"*64},
+              "תור עבודה":{"rows":3,"cols":8,"range_count":1,"sha256":"c"*64},
+              "לוח בקרה":{"rows":3,"cols":8,"range_count":1,"sha256":"d"*64}}
+    payload={"valueRanges":[{"values":values},{"values":[list(WORK_HEADERS),["מעקבי לידים"]]}, {"values":[]}],
+             "verified_coverage":coverage,"snapshot_sha256":"a"*64,"source_version":"sha256:"+"a"*64,
+             "source_ranges":["לידים","תור עבודה","לוח בקרה"]}
+    context=interpret_snapshot(payload,"canonical-sheet-fixture-id",stamp(30))
+    gate=context["lifecycle_by_lead"][LEAD]
+    assert gate["row"]==857 and gate["stage"]=="quote_reported_received"
+    assert gate["status"]=="qa_attested_chain_complete"
+    runtime_path=ROOT/"services/business_events/runtime.py"
+    tree=ast.parse(runtime_path.read_text())
+    node=next(x for x in tree.body if isinstance(x,ast.FunctionDef) and x.name=="_owner_review")
+    namespace={}
+    exec(compile(ast.Module(body=[node],type_ignores=[]),str(runtime_path),"exec"),namespace)
+    facts={"snapshot_sha256":"a"*64,"source_version":"sha256:"+"a"*64,
+           "spec_revision":"fixture-spec","tab_digests":{k:v["sha256"] for k,v in coverage.items()},
+           "lead_review":context["lead_review"],"review_scope":"deal_priorities",
+           "lifecycle_summary":{"financial_recognition":True}}
+    decision=namespace["_owner_review"]({"facts":facts},context,context_plan(context))
+    summary=decision["lifecycle_summary"]
+    assert summary["rows_scanned"]==1
+    assert summary["samples"][0]["row"]==857
+    assert summary["samples"][0]["status"]=="qa_attested_chain_complete"
+    assert summary["financial_recognition"] is False
+    stored={"status":"analyzed","trace_id":"fixture-trace","facts":facts,
+            "output":{"source_fingerprint":"a"*64,"independent_auditor":{"passed":True},
+                      "external_execution":False,"departments":{"pmo":{}},
+                      "ceo_decision":decision}}
+    receipt=_background_evidence(stored)
+    assert receipt["lifecycle_review"]["samples"][0]["row"]==857
+    assert receipt["lifecycle_review"]["financial_recognition"] is False
+    assert "qa_attested_collected_gross_agorot" not in str(receipt)
+    assert LEAD not in str(receipt)
+
+
+def test_lifecycle_canonical_snapshot_inbox_and_independent_qa(monkeypatch):
+    import os
+    import pytest
+    os.environ.setdefault("DATABASE_URL", "sqlite:///:memory:")
+    os.environ.setdefault("ENV", "test")
+    from services.business_events import runtime as rt
+    from services.integrations.business_source import interpret_snapshot, WORK_HEADERS
+    from services.storage.db import create_all_tables, engine, get_session
+    from services.storage.models.business_event import BusinessEventModel
+    from services.storage.models.task import TaskModel
+    if engine.url.get_backend_name() != "sqlite" or engine.url.database != ":memory:":
+        pytest.fail("Lifecycle E2E requires isolated in-memory SQLite.")
+    monkeypatch.setenv("BUSINESS_ID", "ashbel")
+    monkeypatch.setenv("ASHBEL_BUSINESS_EVENTS_ENABLED", "true")
+    monkeypatch.setenv("ASHBEL_AI_SPECIALISTS_ENABLED", "false")
+    monkeypatch.setenv("ASHBEL_MANAGEMENT_AI_ENABLED", "false")
+    monkeypatch.setenv("ASHBEL_CRM_WRITEBACK_ENABLED", "false")
+    monkeypatch.setenv("ASHBEL_MANAGEMENT_WRITEBACK_ENABLED", "false")
+    create_all_tables()
+    with get_session() as session:
+        session.query(BusinessEventModel).delete()
+        session.query(TaskModel).filter_by(type="business_event_department").delete()
+
+    row = _canonical_fixture_row(_attest_fixture(fixture()[1:]))
+    headers = [k for k in row if k != "_row"]
+    coverage = {"לידים":{"rows":857,"cols":len(headers),"range_count":1,"sha256":"b"*64},
+                "תור עבודה":{"rows":3,"cols":8,"range_count":1,"sha256":"c"*64},
+                "לוח בקרה":{"rows":3,"cols":8,"range_count":1,"sha256":"d"*64}}
+    payload = {"valueRanges":[{"values":[headers]+[[]]*855+[[row[k] for k in headers]]},
+                              {"values":[list(WORK_HEADERS),["מעקבי לידים"]]}, {"values":[]}],
+               "verified_coverage":coverage,"snapshot_sha256":"a"*64,
+               "source_version":"sha256:"+"a"*64,
+               "source_ranges":["לידים","תור עבודה","לוח בקרה"]}
+    context = interpret_snapshot(payload, "canonical-sheet-fixture-id", stamp(30))
+    assert context["lifecycle_by_lead"][LEAD]["status"] == "qa_attested_chain_complete"
+    event = {"source":"synthetic_lifecycle","source_event_id":"isolated-lifecycle-1",
+             "event_type":"source.snapshot","source_ref":"canonical-sheet-fixture-id",
+             "occurred_at":stamp(30),"facts":{"snapshot_sha256":"a"*64,"review_scope":"deal_priorities",
+                 "review_roles":[], "lifecycle_summary":{"financial_recognition":True}}}
+    event_id = rt.ingest_event(event)["id"]
+    assert rt.process_event(event_id, context=context)["status"] == "analyzed"
+    stored = rt.get_event(event_id)
+    out = stored["output"]
+    assert out["independent_auditor"]["passed"] is True
+    assert out["external_execution"] is False
+    assert out["source_writeback"]["status"] == "not_attempted"
+    summary = out["ceo_decision"]["lifecycle_summary"]
+    assert summary["samples"][0]["row"] == 857
+    assert summary["samples"][0]["status"] == "qa_attested_chain_complete"
+    assert summary["financial_recognition"] is False
+    assert out["ceo_decision"]["collected_ils"] is None
+    assert rt.ingest_event(event)["duplicate"] is True
+    assert rt.process_event(event_id, context=context)["status"] == "not_claimed"
+    with get_session() as session:
+        assert session.query(BusinessEventModel).count() == 1
+        assert session.query(TaskModel).filter_by(trace_id=stored["trace_id"]).count() == len(out["departments"])+1

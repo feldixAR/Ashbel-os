@@ -419,9 +419,21 @@ def _owner_review(event, context, plan):
                  f"הצעד הבא: {item['action']}"]
         if item.get("owner") or item.get("due"):
             lines.append(f"אחראי: {item.get('owner') or 'לא תועד'} | מועד: {item.get('due') or 'לא תועד'}")
+        from services.business_events.lifecycle import lifecycle_for_item
+        lifecycle = lifecycle_for_item(context, item)
+        if lifecycle.get("status") == "qa_attested_chain_complete":
+            lines.append("שער ביצוע וגבייה: שרשרת הושלמה לפי רישומי QA קנוניים; לא אימות עצמאי של מסמכים בשרת, לא הכרה חשבונאית או היתר להתחייבות.")
+        else:
+            lines.append("שער ביצוע וגבייה: HOLD — שלב מקור: "
+                         + str(lifecycle.get("stage") or "לא זוהה") + " | שער הבא: "
+                         + str(lifecycle.get("next_gate") or "לא אומת")
+                         + (" | מועמד לפי עדות QA ברשומה בלבד: " + str(lifecycle["attested_candidate_stage"])
+                            if lifecycle.get("attested_candidate_stage") else "")
+                         + ". דיווח/עדות QA ברשומה אינם קריאה עצמאית של מסמכים; אין שחרור ייצור או הכרה בכסף.")
         lines.append("החלטה פנימית בלבד. לא נשלחה פנייה.")
         return {"code": "owner_deal_review", "summary": gate, "review_message": "\n".join(lines),
-                "review_scope": "deal", "next_action": {"work_item": item, "execution": "internal_review_only"}}
+                "review_scope": "deal", "lifecycle_gate": lifecycle,
+                "next_action": {"work_item": item, "execution": "internal_review_only"}}
 
     items = [a for a in [*context["actions"], *context.get("lead_followups", [])]
              if a["disposition"] != "completed"]
@@ -433,7 +445,13 @@ def _owner_review(event, context, plan):
              f"{counts['waiting']} בהמתנה, {counts['future']} עתידיים, "
              f"{counts['blocked'] + counts['needs_review']} חסומים או טעוני בדיקה.",
              "גבייה ורווח בפועל טרם אומתו. סכומי הצעה אינם משמשים כגבייה."]
+    from services.business_events.lifecycle import lifecycle_summary
+    lifecycle = lifecycle_summary(context.get("lifecycle_by_lead"), context["snapshot_sha256"])
+    if lifecycle["rows_scanned"]:
+        lines.append(f"בקרת מחזור עסקאות: {lifecycle['rows_scanned']} רשומות נסרקו; "
+                     f"{lifecycle['interesting_rows']} דיווחי הצעות/ראיות דורשים בדיקת שער. לא שוחררה התחייבות.")
     if deals_only:
+        lines.append("שער ביצוע וגבייה: הצעדים לפי הראיות הקנוניות; שרשרת QA שלמה מסומנת ככזו, לא אימות מסמכים עצמאי או הכרה בכספים.")
         from services.integrations.business_source import context_plan
         deal_context = {**context, "actions": [item for item in items if item["kind"] == "customer"],
                         "lead_followups": []}
@@ -447,7 +465,8 @@ def _owner_review(event, context, plan):
         lines.append("יש לאמת קיבולת ספקים לפני הרחבת לידים.")
     return {"code": "owner_portfolio_review", "summary": plan["top_action"],
             "review_scope": "deal_priorities" if deals_only else "portfolio", "review_message": "\n".join(lines),
-            "work_counts": counts, "priority_items": priorities}
+            "work_counts": counts, "priority_items": priorities,
+            "lifecycle_summary": lifecycle}
 
 
 def process_pending(limit=20, context=None):
@@ -576,3 +595,4 @@ def poll_source_and_process(*, request_only=False):
     if project_receipt is not None:
         result['project_review'] = project_receipt
     return result
+

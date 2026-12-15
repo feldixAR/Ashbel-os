@@ -325,6 +325,21 @@ class DepartmentExpert(BaseAgent):
             if facts.get('project_request_id') and (decision.get('review_scope') != facts.get('review_scope', 'portfolio')
                                                      or any(not item.get('task_id') for item in departments.values())):
                 violations.append('project_review_decision_trace_mismatch')
+            if decision.get("review_scope") == "deal":
+                from services.business_events.lifecycle import lifecycle_for_item
+                lifecycle = decision.get("lifecycle_gate")
+                item = (decision.get("next_action") or {}).get("work_item") or {}
+                if (lifecycle != lifecycle_for_item(context, item)
+                        or lifecycle.get("collected_ils") is not None
+                        or lifecycle.get("verified_contractor_profit_ils") is not None
+                        or lifecycle.get("source_write") is not False
+                        or lifecycle.get("external_execution") is not False):
+                    violations.append("unverified_lifecycle_promotion")
+            if decision.get("review_scope") in {"portfolio", "deal_priorities"}:
+                from services.business_events.lifecycle import lifecycle_summary
+                if decision.get("lifecycle_summary") != lifecycle_summary(
+                        context.get("lifecycle_by_lead"), context.get("snapshot_sha256")):
+                    violations.append("lifecycle_summary_mismatch")
             if decision.get('review_scope') in {'portfolio', 'deal_priorities'}:
                 work = [item for item in [*context['actions'], *context.get('lead_followups', [])]
                         if item['disposition'] != 'completed']
@@ -366,3 +381,4 @@ def register_department_experts():
     from agents.base.agent_registry import agent_registry
     for role in ROLES:
         agent_registry.register(DepartmentExpert(role))
+
