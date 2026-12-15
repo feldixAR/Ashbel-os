@@ -241,7 +241,7 @@ def _business_review(runtime, source, context, item, review, source_ref, *, area
     if roles is not None:
         key = hashlib.sha256(f"{key}\n{roles}".encode()).hexdigest()
     owner_question = (
-        question.strip()[:650]
+        question.strip()[:1800 if source_ref == "ashbelos:owner-console" else 650]
         if source_ref in {"ashbelos:owner-telegram", "ashbelos:owner-console"}
         and isinstance(question, str) else ""
     )
@@ -250,8 +250,12 @@ def _business_review(runtime, source, context, item, review, source_ref, *, area
     draft = context.get("owner_ceo_draft")
     draft_digest = (hashlib.sha256(draft.encode()).hexdigest()
                     if source_ref == "ashbelos:owner-console" and isinstance(draft, str) and draft else None)
+    refs = context.get("owner_review_refs", []) if draft_digest else []
+    defer_models = source_ref == "ashbelos:owner-console" and context.get("owner_defer_models") is True
     if draft_digest:
-        key = hashlib.sha256((key + "\n" + draft_digest).encode()).hexdigest()
+        key = hashlib.sha256((key + "\n" + draft_digest + "\n" + repr(refs)).encode()).hexdigest()
+    if defer_models:
+        key = hashlib.sha256((key + "\nintermediate-native-only").encode()).hexdigest()
     receipt = runtime.ingest_event({
         "source": source, "source_event_id": f"chat-review-{key}",
         "source_ref": source_ref, "event_type": "source.snapshot",
@@ -261,7 +265,8 @@ def _business_review(runtime, source, context, item, review, source_ref, *, area
                   **({"areas": list(areas)} if areas else {}),
                   **({"review_roles": list(roles)} if roles is not None else {}),
                   **({"owner_question": owner_question} if owner_question else {}),
-                  **({"ceo_draft_sha256": draft_digest} if draft_digest else {})},
+                  **({"ceo_draft_sha256": draft_digest, "owner_review_refs": refs, "spec_revision": spec_revision} if draft_digest else {}),
+                  **({"owner_defer_models": True} if defer_models else {})},
     })
     event_id = receipt["id"]
     runtime.process_event(event_id, context=context)
