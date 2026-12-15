@@ -474,12 +474,33 @@ def enqueue_source_snapshot(context):
                                    'work_count': context['work_count']}})
 
 
+def _poll_source_verified(context):
+    """The existing bounded CRM snapshot must be complete and stable."""
+    coverage = context.get("source_coverage") or {}
+    return (context.get("health") == "read_ok"
+            and bool(context.get("snapshot_sha256"))
+            and context.get("source_freshness") == "verified_same_version"
+            and bool(context.get("source_version"))
+            and set(coverage) == {"לידים", "תור עבודה", "לוח בקרה"}
+            and all(item.get("sha256") and item.get("range_count")
+                    for item in coverage.values()))
+
+
 def poll_source_and_process():
-    """Existing scheduled job entry: read sources and drain persisted events."""
+    """Existing scheduled job: fail closed before reading or draining the inbox."""
     if not enabled():
         return {'status': 'disabled'}
+    from services.integrations.governing_spec import load_governing_spec
     from services.integrations.business_source import load_business_context
+    # On a scheduled run, policy must be live before any CRM work. Reuse one
+    # verified policy read for the management review, rather than a second load.
+    spec = load_governing_spec()
+    if spec.get("health") != "read_ok" or not spec.get("revision"):
+        return {"status": "blocked", "reason": "governing_spec_unavailable", "results": []}
     context = load_business_context()
+    if not _poll_source_verified(context):
+        return {"status": "blocked", "reason": "business_source_unverified",
+                "source_health": context.get("health"), "results": []}
     project_receipt = None
     # The existing CRM row is the sole request channel; this is the existing
     # followup poll, not another schedule or another queue.
@@ -491,16 +512,22 @@ def poll_source_and_process():
         project_receipt = {"status": "blocked", "reason": "project_request_invalid_or_ambiguous"}
     if request_id:
         try:
-            from services.integrations.governing_spec import load_governing_spec
             project_receipt = run_management_review(
-                {**context, "governing_spec": load_governing_spec()}, project_request=request_id)
+                {**context, "governing_spec": spec}, project_request=request_id)
         except Exception as exc:
             project_receipt = {"status": "blocked", "reason": type(exc).__name__}
         if project_receipt.get("status") != "already_recorded":
             # A completed or ambiguous F-note write could change the source;
             # never use the pre-attempt snapshot for the existing event poll.
             context = load_business_context()
+            if not _poll_source_verified(context):
+                return {"status": "blocked", "reason": "business_source_unverified_after_review",
+                        "source_health": context.get("health"), "results": [],
+                        "project_review": project_receipt}
     enqueue_source_snapshot(context)
+    # Keep the existing generic event context/provider permissions unchanged.
+    # Policy access here is a prerequisite, not new authorization for paid
+    # owner-model calls or CRM writes on unrelated events.
     result = {'source_health': context.get('health'), 'results': process_pending(context=context)}
     if project_receipt is not None:
         result['project_review'] = project_receipt
