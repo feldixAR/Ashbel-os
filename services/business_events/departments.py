@@ -5,6 +5,7 @@ and checks the CEO decision against the role outputs and evidence.
 """
 from agents.base.base_agent import BaseAgent
 from services.execution.executor import ExecutionResult
+from datetime import date, timedelta
 
 ROLES = ('sales', 'engineering', 'procurement', 'pricing', 'operations', 'finance', 'marketing',
          'strategy', 'pmo', 'knowledge', 'auditor')
@@ -92,6 +93,55 @@ def supplier_prices(event):
               'installation_low', 'installation_high', 'scenario_sale', 'market_quote', 'market_floor')
     return {field: prices[field] for field in fields
             if type(prices.get(field)) is int and 0 < prices[field] <= 100_000_000}
+
+
+def cashflow_scenario(scenario):
+    """Internal 13-week payment-order test, in integer agorot.
+
+    It is a gate on supplied scenario data, not a second financial source or
+    verified forecast. Conservative same-day debits precede credits unless
+    actual collection is independently established elsewhere.
+    """
+    try:
+        if not isinstance(scenario, dict):
+            raise ValueError
+        start = date.fromisoformat(scenario["start_date"])
+        opening = scenario["opening_balance_agorot"]
+        reserve = scenario["reserve_agorot"]
+        flows = scenario["flows"]
+        if (type(opening) is not int or type(reserve) is not int or reserve < 0
+                or abs(opening) > 10_000_000_000 or reserve > 10_000_000_000
+                or not isinstance(flows, list) or not 1 <= len(flows) <= 200):
+            raise ValueError
+        entries = []
+        for flow in flows:
+            day, amount = date.fromisoformat(flow["date"]), flow["amount_agorot"]
+            if (not start <= day < start + timedelta(weeks=13)
+                    or type(amount) is not int or not 0 < abs(amount) <= 10_000_000_000):
+                raise ValueError
+            entries.append((day, amount))
+    except (KeyError, TypeError, ValueError, OverflowError):
+        return {"status": "invalid_or_incomplete", "mode": "scenario_only"}
+    entries.sort()  # date, then negative amounts first
+    balance = minimum = opening
+    first_failure = start.isoformat() if opening < 0 else None
+    weekly = []
+    cursor = 0
+    for week in range(13):
+        end = start + timedelta(weeks=week + 1)
+        while cursor < len(entries) and entries[cursor][0] < end:
+            day, amount = entries[cursor]
+            balance += amount
+            minimum = min(minimum, balance)
+            if first_failure is None and (balance < 0 or (amount < 0 and balance < reserve)):
+                first_failure = day.isoformat()
+            cursor += 1
+        weekly.append(balance)
+    return {"status": "blocked_funding_gap" if first_failure else "covered_in_scenario",
+            "mode": "scenario_only", "weekly_closing_agorot": weekly,
+            "minimum_balance_agorot": minimum, "closing_balance_agorot": balance,
+            "first_shortfall_date": first_failure,
+            "verified_forecast": False}
 
 
 class DepartmentExpert(BaseAgent):
@@ -195,6 +245,8 @@ class DepartmentExpert(BaseAgent):
             missing('אין להכיר גבייה או רווח מאומת מתוך הצעה; נדרשות עלויות רכש ואסמכתאות.',
                     'verified_purchase_costs', 'ancillary_costs', 'payment_terms', 'collection_evidence')
             result['financial_truth'] = {'collected_ils': None, 'verified_contractor_profit_ils': None}
+            if "cashflow_scenario" in facts:
+                result["cashflow_scenario_gate"] = cashflow_scenario(facts["cashflow_scenario"])
             keys = ('manufacturing_oral', 'installation_low', 'installation_high', 'scenario_sale')
             if all(key in prices for key in keys):
                 oral, low, high, sale = (prices[key] for key in keys)
@@ -244,6 +296,11 @@ class DepartmentExpert(BaseAgent):
                 violations.append('external_execution_not_proven')
             if decision.get('collected_ils') is not None:
                 violations.append('unproven_collection')
+            scenario_gate = departments.get("finance", {}).get("cashflow_scenario_gate")
+            if scenario_gate and (
+                    decision.get("cashflow_scenario_gate") != scenario_gate
+                    or decision.get("cashflow_commitment") != "hold_until_verified_cashflow"):
+                violations.append("cashflow_scenario_not_preserved")
             review = decision.get('supplier_review')
             if review and (not all(role in departments for role in roles_for(event['event_type']))
                            or review.get('disposition') != 'hold_commitment'

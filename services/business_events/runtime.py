@@ -297,6 +297,10 @@ def process_event(event_id, context=None, clock=None):
             decision.update(code='reconcile_provider_status', summary=departments['sales']['summary'],
                             next_action={'event_id': event_id, 'code': 'reconcile_provider_status',
                                          'execution': 'reconcile_persisted_evidence_only'})
+        scenario_gate = departments.get("finance", {}).get("cashflow_scenario_gate")
+        if scenario_gate:
+            decision["cashflow_scenario_gate"] = scenario_gate
+            decision["cashflow_commitment"] = "hold_until_verified_cashflow"
         if event["source"] == "scheduled_management":
             from services.integrations.crm_writeback import MANAGEMENT_SUBJECT
             quality = context.get("lead_review")

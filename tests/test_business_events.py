@@ -490,6 +490,50 @@ def test_quote_event_runs_full_commercial_chain_and_no_fake_margin(monkeypatch):
     assert rt.process_event(eid, context=context())["status"] == "not_claimed"
 
 
+def test_13_week_cashflow_preserves_intraweek_shortfall_and_never_claims_actual_profit(monkeypatch):
+    monkeypatch.setenv("ASHBEL_AI_SPECIALISTS_ENABLED", "false")
+    flows = [("2026-12-16", 20000), ("2026-12-17", -16000),
+             ("2026-12-23", 16000), ("2026-12-24", -11140),
+             ("2026-12-30", -5900), ("2027-01-06", 11200),
+             ("2027-01-07", -2360), ("2027-01-20", -1800)]
+    results = []
+    for label, date_of_advance in [("covered", "2026-12-16"), ("delayed", "2026-12-18")]:
+        event = envelope(label)
+        event.update(event_type="supplier.updated", facts={"cashflow_scenario": {
+            "start_date": "2026-12-15", "opening_balance_agorot": 0,
+            "reserve_agorot": 200000,
+            "flows": [{"date": date_of_advance if i == 0 else day, "amount_agorot": amount * 100}
+                      for i, (day, amount) in enumerate(flows)]}})
+        eid = rt.ingest_event(event)["id"]
+        assert rt.process_event(eid, context=context())["status"] == "analyzed"
+        out = rt.get_event(eid)["output"]
+        result = out["departments"]["finance"]["cashflow_scenario_gate"]
+        results.append(result)
+        assert out["ceo_decision"]["cashflow_scenario_gate"] == result
+        assert out["ceo_decision"]["cashflow_commitment"] == "hold_until_verified_cashflow"
+        assert out["departments"]["finance"]["financial_truth"]["collected_ils"] is None
+        assert out["independent_auditor"]["passed"] and not out["external_execution"]
+    good, bad = results
+    assert good["status"] == "covered_in_scenario"
+    assert bad["status"] == "blocked_funding_gap"
+    assert bad["first_shortfall_date"] == "2026-12-17"
+    assert bad["minimum_balance_agorot"] == -1600000
+    assert good["weekly_closing_agorot"] == bad["weekly_closing_agorot"]
+    assert len(good["weekly_closing_agorot"]) == 13
+    assert good["closing_balance_agorot"] == 1000000
+    assert not good["verified_forecast"] and not bad["verified_forecast"]
+
+
+def test_cashflow_requires_complete_bounded_data_and_does_not_assume_same_day_receipt():
+    from services.business_events.departments import cashflow_scenario
+    assert cashflow_scenario({})["status"] == "invalid_or_incomplete"
+    same_day = {"start_date": "2026-12-15", "opening_balance_agorot": 0,
+                "reserve_agorot": 0, "flows": [
+                    {"date": "2026-12-16", "amount_agorot": 100},
+                    {"date": "2026-12-16", "amount_agorot": -100}]}
+    assert cashflow_scenario(same_day)["status"] == "blocked_funding_gap"
+
+
 def test_management_full_role_coverage_with_hot_return_supplier_and_marketing_hold(monkeypatch):
     from scheduler.management_review import run_management_review
     from services.business_events.departments import ROLES
