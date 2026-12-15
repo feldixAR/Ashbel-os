@@ -343,6 +343,35 @@ def _model_answer(message, state, context, candidates, item, *, tool_results=Non
 
 
 
+def _conversation_scope(context, state, message):
+    """Resolve the focus and priorities from the current, verified snapshot."""
+    items = [row for row in context["actions"] if row["disposition"] != "completed"
+             and row["kind"] in {"customer", "supplier"}]
+    active = next((row for row in items if row["subject"] == state.get("subject")), None)
+    item = _spoken_item(message, items, active)
+    ranked = context_plan(context)["priority_items"]
+    candidates = list({id(row): row for row in ([item] if item else []) + ranked + items}.values())[:25]
+    return items, item, candidates
+
+
+def _refresh_owner_context(previous):
+    """A verified cell write is not a refreshed portfolio; re-read once."""
+    fresh = load_business_context()
+    if fresh.get("health") != "read_ok":
+        return None
+    if previous.get("governing_spec"):
+        fresh = {**fresh, "governing_spec": previous["governing_spec"]}
+    return fresh
+
+
+def _priority_after_write(context):
+    plan = context_plan(context)
+    first = next(iter(plan["priority_items"]), None)
+    if first:
+        return f"עדיפות לאחר העדכון: {_short(first['subject'], 80)} — {_short(first['action'], 150)}"
+    return "לא אומתה כרגע פעולה בעדיפות מיידית. יתר המשימות נשארות בתור העבודה."
+
+
 def respond(text, state):
     message = " ".join(text.split())
     if len(message) > 1800 or "[ashbel-event:" in message.lower():
@@ -362,12 +391,7 @@ def respond(text, state):
         if spec.get("health") != "read_ok":
             return _error("מסמך האפיון המחייב אינו נגיש כעת. אין להציג החלטה כמאומתת.", 503)
         context = {**context, "governing_spec": spec}
-    items = [row for row in context["actions"] if row["disposition"] != "completed"
-             and row["kind"] in {"customer", "supplier"}]
-    active = next((row for row in items if row["subject"] == state.get("subject")), None)
-    item = _spoken_item(message, items, active)
-    ranked = context_plan(context)["priority_items"]
-    candidates = list({id(row): row for row in ([item] if item else []) + ranked + items}.values())[:25]
+    items, item, candidates = _conversation_scope(context, state, message)
     plan = _model_answer(message, state, context, candidates, item)
     if not plan:
         return _receipt({"intent": "business_conversation_fallback"},
@@ -387,12 +411,25 @@ def respond(text, state):
                         "מפרט חדש מחייב חילוץ כל הפתחים ובדיקת מחיר מקור לפני סכום. "
                         "הכלי לא אימת עדיין מחיר לכל הפרטים, לכן לא נוצר תמחור או הצעה.")
     if plan["intent"] != "investigate":
-        return _execute_plan(plan, source, context, items, item, state, message)
+        response, status = _execute_plan(plan, source, context, items, item, state, message)
+        if plan["intent"] != "update" or status != 200:
+            return response, status
+        data = response.get_json()["data"]
+        if not data.get("crm_cell"):
+            return response, status
+        fresh = _refresh_owner_context(context)
+        detail = (_priority_after_write(fresh) if fresh else
+                  "העדכון אומת, אבל קריאה מחדש של כלל המשימות נכשלה; לא נקבעה עדיפות חדשה.")
+        return _receipt({**data, "priority_status": "recomputed" if fresh else "blocked"},
+                        data["message"] + "\n\n" + detail, data.get("subject"))
 
     results = []
     event_ids = []
     verified_write = {}
-    for step in plan["steps"]:
+    # A reported business fact changes priority. Apply its authorized write
+    # first, then re-plan the subsequent read-only steps from fresh data.
+    steps = sorted(plan["steps"], key=lambda step: step.get("intent") != "update")
+    for step in steps:
         if (step["intent"] not in _INVESTIGATION_TOOLS
                 or (step["intent"] == "update" and verified_write)):
             continue
@@ -418,6 +455,18 @@ def respond(text, state):
                 role: {"summary": finding.get("summary"), "status": finding.get("status")}
                 for role, finding in output.get("departments", {}).items()
             }
+        if step["intent"] == "update" and data.get("crm_cell"):
+            fresh = _refresh_owner_context(context)
+            if fresh is None:
+                # Keep the verified write receipt, but do not execute or
+                # synthesize follow-ups using the superseded snapshot.
+                return _receipt({"intent": "business_investigation", "event_ids": event_ids,
+                                 "priority_status": "blocked", **verified_write},
+                                data["message"] + "\n\nהעדכון אומת, אך קריאה מחדש של המשימות נכשלה; לא נקבעה עדיפות חדשה.",
+                                data.get("subject"))
+            context = fresh
+            items, item, candidates = _conversation_scope(context, state, message)
+            results[-1]["priority_after_write"] = _priority_after_write(context)
     if any(result["tool"] == "pricing" for result in results):
         # Never ask a model to promote a blocked/reference-only pricing result
         # to a verified quote. Preserve the actual tool receipts, including
