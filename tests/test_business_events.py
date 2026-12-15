@@ -977,3 +977,16 @@ def test_owner_specialist_index_maps_only_to_actual_source():
                                    "finance", refs, indexed=True)
     with pytest.raises(ValueError, match="unsupported_outbound_or_money_claim"):
         specialists._validated(json.dumps({**data, "next_action": "שלחתי"}), "finance", refs, indexed=True)
+
+
+def test_qa_separately_rejects_false_ceo_dependency_without_rejecting_good_advice(monkeypatch):
+    from services.business_events import ai_specialists as specialists
+    qa_model = Mock(return_value=json.dumps({"passed": True, "reason": "מקור נתמך",
+                        "ceo_passed": False, "ceo_reason": "תלות לא הוכחה"}))
+    monkeypatch.setattr(specialists, "_invoke_model", qa_model)
+    result = specialists._independent_qa({"ceo_draft": "א תלוי בב",
+                    "ceo_draft_sha256": "digest"}, {"sales": {"evidence_refs": ["A1"]}},
+                    structured=True)
+    assert result["passed"] is True and result["ceo_passed"] is False
+    assert result["ceo_draft_sha256"] == "digest"
+    assert qa_model.call_args.kwargs["draft_review"] is True

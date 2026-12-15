@@ -247,6 +247,11 @@ def _business_review(runtime, source, context, item, review, source_ref, *, area
     )
     if owner_question:
         key = hashlib.sha256((key + "\n" + owner_question).encode()).hexdigest()
+    draft = context.get("owner_ceo_draft")
+    draft_digest = (hashlib.sha256(draft.encode()).hexdigest()
+                    if source_ref == "ashbelos:owner-console" and isinstance(draft, str) and draft else None)
+    if draft_digest:
+        key = hashlib.sha256((key + "\n" + draft_digest).encode()).hexdigest()
     receipt = runtime.ingest_event({
         "source": source, "source_event_id": f"chat-review-{key}",
         "source_ref": source_ref, "event_type": "source.snapshot",
@@ -255,7 +260,8 @@ def _business_review(runtime, source, context, item, review, source_ref, *, area
                   "snapshot_sha256": snapshot, "external_contact_authorized": False,
                   **({"areas": list(areas)} if areas else {}),
                   **({"review_roles": list(roles)} if roles is not None else {}),
-                  **({"owner_question": owner_question} if owner_question else {})},
+                  **({"owner_question": owner_question} if owner_question else {}),
+                  **({"ceo_draft_sha256": draft_digest} if draft_digest else {})},
     })
     event_id = receipt["id"]
     runtime.process_event(event_id, context=context)

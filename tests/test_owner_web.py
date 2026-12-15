@@ -145,13 +145,17 @@ def test_live_policy_gates_and_real_shared_ceo_entry(app, monkeypatch):
     monkeypatch.setattr(owner_chat, "_model_answer", model)
     review = Mock(return_value={"intent": "business_review", "event_id": "fixture-event", "message": "review"})
     monkeypatch.setattr(owner_chat, "_review", review)
+    import hashlib
+    draft_digest = hashlib.sha256("המלצה לדוגמה".encode()).hexdigest()
     event = {"source": "isolated_fixture", "source_ref": "ashbelos:owner-console",
              "trace_id": "fixture-trace", "status": "analyzed", "output": {
                  "departments": {"finance": {}}, "independent_auditor": {"passed": True},
+                 "ceo_decision": {"review_message": "תוצאה מאומתת מהמקור"},
                  "ai_specialists": {"status": "qa_verified_advice_only",
                  "qa": {"passed": True, "task_id": "fixture-qa",
                         "status": "provider_checked", "provider_response_id": "fixture-qa-response",
-                        "model": "fixture-model", "measured_usage": {"output_tokens": 10}},
+                        "model": "fixture-model", "measured_usage": {"output_tokens": 10},
+                        "ceo_passed": True, "ceo_draft_sha256": draft_digest},
                  "specialists": {"finance": {"status": "completed_advice_only", "task_id": "fixture-fin",
                                               "next_action": "בדיקה פנימית", "model": "fixture-model",
                                               "provider_response_id": "fixture-fin-response"}}}}}
@@ -161,13 +165,19 @@ def test_live_policy_gates_and_real_shared_ceo_entry(app, monkeypatch):
     evidence = r.json["data"]["evidence"]
     assert evidence["spec_revision"] == "spec-one"
     assert evidence["model_status"] == "specialist_advice_qa_verified"
+    assert evidence["ceo_draft_status"] == "verified" and evidence["qa_scope"] == "ceo_draft_and_specialist_advice"
+    assert "המלצה לדוגמה" in r.json["data"]["message"]
     assert evidence["runs"][0]["qa_task_id"] == "fixture-qa"
     assert evidence["runs"][0]["qa_provider_response_id"] == "fixture-qa-response"
     assert evidence["runs"][0]["specialists"][0]["provider_response_id"] == "fixture-fin-response"
     assert "בדיקה פנימית" in r.json["data"]["message"]
     assert review.call_args.kwargs["source_ref"] == "ashbelos:owner-console"
     policy.return_value = {"health": "read_ok", "revision": "spec-two", "text": "fixture changed"}
-    assert send(client, csrf, cid, "ואם המחיר לא סופי?").json["data"]["evidence"]["spec_revision"] == "spec-two"
+    event["output"]["ai_specialists"]["qa"]["ceo_passed"] = False
+    second = send(client, csrf, cid, "ואם המחיר לא סופי?").json["data"]
+    assert second["evidence"]["spec_revision"] == "spec-two"
+    assert second["evidence"]["ceo_draft_status"] == "not_verified"
+    assert "המלצה לדוגמה" not in second["message"] and "תוצאה מאומתת מהמקור" in second["message"]
     policy.return_value = {"health": "unavailable"}
     assert send(client, csrf, cid, "מה השתנה?").status_code == 503
     assert model.call_count == 2
@@ -189,3 +199,16 @@ def test_strict_claim_cas_and_expired_conversation(app, monkeypatch):
     original = owner_web._now()
     monkeypatch.setattr(owner_web, "_now", lambda: original + owner_web.CONVERSATION_SECONDS + 1)
     assert client.get(f"/api/owner/conversations/{cid}", base_url=BASE).status_code == 404
+
+
+def test_freeform_owner_followup_uses_provider_json_contract(monkeypatch):
+    import time
+    from unittest.mock import Mock
+    from routing.model_router import model_router
+    model = Mock(return_value='{"intent":"answer","answer":"העסקאות נפרדות"}')
+    monkeypatch.setattr(model_router, "call_model", model)
+    response = owner_chat._model_answer("ומה לגבי העסקה האחרת?", {},
+                {"owner_model_deadline": time.monotonic() + 90}, [], None)
+    assert response["answer"] == "העסקאות נפרדות"
+    assert model.call_args.kwargs["output_schema"] == owner_chat._OWNER_PLAN_SCHEMA
+    assert "investigate" in owner_chat._OWNER_PLAN_SCHEMA["properties"]["intent"]["enum"]

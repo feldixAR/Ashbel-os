@@ -6,6 +6,7 @@ Advice has no external side effects and is opt-in for verified owner reviews.
 import concurrent.futures
 import datetime as dt
 import json
+import hashlib
 import logging
 import time
 import os
@@ -50,7 +51,7 @@ def enabled():
     return os.getenv("ASHBEL_AI_SPECIALISTS_ENABLED", "false").lower() == "true"
 
 
-def _invoke_model(name, system, prompt, max_tokens=360, timeout=7, *, structured=False):
+def _invoke_model(name, system, prompt, max_tokens=360, timeout=7, *, structured=False, draft_review=False):
     provider = os.getenv("ASHBEL_SPECIALIST_PROVIDER", "anthropic").strip().lower()
     if provider == "openai":
         from services.business_events.openai_responses import invoke
@@ -68,7 +69,15 @@ def _invoke_model(name, system, prompt, max_tokens=360, timeout=7, *, structured
         # Reuse the provider-neutral, static result contracts. Never embed
         # CRM data or customer names in a cached schema.
         from services.business_events.openai_responses import QA_SCHEMA
-        options["output_schema"] = QA_SCHEMA if name == "claude_sonnet" else OWNER_SPECIALIST_SCHEMA
+        if name == "claude_sonnet" and draft_review:
+            options["output_schema"] = {
+                **QA_SCHEMA,
+                "properties": {**QA_SCHEMA["properties"], "ceo_passed": {"type": "boolean"},
+                               "ceo_reason": {"type": "string"}},
+                "required": [*QA_SCHEMA["required"], "ceo_passed", "ceo_reason"],
+            }
+        else:
+            options["output_schema"] = QA_SCHEMA if name == "claude_sonnet" else OWNER_SPECIALIST_SCHEMA
     result = model_router.call_model(model, system, prompt, max_tokens,
                                      use_cache=False, timeout=timeout, **options)
     if getattr(result, "stop_reason", None) in {"max_tokens", "refusal"}:
@@ -257,15 +266,22 @@ def _independent_qa(source, answers, *, timeout=6, structured=False):
     if not answers:
         return {"passed": False, "reason": "no_verified_specialists"}
     trace = {}
+    review_draft = bool(source.get("ceo_draft") and source.get("ceo_draft_sha256"))
+    instruction = ("You are independent QA. Reject unsupported specialist evidence, "
+                   "money, outward action and missing source. Reply strict JSON with "
+                   "passed (boolean) and reason (one short Hebrew phrase, up to 45 characters). Read-only.")
+    if review_draft:
+        instruction += (" Separately assess the CEO draft: ceo_passed only if factual claims, "
+                        "figures, priority and any dependencies are supported by the included live "
+                        "records. Different customers are not dependent without explicit evidence. "
+                        "Return ceo_passed (boolean) and ceo_reason (one short Hebrew phrase). "
+                        "Do not approve a draft merely because specialist answers are valid.")
     try:
         raw = _invoke_model(
-            "claude_sonnet",
-            "You are independent QA. Reject unsupported specialist evidence, "
-            "money, outward action and missing source. Reply strict JSON with "
-            "passed (boolean) and reason (one short Hebrew phrase, up to 45 characters). Read-only.",
+            "claude_sonnet", instruction,
             json.dumps({"source": source, "specialists": answers}, ensure_ascii=False),
             max_tokens=OWNER_QA_TOKENS if structured else 190, timeout=timeout,
-            **({"structured": True} if structured else {}),
+            **({"structured": True, "draft_review": review_draft} if structured else {}),
         )
         trace = _provider_trace(raw, "claude_sonnet")
         fence = chr(96) * 3
@@ -274,8 +290,16 @@ def _independent_qa(source, answers, *, timeout=6, structured=False):
                 or not isinstance(result.get("reason"), str)
                 or len(result["reason"]) > 180):
             raise ValueError("invalid_qa_result")
+        checked = {}
+        if review_draft:
+            if (type(result.get("ceo_passed")) is not bool
+                    or not isinstance(result.get("ceo_reason"), str)
+                    or len(result["ceo_reason"]) > 180):
+                raise ValueError("invalid_ceo_qa_result")
+            checked = {"ceo_passed": result["ceo_passed"], "ceo_reason": result["ceo_reason"],
+                       "ceo_draft_sha256": source["ceo_draft_sha256"]}
         return {"passed": result["passed"], "reason": result["reason"],
-                **trace, "status": "provider_checked"}
+                **checked, **trace, "status": "provider_checked"}
     except Exception as exc:
         return {"passed": False, "reason": type(exc).__name__, "status": "unverified",
                 **trace, **getattr(exc, "trace", {})}
@@ -400,7 +424,25 @@ def run_for_owner_review(event, context, roles, trace_id):
         answers = {r: job.result() for r, job in jobs.items()}
     accepted = {r: value for r, value in answers.items()
                 if value.get("status") == "completed_advice_only"}
-    qa = _traced_qa(event, trace_id, source, accepted,
+    qa_source = source
+    draft = context.get("owner_ceo_draft")
+    draft_digest = (event.get("facts") or {}).get("ceo_draft_sha256")
+    if (event.get("source_ref") == "ashbelos:owner-console" and isinstance(draft, str)
+            and draft_digest and hashlib.sha256(draft.encode()).hexdigest() == draft_digest):
+        # Include only live work items actually mentioned in the draft.
+        # The specialist context and canonical sources are unchanged.
+        additional = []
+        for item in context.get("actions", []):
+            name = str(item.get("subject") or "").split("·", 1)[0]
+            tokens = [word for word in name.split() if len(word) >= 3]
+            ref = (item.get("evidence") or {}).get("range")
+            if ref and tokens and any(word in draft for word in tokens):
+                additional.append({"subject": str(item.get("subject"))[:130],
+                                   "status": str(item.get("status") or "")[:450],
+                                   "action": str(item.get("action") or "")[:250], "ref": ref})
+        qa_source = {**source, "ceo_draft": draft[:2100], "ceo_draft_sha256": draft_digest,
+                     "additional_live_records": additional[:4]}
+    qa = _traced_qa(event, trace_id, qa_source, accepted,
                     **({"deadline": context.get("owner_model_deadline")}
                        if event.get("source_ref") == "ashbelos:owner-console" else {}))
     return {"status": "qa_verified_advice_only" if qa["passed"] and len(accepted) == len(selected)

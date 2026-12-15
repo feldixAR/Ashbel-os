@@ -23,6 +23,39 @@ _ACTION_TOOLS = _QUEUE_TOOLS | {"contact_cards", "call_brief", "prospecting", "p
 _RESPONSE_TOOLS = {"answer", "research", "draft", "revision"}
 _INVESTIGATION_TOOLS = {"project", "changes", "prospecting", "tasks", "deals", "calls", "update", "external_action", "pricing"}
 
+# The existing intent and tool validators remain authoritative. A static
+# schema prevents a normal follow-up from failing on malformed provider JSON.
+def _object_schema(fields, required):
+    return {"type": "object", "properties": fields, "required": required,
+            "additionalProperties": False}
+
+
+_STRING_LIST = {"type": "array", "items": {"type": "string"}}
+_OPENING_SCHEMA = _object_schema({
+    "package": {"type": "string"}, "width_mm": {"type": "number"},
+    "height_mm": {"type": "number"}, "quantity": {"type": "integer"},
+}, ["package", "width_mm", "height_mm", "quantity"])
+_SCENARIO_SCHEMA = _object_schema({name: {"type": "number"} for name in (
+    "installation_ils_ex_vat", "transport_ils_ex_vat", "ancillary_ils_ex_vat",
+    "contingency_ils_ex_vat", "sale_ils_ex_vat", "procurement_discount_pct")}, [
+    "installation_ils_ex_vat", "transport_ils_ex_vat", "ancillary_ils_ex_vat",
+    "contingency_ils_ex_vat", "sale_ils_ex_vat"])
+_PLAN_FIELDS = {
+    "subject": {"type": ["string", "null"]},
+    "areas": _STRING_LIST, "contact_ids": _STRING_LIST, "departments": _STRING_LIST,
+    "only_previous": {"type": "boolean"}, "fact": {"type": "string"},
+    "openings": {"type": "array", "items": _OPENING_SCHEMA}, "scenario": _SCENARIO_SCHEMA,
+}
+_OWNER_PLAN_SCHEMA = _object_schema({
+    **_PLAN_FIELDS,
+    "intent": {"type": "string", "enum": sorted(_ACTION_TOOLS | _RESPONSE_TOOLS | {"investigate"})},
+    "answer": {"type": "string"},
+    "steps": {"type": "array", "items": _object_schema({
+        **_PLAN_FIELDS,
+        "intent": {"type": "string", "enum": sorted(_INVESTIGATION_TOOLS)},
+    }, ["intent", "subject", "areas", "departments"])},
+}, ["intent", "subject", "areas", "departments", "answer", "steps"])
+
 # Conversation requirements from the unified AshbelOS specification, §2–5.
 _OPERATING_RULES = (
     "נהל את אסיף אלומיניום לפי מטרת הבעלים והקשר השיחה. "
@@ -244,6 +277,9 @@ def _model_answer(message, state, context, candidates, item, *, tool_results=Non
         "הצג סכום רק אם הוא חיוני לבקשה והמקור מציין בבירור את סוג הסכום. "
         "סכום בהדגמה חלקית אינו שווי עסקה, מחיר ללקוח או הכנסה. אומדן או הצעה בעל פה אינם מחיר מוסכם. "
         "אם חסר משפט במקור, השמט את הסכום. בחישוב רווח הבדל פער גולמי מרווח וציין עלות חסרה. "
+        "אין לקשור תלות בין לקוחות או ספקים שונים בלי ראיה מפורשת ברשומות. "
+        "אל תקבע הגדול ביותר או חסם לכל העסק ללא השוואה מתועדת. "
+        "תיקון עובדה עסקית או המלצה לפי מקור חי הוא answer/research; revision רק לניסוח או פורמט. "
         "בבקשת איתור הצג מועמדים קיימים עם מה אומת ומה חסר; אל תמציא ספק או בדיקה. "
         "בתסריט תן שלבים קצרים והסתעפויות; בטיוטה להשבה תן את הנוסח בלבד. "
         "בתיקון ניסוח שכתב בעל העסק השתמש בתשובה האחרונה כטיוטה, בלי לאמץ טענות לא מתועדות. "
@@ -285,6 +321,7 @@ def _model_answer(message, state, context, candidates, item, *, tool_results=Non
         "ציין subject רק אם זו בדיוק רשומה אחת מ־known_projects שהבקשה עוסקת בה. "
         "ל־update החזר fact שהוא ציטוט רציף ומדויק של עובדה מדווחת בהודעה הנוכחית. "
         "החזר JSON בלבד: intent, subject (מחרוזת או null), areas (רשימת מחרוזות), contact_ids (מזהי הרשומות שנבחרו), only_previous, steps, fact, openings, scenario, answer. "
+        "שדות נדרשים שאינם רלוונטיים: subject=null, areas=[], departments=[], steps=[], answer=\"\". השמט scenario אם אין כל הנתונים. "
         "מלא answer רק עבור answer, research, draft או revision, עד 1000 תווים, או 1800 אם ביקש להרחיב."
     )
     user_prompt = _PRIVATE.sub("[פרטי קשר הוסרו]", prompt)
@@ -295,7 +332,11 @@ def _model_answer(message, state, context, candidates, item, *, tool_results=Non
         try:
             payload = model_router.call_model(get_model(model_key), system, user_prompt, 900,
                                               use_cache=bool(live_rules),
-                                              timeout=bounded_timeout(timeout, deadline))
+                                              timeout=bounded_timeout(timeout, deadline),
+                                              **({"output_schema": _OWNER_PLAN_SCHEMA} if deadline is not None else {}))
+            if getattr(payload, "stop_reason", None) in {"max_tokens", "refusal"}:
+                log.warning("Owner conversation output incomplete: %s %s", model_key, payload.stop_reason)
+                continue
             payload = payload.strip().removeprefix("```json").removesuffix("```").strip()
             result = json.loads(payload)
             intent = result.get("intent")
@@ -677,7 +718,11 @@ def _execute_plan(plan, source, context, items, item, state, message, *, source_
     if source_ref == "ashbelos:owner-console" and route in {"answer", "research"}:
         # A free-form recommendation must reach the real event/QA pipeline,
         # not simply return unchecked language-model prose.
-        review = _review(source, context, item, "deal" if item else "portfolio",
+        # Transient draft stays in this request, not CRM or durable business
+        # memory. The event records only its digest. Independent QA checks it
+        # alongside specialist advice without a fourth model invocation.
+        review = _review(source, {**context, "owner_ceo_draft": plan["answer"]},
+                         item, "deal" if item else "portfolio",
                          roles=roles, question=message, source_ref=source_ref)
         if not review:
             return _error("סקירת המומחים טרם אומתה. לא ניתן להציג המלצה מאומתת.", 503)
@@ -700,6 +745,7 @@ def _web_evidence(response, status, source, context):
     ids = list(dict.fromkeys([*(data.get("event_ids") or []),
                               *([data["event_id"]] if data.get("event_id") else [])]))
     advice = []
+    native_fallback = ""
     for eid in ids:
         event = runtime.get_event(eid) or {}
         if event.get("source") != source or event.get("source_ref") != "ashbelos:owner-console":
@@ -708,6 +754,8 @@ def _web_evidence(response, status, source, context):
         audit = out.get("independent_auditor") or {}
         ai = out.get("ai_specialists") or {}
         ai_qa = ai.get("qa") or {}
+        if audit.get("passed") is True:
+            native_fallback = (out.get("ceo_decision") or {}).get("review_message") or native_fallback
         run = {"event_id": eid, "trace_id": event.get("trace_id"),
                "status": event.get("status"),
                "deterministic_roles": sorted(out.get("departments", {})),
@@ -721,6 +769,9 @@ def _web_evidence(response, status, source, context):
                "qa_status": ai_qa.get("status"),
                "qa_stop_reason": ai_qa.get("stop_reason"),
                "qa_reason": ai_qa.get("reason"),
+               "ceo_draft_passed": ai_qa.get("ceo_passed") is True,
+               "ceo_draft_sha256": ai_qa.get("ceo_draft_sha256"),
+               "ceo_draft_reason": ai_qa.get("ceo_reason"),
                "specialists": []}
         for role, finding in (ai.get("specialists") or {}).items():
             run["specialists"].append({"role": role, "status": finding.get("status"),
@@ -741,6 +792,21 @@ def _web_evidence(response, status, source, context):
            for r in evidence["runs"]):
         evidence["model_status"] = "specialist_advice_qa_verified"
         evidence["qa_scope"] = "specialist_advice_only"
+    if data.get("intent") in {"business_answer", "business_research"}:
+        digest = hashlib.sha256(data["message"].encode()).hexdigest()
+        draft_verified = any(r["deterministic_qa"] and r["model_qa"]
+                             and r["model_status"] == "qa_verified_advice_only"
+                             and r["ceo_draft_passed"] and r["ceo_draft_sha256"] == digest
+                             for r in evidence["runs"])
+        evidence["ceo_draft_status"] = "verified" if draft_verified else "not_verified"
+        if draft_verified:
+            evidence["qa_scope"] = "ceo_draft_and_specialist_advice"
+        else:
+            # Never display a factual draft that independent QA could not
+            # justify. Preserve only the already validated native decision.
+            data["message"] = "טיוטת ההמלצה לא עברה אימות מלא."
+            if native_fallback:
+                data["message"] += "\n\n" + native_fallback
     if advice and "מומחים עצמאיים (ייעוץ פנימי" not in data["message"]:
         data["message"] += "\n\nהמלצות מומחים שעברו בקרת איכות (ייעוץ בלבד):\n" + "\n".join(advice[:4])
     elif not advice and data.get("intent") not in {"business_draft", "business_revision"}:
