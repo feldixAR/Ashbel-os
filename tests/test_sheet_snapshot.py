@@ -87,6 +87,30 @@ class TestFullSource(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "source_content_changed"):
             assemble_content_verified_snapshot(metadata(), data, metadata(), changed)
 
+
+    def test_dashboard_metrics_are_from_same_verified_snapshot_not_local_estimates(self):
+        _, ranges = read_plan(metadata())
+        values = fixture()
+        dash = next(i for i, r in enumerate(ranges) if r["tab"] == "לוח בקרה")
+        from services.integrations.business_source import _DASHBOARD_METRICS
+        rows = [[], [], ["מדד", "ערך", "משמעות / בסיס אימות"]]
+        for label, key in _DASHBOARD_METRICS.items():
+            value = "123,456" if key == "historical_proposals_value" else "לא ידוע"
+            rows.append([label, value, "נתון רשום בלבד"])
+        values[dash]["values"][:len(rows)] = rows
+        payload = assemble_snapshot(metadata(), values, VERSION, VERSION)
+        context = interpret_snapshot(payload, "synthetic", "2026-12-15T07:00:00+00:00")
+        report = context["dashboard_metrics"]
+        self.assertEqual(report["status"], "source_recorded_only")
+        self.assertEqual(report["snapshot_sha256"], context["snapshot_sha256"])
+        self.assertEqual(report["metrics"]["historical_proposals_value"]["value"], "123,456")
+        self.assertEqual(report["metrics"]["actual_profit"]["value"], "לא ידוע")
+        self.assertIsNone(context["financial_truth"]["collected_commission_ils"])
+        self.assertEqual(context["lead_review"]["identified_records"], 2)
+        payload["dashboard_metrics_rows"].append(rows[3])
+        self.assertEqual(interpret_snapshot(payload, "synthetic", "2026-12-15T07:00:00+00:00")
+                         ["dashboard_metrics"]["status"], "not_verified")
+
     def test_grid_budget_blocks_unbounded_reads(self):
         meta = metadata()
         meta["sheets"][0]["properties"]["gridProperties"]["rowCount"] = 100000

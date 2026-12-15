@@ -250,6 +250,42 @@ def _scheduled_lead_followups(leads, work, today, fingerprint):
     return followups
 
 
+# Only the existing canonical dashboard's labelled cells. The values are
+# recorded dashboard claims, NOT accounting recognition or collection proof.
+_DASHBOARD_METRICS = {
+    "רשומות ייחודיות ב־CRM": "records",
+    "הצעות שנמסרו — היסטורית": "delivered_historical",
+    "שווי הצעות שנמסרו עם סכום מתועד": "historical_proposals_value",
+    "עסקאות חתומות ושוויין": "contracts",
+    "הכנסות העסק": "revenue",
+    "רווח גולמי צפוי": "gross_profit",
+    "רווח תפעולי בפועל": "actual_profit",
+    "גבייה שהתקבלה": "collected",
+    "גבייה צפויה": "expected_collection",
+    "תזרים וחשיפה": "cashflow",
+    "יעד רווח חודשי": "monthly_profit_target",
+    "פער מספרי מהיעד": "target_gap",
+}
+
+
+def _dashboard_metrics(rows, fingerprint):
+    if not isinstance(rows, list) or len(rows) < 3 or rows[2][:3] != ["מדד", "ערך", "משמעות / בסיס אימות"]:
+        return {"status": "not_verified", "metrics": {}}
+    result = {}
+    for n, r in enumerate(rows[3:], 4):
+        if not r or r[0] not in _DASHBOARD_METRICS:
+            continue
+        key = _DASHBOARD_METRICS[r[0]]
+        if key in result or len(r) < 3 or not r[1] or not r[2]:
+            return {"status": "not_verified", "metrics": {}}
+        result[key] = {"label": r[0], "value": str(r[1]), "basis": str(r[2]),
+                       "ref": f"לוח בקרה!A{n}:C{n}"}
+    if set(result) != set(_DASHBOARD_METRICS.values()):
+        return {"status": "not_verified", "metrics": {}}
+    return {"status": "source_recorded_only", "metrics": result,
+            "snapshot_sha256": fingerprint}
+
+
 def interpret_snapshot(payload: dict, spreadsheet_id: str, fetched_at: str) -> dict:
     as_of = dt.datetime.fromisoformat(fetched_at.replace("Z", "+00:00"))
     if as_of.tzinfo is None:
@@ -413,6 +449,8 @@ def interpret_snapshot(payload: dict, spreadsheet_id: str, fetched_at: str) -> d
             "actions": actions, "pilot_gate": pilot,
             "source_ranges": payload.get("source_ranges") if coverage else (
                 [LEADS_RANGE, WORK_RANGE] + ([PILOT_RANGE] if len(ranges) == 3 else [])),
+            "dashboard_metrics": (_dashboard_metrics(payload.get("dashboard_metrics_rows"), fingerprint)
+                                  if coverage else {"status": "not_verified", "metrics": {}}),
             "financial_truth": {"collected_commission_ils": None,
                                 "recognition": "requires_collection_evidence"},
             "delivery_truth": "approved_draft_is_not_sent",

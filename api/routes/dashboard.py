@@ -8,6 +8,13 @@ bp = Blueprint("dashboard", __name__)
 from api.middleware import require_auth, ok, _error
 
 
+def _governed_legacy_guard():
+    from services.integrations.business_source import enabled
+    if enabled():
+        return _error("לוח מקומי היסטורי אינו מקור אמת. פתח את שיחת המנכ״ל לקבלת מדדים חיים.", 409)
+    return None
+
+
 @bp.route("/dashboard/summary", methods=["GET"])
 @require_auth
 def dashboard_summary():
@@ -17,6 +24,9 @@ def dashboard_summary():
     Returns: today_queue, hot_leads, stuck_deals, bottlenecks,
              recommended_actions, revenue_snapshot.
     """
+    guard = _governed_legacy_guard()
+    if guard is not None:
+        return guard
     try:
         from services.storage.db import get_session
         from services.storage.models.lead import LeadModel
@@ -119,6 +129,9 @@ def dashboard_summary():
 @bp.route("/dashboard", methods=["GET"])
 def get_dashboard():
     """Dashboard מלא — KPIs, התראות, סיכומים."""
+    guard = _governed_legacy_guard()
+    if guard is not None:
+        return guard
     try:
         from engines.dashboard_engine import build_dashboard
         data = build_dashboard()
@@ -141,6 +154,9 @@ def get_dashboard():
 @bp.route("/dashboard/text", methods=["GET"])
 def get_dashboard_text():
     """Dashboard בפורמט טקסט קריא."""
+    guard = _governed_legacy_guard()
+    if guard is not None:
+        return guard
     try:
         from engines.dashboard_engine import build_dashboard, format_dashboard_text
         return jsonify({"success": True, "report": format_dashboard_text(build_dashboard())})
@@ -150,6 +166,9 @@ def get_dashboard_text():
 @bp.route("/dashboard/kpis", methods=["GET"])
 def get_kpis():
     """KPIs בלבד."""
+    guard = _governed_legacy_guard()
+    if guard is not None:
+        return guard
     try:
         from engines.dashboard_engine import build_dashboard
         data = build_dashboard()
@@ -160,6 +179,9 @@ def get_kpis():
 @bp.route("/dashboard/alerts", methods=["GET"])
 def get_alerts():
     """התראות פעילות."""
+    guard = _governed_legacy_guard()
+    if guard is not None:
+        return guard
     try:
         from engines.dashboard_engine import build_dashboard
         data = build_dashboard()
