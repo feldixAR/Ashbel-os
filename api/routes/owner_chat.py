@@ -805,7 +805,6 @@ def _web_evidence(response, status, source, context):
     ids = list(dict.fromkeys([*(data.get("event_ids") or []),
                               *([data["event_id"]] if data.get("event_id") else [])]))
     advice = []
-    native_fallback = ""
     for eid in ids:
         event = runtime.get_event(eid) or {}
         if event.get("source") != source or event.get("source_ref") != "ashbelos:owner-console":
@@ -836,8 +835,6 @@ def _web_evidence(response, status, source, context):
                      and ai_qa.get("provider_response_id") not in provider_ids
                      and out.get("source_fingerprint") == context.get("snapshot_sha256")
                      and facts.get("spec_revision") == context["governing_spec"]["revision"])
-        if audit.get("passed") is True:
-            native_fallback = (out.get("ceo_decision") or {}).get("review_message") or native_fallback
         run = {"event_id": eid, "trace_id": event.get("trace_id"),
                "status": event.get("status"),
                "deterministic_roles": sorted(out.get("departments", {})),
@@ -876,7 +873,8 @@ def _web_evidence(response, status, source, context):
            for r in evidence["runs"]):
         evidence["model_status"] = "specialist_advice_qa_verified"
         evidence["qa_scope"] = "specialist_advice_only"
-    if data.pop("owner_model_prose", False):
+    generated_reply = data.pop("owner_model_prose", False)
+    if generated_reply:
         digest = hashlib.sha256(data["message"].encode()).hexdigest()
         draft_event_id = data.pop("draft_review_event_id", None)
         draft_verified = any(r["event_id"] == draft_event_id and r["deterministic_qa"] and r["model_qa"]
@@ -888,15 +886,17 @@ def _web_evidence(response, status, source, context):
         if draft_verified:
             evidence["qa_scope"] = "ceo_draft_and_specialist_advice"
         else:
-            # Never display a factual draft that independent QA could not
-            # justify. Preserve only the already validated native decision.
-            data["message"] = "טיוטת ההמלצה לא עברה אימות מלא."
+            # The generic portfolio review may refer to other customers or
+            # contain contacts. It is not a verified answer to this question.
+            # Only receipts of completed tools belonging to this response
+            # can be retained; unrelated model advice stays in drill-down.
+            data["message"] = "לא ניתן לאמת תשובה מלאה לבקשה הנוכחית."
             receipts = data.pop("verified_tool_receipts", [])
             if receipts:
                 data["message"] += "\n\n" + "\n\n".join(receipts)
-            elif native_fallback:
-                data["message"] += "\n\n" + native_fallback
-    if advice and evidence.get("ceo_draft_status") != "verified" and "מומחים עצמאיים (ייעוץ פנימי" not in data["message"]:
+            else:
+                data["message"] += "\n\nלא אציג המלצה או נתון שלא אומתו לבקשה זו."
+    if advice and not generated_reply and "מומחים עצמאיים (ייעוץ פנימי" not in data["message"]:
         data["message"] += "\n\nהמלצות מומחים שעברו בקרת איכות (ייעוץ בלבד):\n" + "\n".join(advice[:4])
     elif not advice and evidence.get("ceo_draft_status") != "verified":
         data["message"] += "\n\nהפעלת מומחי AI ובקרתם לא אומתה בבקשה זו."

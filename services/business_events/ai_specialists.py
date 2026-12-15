@@ -47,6 +47,42 @@ class IncompleteProviderOutput(RuntimeError):
 ROLES = ("sales", "engineering", "procurement", "pricing", "operations",
          "finance", "marketing", "strategy", "pmo", "knowledge")
 UNSAFE = re.compile(r"https?://|₪|(?:שלחתי|גביתי|חתמנו|התחייבנו|הזמנתי)")
+_OUTBOUND = re.compile(r"https?://|(?:שלחתי|גביתי|חתמנו|התחייבנו|הזמנתי)", re.I)
+_AMOUNT = r"(?<![\d.,+\-])(?:[0-9]{1,3}(?:,[0-9]{3})+|[0-9]+)(?:\.[0-9]{1,2})?(?![\d.,])"
+_CURRENCY = re.compile(r"(?:" + _AMOUNT + r")\s*₪|₪\s*(?:" + _AMOUNT + r")")
+
+
+def _currency_forms(text):
+    # Preserve exact numeric forms except thousands separators. Never infer
+    # a missing currency, convert currencies, calculate, or normalize a sign.
+    matches = list(_CURRENCY.finditer(text))
+    valid = [m for m in matches if not text[:m.start()].rstrip().endswith(("+", "-", "−", "–", "—"))]
+    return {re.sub(r"[₪\s,]", "", match.group()) for match in valid}, len(valid)
+
+
+def _validate_advice_safety(text, refs, currency_evidence):
+    if currency_evidence is None:
+        # Retain the original stricter contract for other channels/scheduled
+        # events and any review without full selected-record evidence.
+        if UNSAFE.search(text):
+            raise ValueError("unsupported_outbound_or_money_claim")
+        return
+    if _OUTBOUND.search(text):
+        raise ValueError("unsupported_outbound_claim")
+    if "₪" not in text:
+        return
+    proposed, matched = _currency_forms(text)
+    grounded = set()
+    for record in currency_evidence:
+        if record.get("ref") in refs:
+            for field in ("action", "status"):
+                values, _ = _currency_forms(str(record.get(field) or ""))
+                grounded.update(values)
+    if matched != text.count("₪") or not proposed or not proposed <= grounded:
+        raise ValueError("unverified_currency_claim")
+    # Matching a number only establishes a source occurrence, not its unit,
+    # meaning, relevance, currentness or authorization. The separate QA must
+    # still reject incorrect attribution/semantic claims.
 
 
 def enabled():
@@ -168,7 +204,7 @@ def _payload(event, context):
     }
 
 
-def _validated(raw, role, allowed, *, indexed=False):
+def _validated(raw, role, allowed, *, indexed=False, currency_evidence=None):
     fence = chr(96) * 3
     data = json.loads(raw.strip().removeprefix(fence + "json")
                       .removesuffix(fence).strip())
@@ -195,8 +231,7 @@ def _validated(raw, role, allowed, *, indexed=False):
     if not (isinstance(refs, list) and refs and
             all(isinstance(v, str) and v in allowed for v in refs)):
         raise ValueError("invalid_source_reference")
-    if UNSAFE.search("\n".join([a, step, *missing])):
-        raise ValueError("unsupported_outbound_or_money_claim")
+    _validate_advice_safety("\n".join([a, step, *missing]), refs, currency_evidence)
     return {"role": role, "assessment": a.strip(), "next_action": step.strip(),
             "missing": missing, "evidence_refs": list(dict.fromkeys(refs)),
             "external_execution": False}
@@ -229,13 +264,19 @@ def _traced(role, event, context, trace_id, source):
             "Choose exactly one index actually listed in items (not a range, not a guessed index). "
             if indexed else
             "Return role, assessment, next_action, missing, evidence_refs (copy exact allowed_refs). ")
+        currency_evidence = source.get("items") if indexed and source.get("currency_grounding") is True else None
+        currency_rule = (
+            "Prefer no amounts. If necessary, cite only a complete amount explicitly marked ₪ "
+            "in action or status of the one chosen evidence record. Never calculate, infer, "
+            "relabel a cost as a sale, or claim an amount is approved. "
+            if currency_evidence is not None else "No currency symbols. ")
         system = ("You are Asif Aluminum independent specialist for " + role +
                   ". Contract: " + CONTRACTS[role] +
                   ". Evidence-only, no fabricated values or completed actions. "
                   "No contact, spending, changing records or binding quotes. " + contract +
                   "Output only JSON. In Hebrew use at most 55 characters each for "
                   "assessment and next_action, at most one missing item under 30 "
-                  "characters (or []). No URLs, currency symbols or completed-action claims.")
+                  "characters (or []). No URLs or completed-action claims. " + currency_rule)
         kwargs = {}
         if web:
             from routing.model_router import bounded_timeout
@@ -245,7 +286,8 @@ def _traced(role, event, context, trace_id, source):
         answer = _invoke_model("claude_haiku", system,
                                json.dumps(source, ensure_ascii=False), **kwargs)
         output.update(_provider_trace(answer, "claude_haiku"))
-        output = {**_validated(answer, role, source["allowed_refs"], indexed=indexed),
+        output = {**_validated(answer, role, source["allowed_refs"], indexed=indexed,
+                                currency_evidence=currency_evidence),
                   "status": "completed_advice_only",
                   **_provider_trace(answer, "claude_haiku"),
                   "task_id": tid, "agent_id": agent_id}
@@ -255,7 +297,8 @@ def _traced(role, event, context, trace_id, source):
         # Internal allowlisted validation reasons only; never raw model text.
         if type(exc) is ValueError and str(exc) in {
             "invalid_object", "wrong_role", "invalid_evidence_index", "invalid_advice_length",
-            "invalid_missing_fields", "invalid_source_reference", "unsupported_outbound_or_money_claim"
+            "invalid_missing_fields", "invalid_source_reference", "unsupported_outbound_or_money_claim",
+            "unsupported_outbound_claim", "unverified_currency_claim"
         }:
             output["validation_code"] = str(exc)
     finally:
@@ -459,7 +502,8 @@ def run_for_owner_review(event, context, roles, trace_id):
         core_records = [{k: value for k, value in row.items() if k != "history"} for row in records]
         if len(json.dumps(core_records, ensure_ascii=False)) > 6000:
             return {"status": "blocked", "reason": "specialist_coverage_budget_exceeded", "specialists": {}}
-        source = {**source, "items": [{"index": i + 1, **row} for i, row in enumerate(core_records)]}
+        source = {**source, "items": [{"index": i + 1, **row} for i, row in enumerate(core_records)],
+                  "currency_grounding": True}
         coverage = {"reviewed_refs": source["allowed_refs"], "selected_roles": selected,
                     "record_scope": "whole_selected_work_records_contact_redacted",
                     "record_digest": hashlib.sha256(payload.encode()).hexdigest(),
