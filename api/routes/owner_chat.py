@@ -100,9 +100,10 @@ def _task_key(item):
 def _task_page(context, state, route):
     actions = [item for item in context["actions"] + context.get("lead_followups", [])
                if item["disposition"] != "completed"]
-    priority = context_plan({**context, "actions": actions}, limit=None)["priority_items"]
+    priority = context_plan({**context, "actions": actions, "lead_followups": []},
+                            limit=None)["priority_items"]
     held = sorted((item for item in actions if item["disposition"] != "actionable"
-                   or item["blocked_reasons"]),
+                   or item.get("blocked_reasons")),
                   key=lambda item: (item.get("due_date") or "9999", item["subject"]))
     ranked = priority + held
     if route == "deals":

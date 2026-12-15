@@ -379,7 +379,8 @@ def context_plan(context: dict, *, limit: int | None = 10) -> dict:
     top = next((d["instruction"] for d in decisions if d["code"] in {"supplier_capacity_blocked", "supplier_capacity_unknown"}),
                "לאמת את המשימות הפתוחות במקור לפני ביצוע.")
     available = [a for a in [*context["actions"], *context.get("lead_followups", [])]
-                 if a["disposition"] == "actionable" and not a["blocked_reasons"]]
+                 if a.get("disposition") == "actionable" and not a.get("blocked_reasons")
+                 and a.get("kind") in {"customer", "supplier", "internal"}]
     available.sort(key=lambda a: (
         0 if a["kind"] == "customer" and a.get("due_date") else
         1 if context["capacity_state"] != "confirmed" and a["kind"] == "supplier" else 2,

@@ -1,7 +1,7 @@
 """Complete, bounded, version-checked source read tests, no live credentials."""
 import unittest
 from services.integrations.sheet_snapshot import read_plan, assemble_snapshot
-from services.integrations.business_source import interpret_snapshot, LEAD_HEADERS, WORK_HEADERS
+from services.integrations.business_source import interpret_snapshot, context_plan, LEAD_HEADERS, WORK_HEADERS
 
 
 def metadata():
@@ -65,6 +65,13 @@ class TestFullSource(unittest.TestCase):
         self.assertNotEqual(original["snapshot_sha256"], changed["snapshot_sha256"])
         self.assertEqual(original["verified_coverage"]["לידים"]["sha256"],
                          changed["verified_coverage"]["לידים"]["sha256"])
+
+    def test_legacy_incomplete_followup_is_not_a_ranked_work_record(self):
+        context = {"health": "read_ok", "actions": [], "decisions": [],
+                   "capacity_state": "confirmed", "lead_followups": [
+                       {"subject": "legacy", "disposition": "actionable",
+                        "due_date": "2026-12-15", "phone": "synthetic"}]}
+        self.assertEqual(context_plan(context)["priority_items"], [])
 
     def test_grid_budget_blocks_unbounded_reads(self):
         meta = metadata()
