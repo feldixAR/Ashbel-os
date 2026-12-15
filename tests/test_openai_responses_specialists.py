@@ -1,0 +1,78 @@
+"""Offline provider contract tests. Never call the API or require a real key."""
+import os
+from types import SimpleNamespace
+from unittest import TestCase
+from unittest.mock import Mock, patch
+
+from services.business_events.openai_responses import invoke
+
+
+class TestOpenAIResponses(TestCase):
+    def test_key_required_before_client_creation(self):
+        factory = Mock()
+        with patch.dict(os.environ, {"OPENAI_API_KEY": "", "ASHBEL_OPENAI_SPECIALIST_MODEL": "synthetic"}):
+            with self.assertRaisesRegex(RuntimeError, "not_configured"):
+                invoke("claude_haiku", "system", "{}", max_tokens=360, timeout=7,
+                       client_factory=factory)
+        factory.assert_not_called()
+
+    def test_strict_output_bounded_request_and_actual_usage(self):
+        factory = Mock()
+        client = Mock()
+        factory.return_value.__enter__ = Mock(return_value=client)
+        factory.return_value.__exit__ = Mock(return_value=False)
+        client.responses.create.return_value = SimpleNamespace(
+            status="completed", output_text='{"passed":true,"reason":"verified"}',
+            model="actual-model", id="resp-synthetic",
+            usage=SimpleNamespace(input_tokens=20, output_tokens=5, total_tokens=25,
+                                  input_tokens_details=SimpleNamespace(cached_tokens=10)))
+        with patch.dict(os.environ, {"OPENAI_API_KEY": "synthetic-key",
+                                     "ASHBEL_OPENAI_QA_MODEL": "configured-qa"}):
+            answer = invoke("claude_sonnet", "system", "{}", max_tokens=190,
+                            timeout=6, client_factory=factory)
+        args = client.responses.create.call_args.kwargs
+        self.assertEqual(args["model"], "configured-qa")
+        self.assertFalse(args["store"])
+        self.assertTrue(args["text"]["format"]["strict"])
+        self.assertNotIn("tools", args)
+        self.assertEqual(factory.call_args.kwargs["max_retries"], 0)
+        self.assertEqual(answer.actual_model, "actual-model")
+        self.assertEqual(answer.measured_usage["total_tokens"], 25)
+
+    def test_background_provider_disabled_by_default(self):
+        from services.business_events import ai_specialists as ai
+        with patch.dict(os.environ, {"ASHBEL_AI_SPECIALISTS_ENABLED": "true",
+                                     "ASHBEL_MANAGEMENT_AI_ENABLED": "false"}), \
+                patch.object(ai, "_traced") as run:
+            result = ai.run_for_owner_review({"source": "scheduled_management",
+                "event_type": "source.snapshot"}, {}, ["sales"], "trace")
+        self.assertEqual(result["reason"], "management_ai_disabled")
+        run.assert_not_called()
+
+    def test_partial_specialist_result_is_not_full_qa(self):
+        from services.business_events import ai_specialists as ai
+        event = {"event_type": "source.snapshot", "source_ref": "ashbelos:owner-console",
+                 "facts": {"review_scope": "deal"}}
+        context = {"health": "read_ok", "snapshot_sha256": "synthetic",
+                   "governing_spec": {"health": "read_ok", "revision": "1"},
+                   "actions": [{"subject": "synthetic", "status": "open", "action": "review",
+                                "disposition": "actionable", "evidence": {"range": "A2:H2"}}]}
+        def specialist(role, *args):
+            return {"status": "completed_advice_only" if role == "sales" else "failed"}
+        with patch.dict(os.environ, {"ASHBEL_AI_SPECIALISTS_ENABLED": "true"}), \
+                patch.object(ai, "_traced", side_effect=specialist), \
+                patch.object(ai, "_traced_qa", return_value={"passed": True}):
+            result = ai.run_for_owner_review(event, context, ["sales", "finance"], "trace")
+        self.assertEqual(result["status"], "unverified")
+
+    def test_rules_excerpt_bounded_and_prioritizes_permission(self):
+        from services.business_events import ai_specialists as ai
+        excerpt = ai._rules_excerpt("1. מבוא\n" + "א" * 6000 +
+                                   "\n9. הרשאות וסיכונים\nאין פנייה ללא אישור")
+        self.assertIn("אין פנייה ללא אישור", excerpt)
+        self.assertLessEqual(len(excerpt), 4000)
+
+
+if __name__ == "__main__":
+    import unittest
+    unittest.main()

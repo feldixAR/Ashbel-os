@@ -21,6 +21,12 @@ def enabled():
 
 
 def _invoke_model(name, system, prompt, max_tokens=360, timeout=7):
+    provider = os.getenv("ASHBEL_SPECIALIST_PROVIDER", "anthropic").strip().lower()
+    if provider == "openai":
+        from services.business_events.openai_responses import invoke
+        return invoke(name, system, prompt, max_tokens=max_tokens, timeout=timeout)
+    if provider != "anthropic":
+        raise ValueError("unsupported_specialist_provider")
     from routing.model_registry import get_model
     from routing.model_router import model_router
     from routing.fallback_policy import FALLBACK_RESPONSE
@@ -34,11 +40,43 @@ def _invoke_model(name, system, prompt, max_tokens=360, timeout=7):
     return result.strip()
 
 
+def _rules_excerpt(text, budget=4000):
+    # Prefer permission and acceptance sections from the live policy, then
+    # relevant management rules. Fixed cap avoids sending the entire document.
+    sections = re.split(r"(?m)(?=^\s*\d+[א-ת]?\.\s+)", text)
+    priority = ("הרשאות", "מבחן סיום", "מנכ״ל", "תעדוף", "לקוחות", "תמחור")
+    def rank(section):
+        heading = section.strip().split("\n", 1)[0][:130]
+        return next((i for i, keyword in enumerate(priority) if keyword in heading),
+                    len(priority))
+    selected, remaining = [], budget
+    for section in sorted(sections, key=rank):
+        if remaining <= 0:
+            break
+        excerpt = section.strip()[:remaining]
+        if excerpt:
+            selected.append(excerpt)
+            remaining -= len(excerpt) + 1
+    return "\n".join(selected)
+
+
+def _provider_trace(answer, default_model):
+    trace = {"model": getattr(answer, "actual_model", default_model)}
+    if getattr(answer, "provider", None):
+        trace.update(provider=answer.provider,
+                     provider_response_id=answer.provider_response_id,
+                     measured_usage=answer.measured_usage)
+    return trace
+
+
 def _payload(event, context):
     subject = (event.get("facts") or {}).get("work_item_subject")
     work = context.get("actions") or []
     items = ([r for r in work if r.get("subject") == subject][:1]
              if subject else [r for r in work if r.get("disposition") != "completed"][:3])
+    if event.get("source") == "scheduled_management":
+        from services.integrations.business_source import context_plan
+        items = context_plan(context, limit=3)["priority_items"] or items
     evidence = []
     refs = []
     for item in items:
@@ -58,7 +96,7 @@ def _payload(event, context):
         "source_ref": event.get("source_ref"),
         "source_fingerprint": context.get("snapshot_sha256"),
         "spec_revision": rules.get("revision"),
-        "rules_excerpt": str(rules.get("text") or "")[:1100]
+        "rules_excerpt": _rules_excerpt(str(rules.get("text") or ""))
             if rules.get("health") == "read_ok" else "",
         "scope": (event.get("facts") or {}).get("review_scope"),
         "owner_question": str((event.get("facts") or {}).get("owner_question") or "")[:650],
@@ -115,17 +153,20 @@ def _traced(role, event, context, trace_id, source):
                   "missing (up to 3 strings), evidence_refs (actual source ranges).")
         answer = _invoke_model("claude_haiku", system,
                                json.dumps(source, ensure_ascii=False))
+        output.update(_provider_trace(answer, "claude_haiku"))
         output = {**_validated(answer, role, source["allowed_refs"]),
-                  "status": "completed_advice_only", "model": "claude_haiku",
+                  "status": "completed_advice_only",
+                  **_provider_trace(answer, "claude_haiku"),
                   "task_id": tid, "agent_id": agent_id}
     except Exception as exc:
+        output.update(getattr(exc, "trace", {}))
         output["error_code"] = type(exc).__name__
     finally:
         with get_session() as session:
             task = session.get(TaskModel, tid)
             task.status = "done" if output["status"] == "completed_advice_only" else "failed"
             task.output_data = output
-            task.model_used = "claude_haiku" if task.status == "done" else None
+            task.model_used = output.get("model") if task.status == "done" else None
             task.completed_at = dt.datetime.now(dt.timezone.utc).isoformat()
     return output
 
@@ -133,6 +174,7 @@ def _traced(role, event, context, trace_id, source):
 def _independent_qa(source, answers):
     if not answers:
         return {"passed": False, "reason": "no_verified_specialists"}
+    trace = {}
     try:
         raw = _invoke_model(
             "claude_sonnet",
@@ -142,6 +184,7 @@ def _independent_qa(source, answers):
             json.dumps({"source": source, "specialists": answers}, ensure_ascii=False),
             max_tokens=190, timeout=6,
         )
+        trace = _provider_trace(raw, "claude_sonnet")
         fence = chr(96) * 3
         result = json.loads(raw.removeprefix(fence + "json").removesuffix(fence).strip())
         if (not isinstance(result, dict) or type(result.get("passed")) is not bool
@@ -149,9 +192,10 @@ def _independent_qa(source, answers):
                 or len(result["reason"]) > 180):
             raise ValueError("invalid_qa_result")
         return {"passed": result["passed"], "reason": result["reason"],
-                "model": "claude_sonnet", "status": "provider_checked"}
+                **trace, "status": "provider_checked"}
     except Exception as exc:
-        return {"passed": False, "reason": type(exc).__name__, "status": "unverified"}
+        return {"passed": False, "reason": type(exc).__name__, "status": "unverified",
+                **trace, **getattr(exc, "trace", {})}
 
 
 def _traced_qa(event, trace_id, source, accepted):
@@ -174,7 +218,7 @@ def _traced_qa(event, trace_id, source, accepted):
     with get_session() as session:
         task = session.get(TaskModel, tid)
         task.status = "done" if qa.get("status") == "provider_checked" else "failed"
-        task.model_used = "claude_sonnet" if task.status == "done" else None
+        task.model_used = qa.get("model") if task.status == "done" else None
         task.output_data = qa
         task.completed_at = dt.datetime.now(dt.timezone.utc).isoformat()
     return qa
@@ -183,19 +227,30 @@ def _traced_qa(event, trace_id, source, accepted):
 def run_for_owner_review(event, context, roles, trace_id):
     """Two genuine model specialists in parallel plus independent model QA.
 
-    Only owner-origin read-only reviews. No background/cron AI expenditure.
-    Failures never masquerade as model success or authorize external action.
+    Owner-origin reviews and separately opted-in, verified management events.
+    No new background cost by default. Failures never masquerade as success.
     """
     if not enabled():
         return {"status": "disabled", "specialists": {}}
+    scheduled = event.get("source") == "scheduled_management"
     if (event.get("event_type") != "source.snapshot"
-            or event.get("source_ref") not in
-            {"ashbelos:owner-telegram", "ashbelos:owner-console"}):
+            or (not scheduled and event.get("source_ref") not in
+                {"ashbelos:owner-telegram", "ashbelos:owner-console"})):
         return {"status": "not_applicable", "specialists": {}}
+    if scheduled:
+        if os.getenv("ASHBEL_MANAGEMENT_AI_ENABLED", "").lower() != "true":
+            return {"status": "not_applicable", "reason": "management_ai_disabled", "specialists": {}}
+        facts = event.get("facts") or {}
+        if (context.get("source_freshness") != "verified_same_version"
+                or event.get("source_ref") != context.get("spreadsheet_id")
+                or facts.get("source_version") != context.get("source_version")
+                or facts.get("snapshot_sha256") != context.get("snapshot_sha256")
+                or facts.get("spec_revision") != (context.get("governing_spec") or {}).get("revision")):
+            return {"status": "blocked", "reason": "management_source_version_unverified", "specialists": {}}
     if (context.get("health") != "read_ok"
             or not context.get("snapshot_sha256")):
         return {"status": "blocked", "reason": "source_unavailable", "specialists": {}}
-    if (os.getenv("ASHBEL_LIVE_SPEC_REQUIRED", "false").lower() == "true"
+    if ((scheduled or os.getenv("ASHBEL_LIVE_SPEC_REQUIRED", "false").lower() == "true")
             and (context.get("governing_spec") or {}).get("health") != "read_ok"):
         return {"status": "blocked", "reason": "governing_spec_unavailable", "specialists": {}}
     selected = [r for r in ROLES if r in roles]
@@ -216,7 +271,8 @@ def run_for_owner_review(event, context, roles, trace_id):
     accepted = {r: value for r, value in answers.items()
                 if value.get("status") == "completed_advice_only"}
     qa = _traced_qa(event, trace_id, source, accepted)
-    return {"status": "qa_verified_advice_only" if qa["passed"] else "unverified",
+    return {"status": "qa_verified_advice_only" if qa["passed"] and len(accepted) == len(selected)
+            else "unverified",
             "specialists": answers, "qa": qa,
             "external_execution": False,
             "source_fingerprint": context["snapshot_sha256"]}

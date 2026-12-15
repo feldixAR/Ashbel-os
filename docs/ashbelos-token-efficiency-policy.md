@@ -116,3 +116,8 @@ Logs are written to `memory/sessions/YYYY-MM-DD.md`.
 3. Token efficiency
 4. Execution speed
 5. Extra explanation
+
+## Optional OpenAI specialist route (safe rollout)
+- This does not change the existing scheduler or authority. Use the Responses API through the existing SDK only when explicitly configured and authorized; see root AGENTS.md for gates. Keep `ASHBEL_SPECIALIST_PROVIDER=anthropic` unless OpenAI is approved and its key/model identifiers are configured.
+- The model gets a bounded priority projection, selected live policy excerpts and allowed source references, not the entire CRM. Responses use strict JSON Schema, no provider-side external tools, no retry and no silent cross-provider fallback, with `store=False`. Native validation and independent QA still apply.
+- Store actual response model, provider response ID and measured input/output/cached token counts if returned. Do not infer cost or success from a configured provider. Background review remains opt-in.

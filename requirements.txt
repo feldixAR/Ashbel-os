@@ -9,7 +9,7 @@ psycopg2-binary>=2.9.9        # PostgreSQL driver (production)
 
 # ── AI Providers ──────────────────────────────────────────────────────────────
 anthropic>=0.25.0
-openai>=1.0.0
+openai>=1.68.0  # Responses API for optional bounded specialists
 
 # ── Scheduling ────────────────────────────────────────────────────────────────
 apscheduler>=3.10.4
