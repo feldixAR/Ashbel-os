@@ -166,6 +166,20 @@ def process_event(event_id, context=None, clock=None):
             _finish(event_id, token, status='blocked', last_error_code='business_source_unavailable',
                     attempts=max(0, event['attempts'] - 1), next_attempt_at=(clock + dt.timedelta(minutes=15)).isoformat())
             return {'id': event_id, 'status': 'blocked', 'reason': 'business_source_unavailable'}
+        if event["source"] == "scheduled_management":
+            spec = context.get("governing_spec") or {}
+            facts = event.get("facts") or {}
+            if (event["event_type"] != "source.snapshot"
+                    or event["source_ref"] != context.get("spreadsheet_id")
+                    or spec.get("health") != "read_ok"
+                    or not spec.get("revision")
+                    or facts.get("spec_revision") != spec["revision"]
+                    or facts.get("snapshot_sha256") != context["snapshot_sha256"]):
+                _finish(event_id, token, status="review_required",
+                        last_error_code="management_source_version_mismatch",
+                        next_attempt_at=None)
+                return {"id": event_id, "status": "review_required",
+                        "reason": "management_source_version_mismatch"}
         from services.business_events.departments import ROLES, register_department_experts, review_roles, roles_for
         register_department_experts()
         trace_id = new_uuid()

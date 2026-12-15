@@ -139,3 +139,20 @@ def test_claim_outcome_is_visible_without_claiming_business_success():
     claim = next(row for row in status()['recent_claims'] if row['job_id'] == job_id)
     assert claim['status'] == 'returned'
     assert claim['finished_at']
+
+
+@pytest.mark.parametrize("outcome", ["blocked", "review_required", "failed", "skipped"])
+def test_explicit_unsuccessful_outcome_is_persisted(outcome):
+    import uuid
+    from scheduler.job_claim import run_scheduled_once
+    from services.storage.db import get_session, create_all_tables
+    create_all_tables()
+    job_id = "management-status-" + uuid.uuid4().hex
+    now = datetime.datetime.fromisoformat(AT)
+    result = {"status": outcome, "reason": "synthetic"}
+    assert run_scheduled_once(job_id, lambda: result, now) == result
+    with get_session() as session:
+        row = session.get(SchedulerRunModel, (job_id, "2026-11-16"))
+        assert row.status == outcome
+        assert row.finished_at
+    assert run_scheduled_once(job_id, lambda: pytest.fail("duplicate"), now)["reason"] == "already_claimed"

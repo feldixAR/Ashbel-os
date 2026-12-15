@@ -90,52 +90,65 @@ def _job_followup():
 
 
 def _job_daily_plan():
-    """Build and log the daily revenue plan."""
-    if os.getenv('ASHBEL_DISCOVERY_ENABLED', '').lower() == 'true':
-        try:
-            from services.integrations.source_discovery import run_configured_discovery
-            run_configured_discovery()
-        except Exception as exc:
-            log.warning('[Scheduler] source discovery blocked: %s', type(exc).__name__)
+    """Existing morning job: record an honest, durable management outcome."""
     try:
-        from engines.outreach_engine import outreach_engine
-        from engines.revenue_engine   import revenue_snapshot
         from events.event_bus import event_bus
         import events.event_types as ET
-
         from services.integrations.business_source import enabled, load_business_context, context_plan
         if enabled():
-            source_context = load_business_context()
-            plan = context_plan(source_context)
             from services.business_events.runtime import enabled as business_events_enabled
             if business_events_enabled():
-                from services.business_events.runtime import enqueue_source_snapshot, process_pending
-                enqueue_source_snapshot(source_context)
-                process_pending(context=source_context)
+                from services.integrations.governing_spec import load_governing_spec
+                from scheduler.management_review import run_management_review
+                # Policy precedes reading and interpreting CRM, not a stale prompt.
+                spec = load_governing_spec()
+                if spec.get("health") != "read_ok" or not spec.get("revision"):
+                    return {"status": "blocked", "reason": "governing_spec_unavailable"}
+                source_context = {**load_business_context(), "governing_spec": spec}
+                result = run_management_review(source_context)
+            else:
+                source_context = load_business_context()
+                result = {"status": "review_required", "reason": "business_events_disabled"}
+                if source_context.get("health") != "read_ok":
+                    result = {"status": "blocked", "reason": "business_source_unavailable"}
+            plan = context_plan(source_context)
+            # Do not send full CRM records or the live policy text to the event bus.
+            plan = {**plan, "business_context": {
+                key: source_context.get(key) for key in
+                ("health", "snapshot_sha256", "lead_count", "work_count", "source_freshness")
+            }}
             event_bus.publish(ET.SCHEDULER_JOB_RAN, payload={
                 "job": "daily_plan", "ts": datetime.datetime.now(datetime.timezone.utc).isoformat(),
-                "plan": plan,
+                "plan": plan, "management_outcome": result,
             })
-            log.info("[Scheduler] source_context health=%s", plan["business_context"]["health"])
-            _record_last_run("daily_plan")
-            return
+            log.info("[Scheduler] management outcome=%s", result["status"])
+            return result
 
-        summary  = outreach_engine.build_daily_summary()
-        snap     = revenue_snapshot()
-
+        # Legacy planning is explicitly not governed business execution.
+        if os.getenv("ASHBEL_DISCOVERY_ENABLED", "").lower() == "true":
+            try:
+                from services.integrations.source_discovery import run_configured_discovery
+                run_configured_discovery()
+            except Exception as exc:
+                log.warning("[Scheduler] source discovery blocked: %s", type(exc).__name__)
+        from engines.outreach_engine import outreach_engine
+        from engines.revenue_engine import revenue_snapshot
+        summary = outreach_engine.build_daily_summary()
+        snap = revenue_snapshot()
         payload = {
-            "job":          "daily_plan",
-            "date":         datetime.date.today().isoformat(),
-            "due_today":    getattr(summary, "total_due",  0),
-            "hot_leads":    snap.hot_leads,
-            "pipeline_est": snap.pipeline_value if hasattr(snap, "pipeline_value") else 0,
-            "ts":           datetime.datetime.now(datetime.timezone.utc).isoformat(),
+            "job": "daily_plan",
+            "date": datetime.date.today().isoformat(),
+            "due_today": getattr(summary, "total_due", 0),
+            "hot_leads": snap.hot_leads,
+            "pipeline_est": getattr(snap, "pipeline_value", 0),
+            "ts": datetime.datetime.now(datetime.timezone.utc).isoformat(),
         }
         event_bus.publish(ET.SCHEDULER_JOB_RAN, payload=payload)
-        log.info(f"[Scheduler] daily_plan_job: due={payload['due_today']} hot={payload['hot_leads']}")
-        _record_last_run("daily_plan")
-    except Exception as e:
-        log.error(f"[Scheduler] daily_plan_job crashed: {e}", exc_info=True)
+        return {"status": "review_required", "reason": "legacy_planning_only"}
+    except Exception as exc:
+        log.error("[Scheduler] daily_plan_job failed: %s", type(exc).__name__)
+        return {"status": "failed", "reason": "daily_plan_failed"}
+    finally:
         _record_last_run("daily_plan")
 
 

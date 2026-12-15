@@ -44,7 +44,14 @@ def run_scheduled_once(job_id, callback, now=None):
 
     status, error = 'returned', None
     try:
-        return callback()
+        result = callback()
+        # Explicit negative outcomes from a job are not successful returns.
+        # Keep "returned" for legacy callbacks; never infer business success.
+        if isinstance(result, dict):
+            outcome = result.get("status")
+            if outcome in ("blocked", "review_required", "failed", "error", "skipped"):
+                status = "failed" if outcome == "error" else outcome
+        return result
     except Exception as exc:
         status, error = 'failed', type(exc).__name__
         raise

@@ -327,3 +327,15 @@ def test_ceo_disabled_keeps_existing_revenue_and_report_paths(monkeypatch):
     summary.assert_called_once()
     assert result.success is True
     assert report.output["report"] == "legacy report"
+
+
+def test_scheduled_review_reads_policy_before_crm_and_blocks_if_unavailable(monkeypatch):
+    monkeypatch.setenv("ASHBEL_SOURCE_CONTEXT_ENABLED", "true")
+    monkeypatch.setenv("ASHBEL_BUSINESS_EVENTS_ENABLED", "true")
+    from scheduler.revenue_scheduler import _job_daily_plan
+    with patch("services.integrations.governing_spec.load_governing_spec", return_value={"health": "unavailable"}), \
+         patch("services.integrations.business_source.load_business_context") as load, \
+         patch("scheduler.revenue_scheduler._record_last_run"):
+        result = _job_daily_plan()
+    assert result == {"status": "blocked", "reason": "governing_spec_unavailable"}
+    load.assert_not_called()

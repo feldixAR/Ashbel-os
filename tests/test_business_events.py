@@ -432,3 +432,47 @@ def test_owner_discovers_crm_candidates_without_using_call_queue_or_writing(monk
     assert output["source_writeback"]["status"] == "not_attempted"
     assert sorted(output["departments"]) == ["knowledge", "marketing", "sales"]
     assert model.call_count == 2
+
+
+def test_daily_management_review_uses_durable_event_and_no_owner_spoof(monkeypatch):
+    from scheduler.management_review import run_management_review
+    monkeypatch.setenv("ASHBEL_AI_SPECIALISTS_ENABLED", "false")
+    source = context()
+    source.update(spreadsheet_id="synthetic", fetched_at="2026-12-15T07:30:00+02:00",
+                  governing_spec={"health": "read_ok", "revision": "v1"})
+    result = run_management_review(source)
+    assert result["status"] == "review_required"
+    assert result["writeback_status"] == "not_attempted"
+    stored = rt.get_event(result["event_id"])
+    assert stored["source"] == "scheduled_management"
+    assert stored["source_ref"] == "synthetic"
+    assert stored["output"]["independent_auditor"]["passed"]
+    assert stored["output"]["ai_specialists"]["status"] == "disabled"
+    assert set(stored["output"]["departments"]) == {"sales", "finance", "pmo", "knowledge"}
+    with get_session() as session:
+        count = session.query(TaskModel).filter_by(trace_id=result["trace_id"]).count()
+    replay = run_management_review(source)
+    assert replay["duplicate"]
+    assert replay["event_id"] == result["event_id"]
+    assert replay["trace_id"] == result["trace_id"]
+    with get_session() as session:
+        assert session.query(TaskModel).filter_by(trace_id=result["trace_id"]).count() == count
+    source["fetched_at"] = "2026-12-16T07:30:00+02:00"
+    following = run_management_review(source)
+    assert following["event_id"] != result["event_id"]
+
+
+def test_scheduled_management_event_rejects_stale_policy():
+    source = context()
+    source.update(spreadsheet_id="synthetic", governing_spec={"health": "read_ok", "revision": "v2"})
+    event = rt.ingest_event({
+        "source": "scheduled_management", "source_event_id": "daily-plan:2026-12-15",
+        "source_ref": "synthetic", "event_type": "source.snapshot",
+        "occurred_at": "2026-12-15T07:30:00+02:00",
+        "facts": {"snapshot_sha256": source["snapshot_sha256"], "spec_revision": "v1"},
+    })
+    result = rt.process_event(event["id"], context=source)
+    assert result["status"] == "review_required"
+    stored = rt.get_event(event["id"])
+    assert stored["last_error_code"] == "management_source_version_mismatch"
+    assert not stored["trace_id"]
