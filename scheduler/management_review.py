@@ -189,10 +189,12 @@ def run_management_review(context, *, runtime=None, project_request=None):
         return {**receipt, "status": "blocked", "reason": "management_evidence_mismatch"}
     writeback = output.get("source_writeback") or {}
     receipt["writeback_status"] = writeback.get("status")
-    if project_request:
-        receipt["execution_mode"] = output.get("mode")
-        receipt["model_specialists_status"] = (output.get("ai_specialists") or {}).get("status")
-        receipt.update(_background_evidence(stored))
+    # The existing morning preparation must expose the same bounded,
+    # independently audited evidence as an on-demand project review.
+    # No new event, write permission, or claim of business completion.
+    receipt["execution_mode"] = output.get("mode")
+    receipt["model_specialists_status"] = (output.get("ai_specialists") or {}).get("status")
+    receipt.update(_background_evidence(stored))
     if writeback.get("status") == "verified":
         from services.integrations.crm_writeback import MANAGEMENT_SUBJECT
         action = (output.get("ceo_decision") or {}).get("management_reconciliation") or {}
