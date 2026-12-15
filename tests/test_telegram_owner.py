@@ -444,3 +444,77 @@ def test_compound_pricing_cannot_omit_live_pricing_step(monkeypatch):
     assert status == 200
     assert response.get_json()["data"]["pricing_status"] == "blocked"
     execute.assert_not_called()
+
+
+def _owner_priority_fixture():
+    before = {"subject": "לקוח בדיקה א", "kind": "customer", "disposition": "actionable",
+              "action": "לבדוק את הצעת המחיר הקודמת", "due_date": "2026-11-19",
+              "status": "ממתין", "blocked_reasons": []}
+    after = {**before, "subject": "לקוח בדיקה ב", "action": "להכין מפרט עדכני"}
+    base = {"health": "read_ok", "decisions": [], "capacity_state": "confirmed"}
+    return {**base, "actions": [before]}, {**base, "actions": [after]}
+
+
+@pytest.mark.parametrize("fresh_read", [True, False])
+def test_ceo_reloads_priorities_after_verified_write(monkeypatch, fresh_read):
+    from api.routes import owner_chat
+
+    monkeypatch.setenv("ASHBEL_CRM_WRITEBACK_SOURCE", "owner_internal")
+    monkeypatch.setenv("ASHBEL_LIVE_SPEC_REQUIRED", "false")
+    monkeypatch.setattr(owner_chat.runtime, "enabled", lambda: True)
+    before, after = _owner_priority_fixture()
+    read = Mock(side_effect=[before, after if fresh_read else {"health": "unavailable"}])
+    monkeypatch.setattr(owner_chat, "load_business_context", read)
+    model = Mock(side_effect=[
+        {"intent": "investigate", "steps": [{"intent": "tasks"}, {"intent": "update"}]},
+        {"intent": "answer", "answer": "לקוח בדיקה ב — להכין מפרט עדכני"},
+    ])
+    monkeypatch.setattr(owner_chat, "_model_answer", model)
+    def execute(plan, source, context, items, item, state, message):
+        if plan["intent"] == "update":
+            assert context is before
+            return ok({"message": "העדכון אומת", "crm_cell": "F2", "subject": "לקוח בדיקה א"})
+        assert context is after
+        assert items[0]["subject"] == "לקוח בדיקה ב"
+        return ok({"message": "לקוח בדיקה ב"})
+    runner = Mock(side_effect=execute)
+    monkeypatch.setattr(owner_chat, "_execute_plan", runner)
+    with Flask(__name__).app_context():
+        response, status = owner_chat.respond("לקוח בדיקה א סגר, מה הבא?", {})
+    data = response.get_json()["data"]
+    assert status == 200
+    assert data["crm_cell"] == "F2"
+    assert read.call_count == 2
+    assert runner.call_args_list[0].args[0]["intent"] == "update"
+    if fresh_read:
+        assert runner.call_count == 2
+        assert model.call_args_list[1].args[2] is after
+        assert "לקוח בדיקה ב" in data["message"]
+    else:
+        assert runner.call_count == model.call_count == 1
+        assert data["priority_status"] == "blocked"
+        assert "העדכון אומת" in data["message"]
+        assert "לא נקבעה עדיפות חדשה" in data["message"]
+
+
+def test_ceo_single_update_recomputes_priority_from_live_records(monkeypatch):
+    from api.routes import owner_chat
+
+    monkeypatch.setenv("ASHBEL_CRM_WRITEBACK_SOURCE", "owner_internal")
+    monkeypatch.setenv("ASHBEL_LIVE_SPEC_REQUIRED", "false")
+    monkeypatch.setattr(owner_chat.runtime, "enabled", lambda: True)
+    before, after = _owner_priority_fixture()
+    read = Mock(side_effect=[before, after])
+    monkeypatch.setattr(owner_chat, "load_business_context", read)
+    monkeypatch.setattr(owner_chat, "_model_answer", Mock(return_value={"intent": "update"}))
+    def execute(*args):
+        return ok({"message": "העדכון אומת", "crm_cell": "F2", "subject": "לקוח בדיקה א"})
+    monkeypatch.setattr(owner_chat, "_execute_plan", execute)
+    with Flask(__name__).app_context():
+        response, status = owner_chat.respond("לקוח בדיקה א סגר", {})
+    data = response.get_json()["data"]
+    assert status == 200
+    assert data["priority_status"] == "recomputed"
+    assert "לקוח בדיקה ב" in data["message"]
+    assert "הצעת המחיר הקודמת" not in data["message"]
+    assert read.call_count == 2
