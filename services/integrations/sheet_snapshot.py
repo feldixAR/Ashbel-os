@@ -88,7 +88,8 @@ def assemble_snapshot(metadata, replies, before, after, *, version_kind="drive_v
     # The existing business interpreter and pilot gate keep their contracts.
     return {"valueRanges": [
         {"values": lead}, {"values": work}, {"values": dash[83:92]},
-    ], "verified_coverage": coverage,
+    ], "dashboard_metrics_rows": [row[:6] for row in dash[:20]],
+        "verified_coverage": coverage,
         "source_version": before["version"], "source_updated_at": before.get("modifiedTime"),
         "source_version_kind": version_kind,
         "source_ranges": [r["range"] for r in ranges],

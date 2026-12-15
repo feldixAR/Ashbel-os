@@ -597,9 +597,34 @@ def _source_project_audit(message):
                      "pricing_source_version": report["pricing_source_version"]}, detail)
 
 
+def _source_kpi_reply(message, context):
+    if _topic_words(message) not in {"מה מצב העסק", "הצג תמונת מצב", "מה מצב הכספים",
+                                    "הצג מדדים עסקיים", "מה מצב הרווחיות"}:
+        return None
+    summary = context.get("dashboard_metrics") or {}
+    if summary.get("status") != "source_recorded_only":
+        return _error("מדדי לוח הבקרה החי לא אומתו. אין להציג נתוני עבר או אפסים במקום חסרים.", 503)
+    metrics = summary["metrics"]
+    lines = ["תמונת מצב מלוח הבקרה החי, קריאה בלבד; מדווח כפי שנרשם במקור, לא אימות חשבונאי."]
+    for key in ("historical_proposals_value", "contracts", "revenue", "gross_profit",
+                "actual_profit", "collected", "expected_collection", "cashflow",
+                "monthly_profit_target", "target_gap"):
+        row = metrics[key]
+        lines.append(f"{row['label']}: {row['value']} — {row['basis']} ({row['ref']})")
+    records = context.get("lead_review", {}).get("identified_records")
+    recorded = metrics["records"]
+    lines.append(f"מזהי CRM בקריאה בפועל: {records if records is not None else 'לא אומת'}; "
+                 f"לוח הבקרה: {recorded['value']}. לא מספר עסקאות.")
+    detail = _URL.sub("[קישור הוסר]", _PRIVATE.sub("[פרטי קשר הוסרו]", "\n".join(lines)))
+    return _receipt({"intent": "owner_source_kpi_only", "source_read_only": True}, detail)
+
+
 def _respond_context(message, state, source, context, source_ref):
     transport = {} if source_ref == SOURCE_REF else {"source_ref": source_ref}
     if source_ref == "ashbelos:owner-console":
+        kpi = _source_kpi_reply(message, context)
+        if kpi is not None:
+            return kpi
         audit = _source_project_audit(message)
         if audit is not None:
             return audit
