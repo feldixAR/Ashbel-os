@@ -97,7 +97,7 @@ def _job_daily_plan():
                        "lead_review", "executed_roles", "decision_code", "decision_refs",
                        "background_review_verified", "qa_passed", "review_scope",
                        "external_execution", "model_specialists_status", "writeback_status",
-                       "status", "reason")
+                       "status", "reason", "lifecycle_review")
             safe = {key: result[key] for key in allowed if key in result}
             log.info("daily_management_receipt %s", json.dumps(safe, ensure_ascii=True, sort_keys=True))
         return result

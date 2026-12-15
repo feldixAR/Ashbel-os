@@ -80,7 +80,8 @@ class TestProjectFirstScheduler(unittest.TestCase):
     def test_daily_plan_logs_only_bounded_verified_receipt(self):
         review = Mock(return_value={"status": "review_required", "event_id": "event", "trace_id": "trace",
             "background_review_verified": True, "qa_passed": True, "lead_review": {"identified_records": 9},
-            "executed_roles": ["sales"], "secret_raw_customer_data": "never-log", "external_execution": False})
+            "executed_roles": ["sales"], "secret_raw_customer_data": "never-log", "external_execution": False,
+            "lifecycle_review": {"rows_scanned": 9, "financial_recognition": False, "samples": []}})
         bus = Mock()
         modules = {
             "services.integrations.business_source": module("services.integrations.business_source", enabled=lambda: True, load_business_context=lambda: {}, context_plan=lambda context: {}),
@@ -95,6 +96,7 @@ class TestProjectFirstScheduler(unittest.TestCase):
             self.assertEqual(rs._job_daily_plan(), review.return_value)
         joined = "\n".join(captured.output)
         self.assertIn("daily_management_receipt", joined)
+        self.assertIn('"lifecycle_review"', joined)
         self.assertIn("event", joined)
         self.assertNotIn("never-log", joined)
         bus.publish.assert_called_once()

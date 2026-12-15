@@ -566,7 +566,7 @@ def poll_source_and_process(*, request_only=False):
                    "qa_passed", "source_version", "spec_revision", "lead_review",
                    "executed_roles", "review_scope", "decision_code", "decision_refs",
                    "model_specialists_status", "external_execution",
-                   "business_acceptance")
+                   "business_acceptance", "lifecycle_review")
         safe = {k: project_receipt[k] for k in allowed if k in project_receipt}
         safe["project_request_id"] = request_id
         logging.getLogger(__name__).warning("project_background_receipt %s",

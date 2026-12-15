@@ -834,6 +834,8 @@ def test_scoped_project_deal_priorities_has_persisted_decision_and_audit(monkeyp
     assert receipt["external_execution"] is False
     assert receipt["model_specialists_status"] == "not_applicable"
     assert receipt["review_scope"] == "deal_priorities"
+    assert receipt["lifecycle_review"]["financial_recognition"] is False
+    assert '"lifecycle_review"' in caplog.text
     assert receipt["decision_refs"] == [{"range": "'תור עבודה'!A5:H5", "disposition": "actionable", "kind": "customer"}]
     stored = rt.get_event(receipt["event_id"])
     assert stored["output"]["ceo_decision"]["review_scope"] == "deal_priorities"
