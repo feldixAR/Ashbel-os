@@ -15,6 +15,15 @@ def requested():
     return ctx
 
 class TestProjectReviewBridge(unittest.TestCase):
+    def test_scoped_deal_review_does_not_classify_partner_as_customer(self):
+        from services.integrations.business_source import _task_kind
+        self.assertEqual(_task_kind({"נושא / לקוח": "שותף א ושותף ב · שיתוף פעולה",
+                                     "קבוצה אחראית": "לקוחות והצעות • תגמול"}), "internal")
+        self.assertEqual(_task_kind({"נושא / לקוח": "לקוח פעיל",
+                                     "קבוצה אחראית": "לקוחות והצעות"}), "customer")
+        self.assertEqual(_task_kind({"נושא / לקוח": "שיתוף פעולה ספק",
+                                     "קבוצה אחראית": "רכש"}), "supplier")
+
     def test_marker_only_on_existing_open_internal_row(self):
         ctx = requested()
         self.assertEqual(project_request_id(ctx), RID)

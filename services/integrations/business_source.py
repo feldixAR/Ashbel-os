@@ -47,6 +47,9 @@ def _task_kind(row: dict) -> str:
     scope = row["נושא / לקוח"] + " " + row["קבוצה אחראית"]
     if re.search(r"ספק|רכש", scope):
         return "supplier"
+    if re.search(r"שיתוף פעולה|תגמול (?:שותפ|קבלנ)", row["נושא / לקוח"]):
+        # Partner compensation is an internal work item, not a customer follow-up.
+        return "internal"
     if re.search(r"מסמכ|דרייב|תיעוד|ידע|תשתית", scope):
         return "internal"
     if re.search(r"לקוח|מכירות|הצעות|משפח|פרויקט", scope):
