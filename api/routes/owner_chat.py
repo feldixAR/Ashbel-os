@@ -228,6 +228,23 @@ def _recent_changes(context, source, subject):
             else "לא נמצאו עדכונים מאומתים מאז אתמול ביומן האירועים שנבדק. להשוואה מלאה נדרשת תמונת CRM מאתמול.")
 
 
+def _model_error_category(exc):
+    """Classify an SDK rejection without logging provider messages or input."""
+    if type(exc).__name__ != "BadRequestError":
+        return "provider_error"
+    body = getattr(exc, "body", None)
+    details = body.get("error", body) if isinstance(body, dict) else {}
+    raw = details.get("message", "") if isinstance(details, dict) else ""
+    message = str(raw or str(exc)).lower()
+    if any(term in message for term in ("credit balance", "insufficient credit", "billing", "purchase credits")):
+        return "provider_credit_or_billing"
+    if any(term in message for term in ("prompt is too long", "context window", "too many tokens", "context length")):
+        return "provider_context_limit"
+    if any(term in message for term in ("output_config", "json_schema", "grammar", "schema")):
+        return "provider_structured_output"
+    return "provider_bad_request"
+
+
 def _model_answer(message, state, context, candidates, item, *, tool_results=None):
     from routing.model_registry import get_model
     from routing.model_router import model_router, bounded_timeout
@@ -382,8 +399,11 @@ def _model_answer(message, state, context, candidates, item, *, tool_results=Non
                 return {"intent": intent, "subject": subject, "evidence_refs": result.get("areas"), **({"departments": [r for r in result["departments"] if r in ROLES[:-1]][:4]} if isinstance(result.get("departments"), list) else {}), "answer": re.sub(r"\*\*([^*\n]+)\*\*", r"\1", answer.strip())}
             log.warning("Owner conversation model returned an invalid response: %s", model_key)
         except Exception as exc:
-            log.warning("Owner conversation model unavailable: %s %s", model_key, type(exc).__name__)
-            if type(exc).__name__ in {"AuthenticationError", "PermissionDeniedError"}:
+            category = _model_error_category(exc)
+            log.warning("Owner conversation model unavailable: %s %s category=%s system_chars=%d prompt_chars=%d",
+                        model_key, type(exc).__name__, category, len(system), len(user_prompt))
+            if (type(exc).__name__ in {"AuthenticationError", "PermissionDeniedError"}
+                    or category == "provider_credit_or_billing"):
                 break
     return None
 
@@ -514,12 +534,43 @@ def _review_generated_reply(source, context, items, message, plan, reply, *, rec
     return {k: v for k, v in (review or {}).items() if k not in {"intent", "message"}}
 
 
+def _explicit_source_status(message, items):
+    """Narrow read-only fallback. No interpretation, recommendation or write."""
+    words = " " + _topic_words(message) + " "
+    matches = []
+    for row in items:
+        name = re.split(r"[·—–|]", row["subject"], maxsplit=1)[0]
+        phrase = _topic_words(name)
+        if len(phrase.split()) >= 2 and (" " + phrase + " ") in words:
+            matches.append(row)
+    if len(matches) != 1:
+        return None
+    item = matches[0]
+    ref = (item.get("evidence") or {}).get("range")
+    status = str(item.get("status") or "").strip()
+    if not ref or not status or len(status) > 600:
+        return None
+    # Do not leak contact details or URLs, or present historical text as a
+    # checked recommendation. The source is read, not the truth of the claim.
+    safe_status = _URL.sub("[קישור הוסר]", _PRIVATE.sub("[פרטי קשר הוסרו]", status))
+    safe_subject = _URL.sub("[קישור הוסר]", _PRIVATE.sub("[פרטי קשר הוסרו]", item["subject"]))
+    return {"subject": safe_subject, "status": safe_status, "ref": ref}
+
+
 def _respond_context(message, state, source, context, source_ref):
     transport = {} if source_ref == SOURCE_REF else {"source_ref": source_ref}
     items, item, candidates = _conversation_scope(context, state, message)
     plan = _model_answer(message, state, context, candidates, item)
     if not plan:
         if source_ref == "ashbelos:owner-console":
+            scoped = _explicit_source_status(message, items)
+            if scoped:
+                return _receipt({"intent": "owner_source_status_only",
+                                 "source_read_only": True, "source_ref": scoped["ref"]},
+                                "מנוע השיחה אינו זמין ומומחי AI לא הופעלו. "
+                                "לא בוצעה פעולה במסגרת הבקשה.\n\n"
+                                "קריאה בלבד משדה הסטטוס ברשומה החיה (לא המלצה מאומתת):\n"
+                                + scoped["subject"] + " — " + scoped["status"], scoped["subject"])
             return _error("מנוע השיחה של המנכ״ל אינו זמין כרגע. מומחי AI לא הופעלו.", 503)
         return _receipt({"intent": "business_conversation_fallback"},
                         "ניתוח הבקשה התעכב. אפשר לנסות שוב בעוד רגע.")
