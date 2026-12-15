@@ -89,6 +89,17 @@ def _job_daily_plan():
             "plan": plan, "management_outcome": result,
         })
         log.info("[Scheduler] management outcome=%s", result["status"])
+        if result.get("background_review_verified") is True and result.get("qa_passed") is True:
+            # Expose only the existing bounded receipt to the project meeting.
+            # No customer data, raw CRM, prompts, credentials or new scheduler.
+            import json
+            allowed = ("event_id", "trace_id", "slot", "source_version", "spec_revision",
+                       "lead_review", "executed_roles", "decision_code", "decision_refs",
+                       "background_review_verified", "qa_passed", "review_scope",
+                       "external_execution", "model_specialists_status", "writeback_status",
+                       "status", "reason")
+            safe = {key: result[key] for key in allowed if key in result}
+            log.info("daily_management_receipt %s", json.dumps(safe, ensure_ascii=True, sort_keys=True))
         return result
     except Exception as exc:
         log.error("[Scheduler] daily_plan_job failed: %s", type(exc).__name__)
