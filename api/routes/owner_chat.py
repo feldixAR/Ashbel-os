@@ -560,8 +560,49 @@ def _explicit_source_status(message, items):
     return {"subject": safe_subject, "status": safe_status, "ref": ref}
 
 
+def _source_project_audit(message):
+    """Explicit internal read-only diagnostic, not a substitute for AI."""
+    match = re.fullmatch(r"(?:בדוק פערי מפרט של|מה פערי המפרט של|בדוק מפרט ועלויות של) (.{1,80}?)\s*[?]?", message)
+    if not match:
+        return None
+    from services.integrations.pricing_reference import audit_project_spec
+    report = audit_project_spec(match.group(1).strip())
+    if report["status"] != "review_required":
+        return _error("לא ניתן לאמת את הפרויקט במחירון החי. אין תמחור או הצעה.", 503)
+    openings = report["openings"]
+    excluded = sum(r["status"] == "excluded_mamad" for r in openings)
+    unmapped = sum(r["status"] == "unmapped" for r in openings)
+    linked = sum(r["status"] == "linked_unapproved" for r in openings)
+    lines = [
+        f"בדיקת מקור ממוחשבת — {report['project']} (קריאה בלבד; ללא AI או אישור הנדסי).",
+        f"{len(openings)} שורות תכנון: {linked} מקושרות להצעה, {unmapped} ללא קישור ייחודי, {excluded} ממ״ד מוחרגות.",
+    ]
+    for q in report["quote_candidates"]:
+        if q["arithmetic"] == "source_total_reconciled":
+            total = q["source_total_agorot_ex_vat"] / 100
+            lines.append(f"{q['quote']}: ₪{total:,.2f} לפני מע״מ, {q['units']} יחידות — סכום מקור בלבד; "
+                         + ", ".join(q["price_types"]) + ". לא עלות נוכחית מאומתת.")
+        else:
+            lines.append(f"{q['quote']}: סכום המקור לא תואם לבקרה; אין להשתמש בו.")
+    lines.append(f"פערים רשומים במקור: {len(report['recorded_gaps'])}.")
+    for gap in report["recorded_gaps"]:
+        lines.append(f"• {gap['part']}: {gap['gap']} — {gap['action']} ({gap['ref']})")
+    for row in openings:
+        if row["issues"]:
+            lines.append(f"• פתח {row['part']}: {', '.join(row['issues'])} ({row['plan_ref']})")
+    lines.append("אין רווח או הצעה מחייבת: חסרים " + "; ".join(report["missing"]) + ".")
+    detail = "\n".join(lines)
+    detail = _URL.sub("[קישור הוסר]", _PRIVATE.sub("[פרטי קשר הוסרו]", detail))
+    return _receipt({"intent": "owner_source_project_audit", "source_read_only": True,
+                     "pricing_source_version": report["pricing_source_version"]}, detail)
+
+
 def _respond_context(message, state, source, context, source_ref):
     transport = {} if source_ref == SOURCE_REF else {"source_ref": source_ref}
+    if source_ref == "ashbelos:owner-console":
+        audit = _source_project_audit(message)
+        if audit is not None:
+            return audit
     items, item, candidates = _conversation_scope(context, state, message)
     plan = _model_answer(message, state, context, candidates, item)
     if not plan:
@@ -872,6 +913,8 @@ def _web_evidence(response, status, source, context):
         "qa_scope": "not_verified",
         "runs": [],
     }
+    if data.get("pricing_source_version"):
+        evidence["pricing_source_version"] = data["pricing_source_version"]
     ids = list(dict.fromkeys([*(data.get("event_ids") or []),
                               *([data["event_id"]] if data.get("event_id") else [])]))
     advice = []
