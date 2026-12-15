@@ -375,3 +375,63 @@ def test_failed_final_qa_preserves_only_scoped_receipt(app, monkeypatch, receipt
         assert "פעולה ישנה לא קשורה" not in data["message"]
         if receipt:
             assert receipt in data["message"]
+
+
+@pytest.mark.parametrize("message,expected", [
+    ("Your credit balance is too low to access the API", "provider_credit_or_billing"),
+    ("Please purchase credits", "provider_credit_or_billing"),
+    ("Prompt is too long for model", "provider_context_limit"),
+    ("invalid output_config JSON schema", "provider_structured_output"),
+    ("unrecognized parameter", "provider_bad_request"),
+])
+def test_provider_rejection_safe_category(message, expected):
+    class BadRequestError(Exception):
+        def __init__(self):
+            self.body = {"error": {"message": message + " private-value"}}
+    assert owner_chat._model_error_category(BadRequestError()) == expected
+    assert owner_chat._model_error_category(RuntimeError("credit balance")) == "provider_error"
+
+
+@pytest.mark.parametrize("question,expected", [
+    ("מה הסטטוס של מנדל קרסיק?", "S5"),
+    ("מה הסטטוס של מתנאל מעוז?", "S2"),
+    ("מה עם קרסיק ומעוז?", None),
+    ("מה עם מנדל קרסיק ומתנאל מעוז?", None),
+    ("ומה לגבי העסקה הקודמת?", None),
+    ("מה עם דוגמה ארוכה?", None),
+    ("מה עם רשומה חסרה?", None),
+])
+def test_unavailable_model_fallback_requires_explicit_bounded_record(app, monkeypatch, question, expected):
+    items = [
+        {"subject": "מנדל קרסיק · כפר חב״ד", "kind": "customer",
+         "status": "ממתין לשלב השלד; 0501234567; https://example.test", "evidence": {"range": "S5"}},
+        {"subject": "מתנאל מעוז · תפוח", "kind": "customer",
+         "status": "טרם בחירת פרופילים", "evidence": {"range": "S2"}},
+        {"subject": "דוגמה ארוכה", "kind": "customer", "status": "x" * 601, "evidence": {"range": "S3"}},
+        {"subject": "רשומה חסרה", "kind": "customer", "status": "סטטוס ללא מקור", "evidence": {}},
+    ]
+    monkeypatch.setattr(owner_chat, "_conversation_scope", lambda *args: (items, items[0], items))
+    monkeypatch.setattr(owner_chat, "_model_answer", lambda *args: None)
+    with app.app_context():
+        response, status = owner_chat._respond_context(question, {}, "fixture", {}, "ashbelos:owner-console")
+        assert status == (200 if expected else 503)
+        if expected:
+            data = response.get_json()["data"]
+            assert data["source_read_only"] is True and data["source_ref"] == expected
+            assert "לא בוצעה פעולה" in data["message"] and "לא המלצה מאומתת" in data["message"]
+            assert "0501234567" not in data["message"] and "https://example.test" not in data["message"]
+            assert "event_id" not in data and "crm_cell" not in data
+
+
+def test_billing_rejection_does_not_retry_or_log_provider_message(monkeypatch, caplog):
+    import time
+    from routing.model_router import model_router
+
+    class BadRequestError(Exception):
+        body = {"error": {"message": "Your credit balance is too low. private-fixture-value"}}
+    model = Mock(side_effect=BadRequestError())
+    monkeypatch.setattr(model_router, "call_model", model)
+    result = owner_chat._model_answer("בדיקה", {}, {"owner_model_deadline": time.monotonic() + 90}, [], None)
+    assert result is None and model.call_count == 1
+    assert "provider_credit_or_billing" in caplog.text
+    assert "private-fixture-value" not in caplog.text
