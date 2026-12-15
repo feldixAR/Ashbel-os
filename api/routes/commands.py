@@ -229,6 +229,13 @@ def _business_review(runtime, source, context, item, review, source_ref, *, area
     spec_revision = (context.get("governing_spec") or {}).get("revision")
     if source_ref == "ashbelos:owner-console" and spec_revision:
         key = hashlib.sha256(f"{key}\n{spec_revision}".encode()).hexdigest()
+    # A newly submitted owner-console message may recover from a prior
+    # failed consultation even if the same question/source is unchanged.
+    # Replay of the same delivery remains idempotent; distinct chats cannot
+    # share a transient review result. Never include the raw session key.
+    delivery = context.get("owner_review_delivery_id")
+    if source_ref == "ashbelos:owner-console" and isinstance(delivery, str) and delivery:
+        key = hashlib.sha256(f"{key}\n{delivery}".encode()).hexdigest()
     if areas:
         key = hashlib.sha256(f"{key}\n{areas}".encode()).hexdigest()
     if roles is not None:
