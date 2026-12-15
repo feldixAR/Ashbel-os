@@ -1,6 +1,7 @@
 """Complete, bounded, version-checked source read tests, no live credentials."""
 import unittest
-from services.integrations.sheet_snapshot import read_plan, assemble_snapshot
+from services.integrations.sheet_snapshot import (
+    read_plan, assemble_snapshot, assemble_content_verified_snapshot)
 from services.integrations.business_source import interpret_snapshot, context_plan, LEAD_HEADERS, WORK_HEADERS
 
 
@@ -72,6 +73,19 @@ class TestFullSource(unittest.TestCase):
                        {"subject": "legacy", "disposition": "actionable",
                         "due_date": "2026-12-15", "phone": "synthetic"}]}
         self.assertEqual(context_plan(context)["priority_items"], [])
+
+    def test_fallback_is_full_content_verified_and_does_not_invent_modified_time(self):
+        data = fixture()
+        result = assemble_content_verified_snapshot(metadata(), data, metadata(), fixture())
+        self.assertEqual(result["source_version_kind"], "verified_content_hash")
+        self.assertTrue(result["source_version"].startswith("sha256:"))
+        self.assertIsNone(result["source_updated_at"])
+        context = interpret_snapshot(result, "synthetic", "2026-12-15T07:00:00+00:00")
+        self.assertEqual(context["lead_count"], 2)
+        changed = fixture()
+        changed[0]["values"][1][0] = "changed"
+        with self.assertRaisesRegex(ValueError, "source_content_changed"):
+            assemble_content_verified_snapshot(metadata(), data, metadata(), changed)
 
     def test_grid_budget_blocks_unbounded_reads(self):
         meta = metadata()

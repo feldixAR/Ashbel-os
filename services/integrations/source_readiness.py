@@ -59,8 +59,8 @@ def assess_readiness(*, crm_loader=None, pricing_loader=None):
                 import logging
                 coverage = context.get("source_coverage") or {}
                 logging.getLogger(__name__).warning(
-                    "[App] full_crm_canary version=%s lead_count=%s work_count=%s coverage_tabs=%s",
-                    context.get("source_version"), context.get("lead_count"),
+                    "[App] full_crm_canary version=%s version_kind=%s lead_count=%s work_count=%s coverage_tabs=%s",
+                    context.get("source_version"), context.get("source_version_kind"), context.get("lead_count"),
                     context.get("work_count"), len(coverage))
     except Exception:
         pass

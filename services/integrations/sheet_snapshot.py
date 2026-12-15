@@ -56,10 +56,11 @@ def _digest(value):
                                      allow_nan=False).encode()).hexdigest()
 
 
-def assemble_snapshot(metadata, replies, before, after):
-    """Reject missing ranges, unexpected dimensions, and a changed file version."""
-    if (not before.get("version") or not before.get("modifiedTime")
-            or before != after):
+def assemble_snapshot(metadata, replies, before, after, *, version_kind="drive_version"):
+    """Reject missing ranges, unexpected dimensions, and a changed version."""
+    if (not before.get("version") or before != after
+            or version_kind not in ("drive_version", "verified_content_hash")
+            or (version_kind == "drive_version" and not before.get("modifiedTime"))):
         raise ValueError("source_version_unverified_or_changed")
     tabs, ranges = read_plan(metadata)
     if len(replies) != len(ranges):
@@ -88,7 +89,24 @@ def assemble_snapshot(metadata, replies, before, after):
     return {"valueRanges": [
         {"values": lead}, {"values": work}, {"values": dash[83:92]},
     ], "verified_coverage": coverage,
-        "source_version": before["version"], "source_updated_at": before["modifiedTime"],
+        "source_version": before["version"], "source_updated_at": before.get("modifiedTime"),
+        "source_version_kind": version_kind,
         "source_ranges": [r["range"] for r in ranges],
         "snapshot_sha256": _digest(coverage),
     }
+
+
+def assemble_content_verified_snapshot(first_metadata, first_replies, second_metadata, second_replies):
+    """Fallback when Drive metadata permission is unavailable, not when data is incomplete.
+
+    Two complete reads and their grid metadata must match exactly. Content
+    version is derived from both reads; never invent a Drive modified time.
+    """
+    if first_metadata != second_metadata or first_replies != second_replies:
+        raise ValueError("source_content_changed_between_reads")
+    content_version = "sha256:" + _digest({"metadata": first_metadata, "values": first_replies})
+    # Reuse the complete chunk/range validation, with an explicit content mode
+    # rather than masquerading as a provider version or modification timestamp.
+    return assemble_snapshot(first_metadata, first_replies,
+                             {"version": content_version}, {"version": content_version},
+                             version_kind="verified_content_hash")

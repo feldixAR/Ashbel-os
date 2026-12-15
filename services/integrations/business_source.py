@@ -9,6 +9,7 @@ from __future__ import annotations
 import datetime as dt
 import hashlib
 import json
+import logging
 import os
 import re
 from urllib.parse import quote
@@ -61,46 +62,94 @@ def _now() -> str:
     return dt.datetime.now(dt.timezone.utc).isoformat()
 
 
+class SourceReadError(RuntimeError):
+    def __init__(self, stage, code):
+        self.stage, self.code = stage, code
+        super().__init__("source_read_failed")
+
+
 def _read_values(spreadsheet_id: str) -> dict:
-    """Version-bracketed full-grid scan, bounded by range/cell/byte budgets."""
+    """Complete version check, with an independently repeated Sheets-only fallback.
+
+    The canonical spreadsheet and permissions are unchanged. No fallback to a
+    partial range, stale data or an unverified modification timestamp.
+    """
     from google.oauth2.service_account import Credentials
     from google.auth.transport.requests import Request
     import requests
-    from services.integrations.sheet_snapshot import read_plan, assemble_snapshot
+    from services.integrations.sheet_snapshot import (
+        read_plan, assemble_snapshot, assemble_content_verified_snapshot)
 
     info = json.loads(os.environ["ASHBEL_SHEETS_SERVICE_ACCOUNT_JSON"])
     if info.get("type") != "service_account" or info.get("token_uri") != "https://oauth2.googleapis.com/token":
         raise ValueError("invalid_credentials")
-    credentials = Credentials.from_service_account_info(info, scopes=[SCOPE, METADATA_SCOPE])
-    auth_request = Request(session=requests.Session())
-    credentials.refresh(lambda **kwargs: auth_request(**{**kwargs, "timeout": 15}))
+
+    def authorize(scope, stage):
+        try:
+            credentials = Credentials.from_service_account_info(info, scopes=[scope])
+            auth_request = Request(session=requests.Session())
+            credentials.refresh(lambda **kwargs: auth_request(**{**kwargs, "timeout": 15}))
+            return credentials.token
+        except Exception as exc:
+            raise SourceReadError(stage, type(exc).__name__) from None
+
+    token = authorize(SCOPE, "sheets_auth")
     identifier = quote(spreadsheet_id, safe="")
     sheet_url = f"https://sheets.googleapis.com/v4/spreadsheets/{identifier}"
     drive_url = f"https://www.googleapis.com/drive/v3/files/{identifier}"
 
-    def get(url, params):
-        with requests.get(url, headers={"Authorization": f"Bearer {credentials.token}"},
-                          params=params, timeout=(5, 15), stream=True,
-                          allow_redirects=False) as response:
-            response.raise_for_status()
-            chunks, size = [], 0
-            for chunk in response.iter_content(65536):
-                size += len(chunk)
-                if size > 4_000_000:
-                    raise ValueError("response_too_large")
-                chunks.append(chunk)
-            return json.loads(b"".join(chunks))
+    def get(url, params, stage, bearer):
+        try:
+            with requests.get(url, headers={"Authorization": f"Bearer {bearer}"},
+                              params=params, timeout=(5, 15), stream=True,
+                              allow_redirects=False) as response:
+                response.raise_for_status()
+                chunks, size = [], 0
+                for chunk in response.iter_content(65536):
+                    size += len(chunk)
+                    if size > 4_000_000:
+                        raise ValueError("response_too_large")
+                    chunks.append(chunk)
+                return json.loads(b"".join(chunks))
+        except requests.HTTPError as exc:
+            code = getattr(getattr(exc, "response", None), "status_code", None)
+            raise SourceReadError(stage, f"HTTP_{code}" if isinstance(code, int) else "HTTP_error") from None
+        except Exception as exc:
+            raise SourceReadError(stage, type(exc).__name__) from None
 
-    before = get(drive_url, {"fields": "version,modifiedTime"})
-    metadata = get(sheet_url, {"fields": "spreadsheetId,sheets.properties(sheetId,title,gridProperties)"})
-    if metadata.get("spreadsheetId") != spreadsheet_id:
-        raise ValueError("source_spreadsheet_mismatch")
-    _, ranges = read_plan(metadata)
-    params = [("ranges", entry["range"]) for entry in ranges]
-    params.append(("valueRenderOption", "FORMATTED_VALUE"))
-    response = get(sheet_url + "/values:batchGet", params)
-    after = get(drive_url, {"fields": "version,modifiedTime"})
-    return assemble_snapshot(metadata, response.get("valueRanges", []), before, after)
+    def scan():
+        metadata = get(sheet_url, {"fields":
+            "spreadsheetId,sheets(properties(sheetId,title,gridProperties(rowCount,columnCount)))"},
+            "sheets_grid_metadata", token)
+        if metadata.get("spreadsheetId") != spreadsheet_id:
+            raise ValueError("source_spreadsheet_mismatch")
+        _, ranges = read_plan(metadata)
+        params = [("ranges", entry["range"]) for entry in ranges]
+        params.append(("valueRenderOption", "FORMATTED_VALUE"))
+        result = get(sheet_url + "/values:batchGet", params, "sheets_grid_values", token)
+        return metadata, result.get("valueRanges", [])
+
+    # Do not give a Drive token to Sheets or broaden the original Sheets scope.
+    # Drive version can be inaccessible even when the exact Sheet is readable.
+    try:
+        drive_token = authorize(METADATA_SCOPE, "drive_metadata_auth")
+        before = get(drive_url, {"fields": "version,modifiedTime", "supportsAllDrives": "true"},
+                     "drive_version_before", drive_token)
+    except SourceReadError as exc:
+        if exc.stage == "drive_metadata_auth" or exc.code in {"HTTP_401", "HTTP_403", "HTTP_404"}:
+            before = None
+            logging.getLogger(__name__).warning("CRM version metadata unavailable stage=%s code=%s; "
+                                               "verify two complete content reads", exc.stage, exc.code)
+        else:
+            raise
+
+    metadata, values = scan()
+    if before is None or not before.get("version") or not before.get("modifiedTime"):
+        second_metadata, second_values = scan()
+        return assemble_content_verified_snapshot(metadata, values, second_metadata, second_values)
+    after = get(drive_url, {"fields": "version,modifiedTime", "supportsAllDrives": "true"},
+                "drive_version_after", drive_token)
+    return assemble_snapshot(metadata, values, before, after)
 
 
 def _records(values: list, required: tuple, max_rows: int, max_cols: int,
@@ -330,6 +379,7 @@ def interpret_snapshot(payload: dict, spreadsheet_id: str, fetched_at: str) -> d
     return {"health": "read_ok", "fetched_at": fetched_at,
             "source_updated_at": payload.get("source_updated_at"),
             "source_version": payload.get("source_version"),
+            "source_version_kind": payload.get("source_version_kind"),
             "source_freshness": "verified_same_version" if coverage else "not_verified",
             "source_coverage": coverage,
             "spreadsheet_id": spreadsheet_id,
@@ -362,8 +412,18 @@ def load_business_context() -> dict:
                 "lead_acquisition_allowed": False, "actions": []}
     try:
         return interpret_snapshot(_read_values(spreadsheet_id), spreadsheet_id, _now())
-    except Exception:
-        # Never log provider bodies, credential JSON, tokens or exception strings.
+    except Exception as exc:
+        # Only whitelisted local validation codes and safe HTTP stage/class.
+        stage = exc.stage if isinstance(exc, SourceReadError) else "interpret_or_validate"
+        code = exc.code if isinstance(exc, SourceReadError) else type(exc).__name__
+        if isinstance(exc, ValueError) and str(exc) in {
+                "missing_ranges", "invalid_shape", "schema_mismatch", "work_section_boundary_missing",
+                "duplicate_lead_ids", "source_spreadsheet_mismatch", "invalid_source_grid",
+                "required_source_tab_missing", "source_grid_exceeds_budget", "incomplete_source_ranges",
+                "source_range_mismatch", "source_range_shape_invalid", "source_version_unverified_or_changed",
+                "source_content_changed_between_reads", "source_coverage_incomplete"}:
+            code = str(exc)
+        logging.getLogger(__name__).warning("CRM source read blocked stage=%s code=%s", stage, code)
         return {"health": "unavailable", "checked_at": _now(),
                 "source_freshness": "not_verified", "lead_acquisition_allowed": False,
                 "actions": [], "error_code": "source_read_or_validation_failed"}

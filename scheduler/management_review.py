@@ -40,6 +40,7 @@ def run_management_review(context, *, runtime=None):
                 "snapshot_sha256": context["snapshot_sha256"],
                 "spec_revision": spec["revision"],
                 "source_version": context["source_version"],
+                "source_version_kind": context.get("source_version_kind"),
                 "tab_digests": tab_digests,
                 "lead_review": context.get("lead_review"),
                 "review_scope": "portfolio",
