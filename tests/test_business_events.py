@@ -451,7 +451,9 @@ def test_daily_management_review_uses_durable_event_and_no_owner_spoof(monkeypat
     assert stored["source_ref"] == "synthetic"
     assert stored["output"]["independent_auditor"]["passed"]
     assert stored["output"]["ai_specialists"]["status"] == "disabled"
-    assert set(stored["output"]["departments"]) == {"sales", "finance", "pmo", "knowledge"}
+    assert set(stored["output"]["departments"]) == {
+        "sales", "finance", "pmo", "knowledge", "engineering",
+        "procurement", "pricing", "operations", "strategy"}
     with get_session() as session:
         count = session.query(TaskModel).filter_by(trace_id=result["trace_id"]).count()
     replay = run_management_review(source)
@@ -465,6 +467,64 @@ def test_daily_management_review_uses_durable_event_and_no_owner_spoof(monkeypat
     assert following["event_id"] != result["event_id"]
     assert following["source_comparison"]["previous_event_id"] == result["event_id"]
     assert following["source_comparison"]["changed_tabs"] == []
+
+
+def test_quote_event_runs_full_commercial_chain_and_no_fake_margin(monkeypatch):
+    monkeypatch.setenv("ASHBEL_AI_SPECIALISTS_ENABLED", "false")
+    event = envelope("quote-chain")
+    event.update(event_type="quote.received", facts={"work_item_subject": "synthetic deal"})
+    eid = rt.ingest_event(event)["id"]
+    receipt = rt.process_event(eid, context=context())
+    out = rt.get_event(eid)["output"]
+    assert receipt["status"] == "analyzed"
+    assert set(out["departments"]) == {"sales", "engineering", "procurement", "pricing",
+                                         "operations", "finance", "strategy", "pmo", "knowledge"}
+    assert out["departments"]["pricing"]["status"] == "missing_data"
+    assert out["departments"]["finance"]["financial_truth"] == {
+        "collected_ils": None, "verified_contractor_profit_ils": None}
+    assert out["independent_auditor"]["passed"] and not out["external_execution"]
+    assert out["source_writeback"]["status"] == "not_attempted"
+    with get_session() as s:
+        tasks = s.query(TaskModel).filter_by(trace_id=receipt["trace_id"]).all()
+        assert {t.action for t in tasks} == {*out["departments"], "auditor"}
+    assert rt.process_event(eid, context=context())["status"] == "not_claimed"
+
+
+def test_management_full_role_coverage_with_hot_return_supplier_and_marketing_hold(monkeypatch):
+    from scheduler.management_review import run_management_review
+    from services.business_events.departments import ROLES
+    monkeypatch.setenv("ASHBEL_AI_SPECIALISTS_ENABLED", "false")
+    source = context()
+    source.update(spreadsheet_id="synthetic", fetched_at="2026-12-15T07:30:00+02:00",
+                  governing_spec={"health": "read_ok", "revision": "v1"},
+                  source_freshness="verified_same_version", source_version="10",
+                  marketing_paused=True,
+                  source_coverage={name: {"sha256": "digest", "range_count": 2}
+                                   for name in ("לידים", "תור עבודה", "לוח בקרה")})
+    source["actions"].append({"subject": "synthetic hot return", "kind": "customer",
+        "action": "internal return review", "disposition": "actionable",
+        "blocked_reasons": [], "due_date": "2026-12-14",
+        "evidence": {"range": "'תור עבודה'!A3:H3"}})
+    result = run_management_review(source)
+    out = rt.get_event(result["event_id"])["output"]
+    assert result["status"] == "review_required"  # no verified business execution
+    assert set(out["departments"]) == set(ROLES) - {"auditor"}
+    assert out["not_run_roles"] == []
+    assert out["departments"]["marketing"]["missing"] == ["marketing_release"]
+    assert out["ceo_decision"]["priority_items"][0]["subject"] == "synthetic hot return"
+    assert out["independent_auditor"]["passed"]
+    assert out["ai_specialists"]["status"] == "disabled" and not out["external_execution"]
+    with get_session() as s:
+        tasks = s.query(TaskModel).filter_by(trace_id=result["trace_id"]).all()
+        assert {t.action for t in tasks} == set(ROLES)
+        assert all(t.model_used == "native_deterministic" for t in tasks)
+    from services.business_events.departments import DepartmentExpert
+    stored = rt.get_event(result["event_id"])
+    incomplete = {r: v for r, v in out["departments"].items() if r != "procurement"}
+    audit = DepartmentExpert("auditor").analyze(stored, source, {
+        "departments": incomplete, "ceo_decision": out["ceo_decision"]})
+    assert not audit["passed"]
+    assert "management_role_coverage_mismatch" in audit["violations"]
 
 
 def test_scheduled_management_event_rejects_stale_policy():

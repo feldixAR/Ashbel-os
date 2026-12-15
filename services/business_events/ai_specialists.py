@@ -12,7 +12,7 @@ import re
 from services.business_events.departments import CONTRACTS
 
 ROLES = ("sales", "engineering", "procurement", "pricing", "operations",
-         "finance", "marketing", "strategy")
+         "finance", "marketing", "strategy", "pmo", "knowledge")
 UNSAFE = re.compile(r"https?://|₪|(?:שלחתי|גביתי|חתמנו|התחייבנו|הזמנתי)")
 
 
@@ -224,6 +224,36 @@ def _traced_qa(event, trace_id, source, accepted):
     return qa
 
 
+def select_model_roles(event, context, roles):
+    """Spend the same bounded budget on the relevant expertise, not registry order."""
+    eligible = [r for r in ROLES if r in roles]
+    facts = event.get("facts") or {}
+    requested = facts.get("review_roles") or []
+    scope = facts.get("review_scope")
+    preferred = []
+    if event.get("source") == "scheduled_management":
+        from services.integrations.business_source import context_plan
+        items = context_plan(context, limit=1)["priority_items"]
+        kind = items[0].get("kind") if items else None
+        preferred = {
+            "supplier": ["procurement", "operations", "pricing", "engineering"],
+            "customer": ["sales", "finance", "operations"],
+        }.get(kind, ["pmo", "knowledge", "finance"])
+    elif isinstance(requested, list) and requested:
+        preferred = [r for r in requested if r in eligible]
+    elif scope == "prospecting":
+        preferred = ["marketing", "sales"]
+    elif scope in {"deal", "deal_priorities"}:
+        preferred = ["sales", "finance"]
+    elif scope == "portfolio":
+        preferred = ["finance", "sales"]
+    # Never call a marketing model for a scheduled outreach pause; the
+    # deterministic gate already supplies its exact state.
+    if event.get("source") == "scheduled_management" and context.get("marketing_paused"):
+        eligible = [r for r in eligible if r != "marketing"]
+    return list(dict.fromkeys(r for r in [*preferred, *eligible] if r in eligible))[:2]
+
+
 def run_for_owner_review(event, context, roles, trace_id):
     """Two genuine model specialists in parallel plus independent model QA.
 
@@ -253,13 +283,7 @@ def run_for_owner_review(event, context, roles, trace_id):
     if ((scheduled or os.getenv("ASHBEL_LIVE_SPEC_REQUIRED", "false").lower() == "true")
             and (context.get("governing_spec") or {}).get("health") != "read_ok"):
         return {"status": "blocked", "reason": "governing_spec_unavailable", "specialists": {}}
-    selected = [r for r in ROLES if r in roles]
-    scope = (event.get("facts") or {}).get("review_scope")
-    if scope == "prospecting":
-        selected.sort(key=lambda r: 0 if r == "marketing" else 1)
-    if scope in {"deal", "deal_priorities"}:
-        selected.sort(key=lambda r: 0 if r == "sales" else 1)
-    selected = selected[:2]
+    selected = select_model_roles(event, context, roles)
     source = _payload(event, context)
     if not selected or not source["allowed_refs"]:
         return {"status": "not_applicable", "specialists": {}}

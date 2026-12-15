@@ -1,8 +1,6 @@
 # AshbelOS — Agent Contracts
 
-> Reflects code reality through Phase 21 (v5.2).
-> Source of truth: `CLAUDE.md`, `docs/AGENTS_SKILLS_ORCHESTRATION.md`.
-> Do not invent new architecture here.
+> Technical contract; business authority is the live governing specification and owner-approved current records. Root `AGENTS.md` governs development. The legacy Phase 21 examples below are not current activation evidence.
 
 ---
 
@@ -24,21 +22,13 @@ class MyAgent(BaseAgent):
         ...
 ```
 
-`agent_registry.py:bootstrap()` instantiates all agents at startup. The registry calls `can_handle()` to route tasks.
+`agent_registry.py:bootstrap()` instantiates the listed built-ins and native department experts at startup; dynamic registrations, where available, are separate. The registry calls `can_handle()` to route tasks.
 
 ---
 
-## Registered Agents
+## Registered agents and role acceptance
 
-| Agent | File | task_type | action | Model |
-|-------|------|-----------|--------|-------|
-| LeadAcquisitionAgent | `sales/lead_acquisition_agent.py` | acquisition | * (all 4) | Haiku (classify/batch) + Sonnet (draft) |
-| LeadQualifierAgent | `sales/lead_qualifier.py` | scoring | score_lead | Haiku |
-| MessagingAgent | `sales/messaging_agent.py` | sales | generate_content | Sonnet |
-| CEOAgent | `executive/ceo_agent.py` | strategy | ceo_decision | Opus |
-| ChiefOfStaffAgent | `executive/chief_of_staff_agent.py` | executive | plan_action | Opus (strategy) + Haiku (classify) |
-| MaintenanceAgent | `executive/maintenance_agent.py` | executive | maintenance_report | Sonnet |
-| GenericTaskAgent | `generic/task_agent.py` | * | * | Sonnet (fallback) |
+Do not maintain a second registry table. See the current inventory and business-process acceptance matrix in `docs/AGENTS_SKILLS_ORCHESTRATION.md`; the authoritative executable inventory is `agents/base/agent_registry.py` and `services/business_events/departments.py`. A class file, registered function, provider configuration or successful HTTP response is not a live model-agent trace. `MaintenanceAgent` and `SalesAssistantAgent` are legacy files, not built-in bootstrap registrations; do not activate them as-is. The fallback is not business acceptance.
 
 ---
 

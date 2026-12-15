@@ -40,9 +40,7 @@ def roles_for(event_type, review_scope=None):
     if event_type in {'customer.updated', 'opportunity.discovered', 'message.received', 'message.status'}:
         roles.add('sales')
     if event_type in {'quote.received', 'supplier.updated'}:
-        roles.update(('engineering', 'procurement'))
-    if event_type == 'supplier.updated':
-        roles.update(('sales', 'pricing', 'operations'))
+        roles.update(('sales', 'engineering', 'procurement', 'pricing', 'operations'))
     if event_type == 'opportunity.discovered':
         roles.add('marketing')
     if event_type == 'source.snapshot':
@@ -64,6 +62,24 @@ def review_roles(scope, requested):
     elif scope == "portfolio":
         required.update({"sales", "finance"})
     return [role for role in ROLES[:-1] if role in required or role in requested]
+
+
+def management_roles(context):
+    """Select departments from the verified portfolio and highest priority work.
+
+    An open supplier task needs the whole procurement chain, not merely sales
+    and finance. Readiness checks do not authorize outreach or commitment.
+    """
+    from services.integrations.business_source import context_plan
+    roles = {"sales", "finance", "pmo", "knowledge"}
+    items = context_plan(context, limit=3)["priority_items"]
+    if any(item.get("kind") == "supplier" for item in items):
+        roles.update(("engineering", "procurement", "pricing", "operations", "strategy"))
+    if any(item.get("kind") == "customer" for item in items):
+        roles.add("operations")
+    if context.get("marketing_paused"):
+        roles.add("marketing")  # internal hold verification, not demand generation
+    return [role for role in ROLES[:-1] if role in roles]
 
 
 def supplier_prices(event):
@@ -194,6 +210,8 @@ class DepartmentExpert(BaseAgent):
                     context.get("prospect_records", []), facts.get("areas", []))
                 action("סינון מועמדים קיימים לפי נתוני CRM.", "screen_existing_prospects",
                        execution="internal_preparation_only")
+            elif context.get('marketing_paused'):
+                missing('שיווק יזום מושהה לפי הרשומה החיה; אין להרחיב פניות.', 'marketing_release')
             elif context.get('capacity_state') != 'confirmed':
                 missing('אפשר לחקור הזדמנויות; אין להרחיב פניות לפני אימות קיבולת והרשאה.', 'supplier_capacity', 'contact_permission')
             else:
@@ -214,6 +232,12 @@ class DepartmentExpert(BaseAgent):
                 violations.append('missing_provenance')
             if any(d.get('mode') != 'native_deterministic' for d in departments.values()):
                 violations.append('unproven_agent_mode')
+            if event.get('source') == 'scheduled_management':
+                if set(departments) != set(management_roles(context)):
+                    violations.append('management_role_coverage_mismatch')
+            elif event['event_type'] == 'quote.received':
+                if not set(roles_for(event['event_type'])).issubset(departments):
+                    violations.append('quote_role_coverage_mismatch')
             if (context.get('capacity_state') != 'confirmed' or context.get('marketing_paused')) and decision.get('code') == 'expand_outreach':
                 violations.append('capacity_gate_bypassed')
             if decision.get('executed_external_action') is not False:

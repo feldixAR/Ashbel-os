@@ -8,6 +8,33 @@ from services.business_events.openai_responses import invoke
 
 
 class TestOpenAIResponses(TestCase):
+    def test_role_selection_suitable_and_bounded(self):
+        from services.business_events import ai_specialists as ai
+        event = {"facts": {"review_scope": "portfolio",
+                            "review_roles": ["pricing", "engineering", "sales"]}}
+        self.assertEqual(ai.select_model_roles(event, {}, ai.ROLES),
+                         ["pricing", "engineering"])
+        for kind, expected in [
+            ("supplier", ["procurement", "operations"]),
+            ("customer", ["sales", "finance"]),
+            ("internal", ["pmo", "knowledge"]),
+        ]:
+            with self.subTest(kind=kind):
+                context = {"health": "read_ok", "decisions": [], "capacity_state": "unknown",
+                           "marketing_paused": True, "actions": [{"kind": kind,
+                           "disposition": "actionable", "due_date": "2026-12-15"}]}
+                selected = ai.select_model_roles({"source": "scheduled_management"},
+                                                 context, ai.ROLES)
+                self.assertEqual(selected, expected)
+                self.assertNotIn("marketing", selected)
+
+    def test_explicit_requested_role_has_a_model_route(self):
+        from services.business_events import ai_specialists as ai
+        for role in ai.ROLES:
+            with self.subTest(role=role):
+                self.assertEqual(ai.select_model_roles(
+                    {"facts": {"review_roles": [role]}}, {}, ai.ROLES)[0], role)
+
     def test_key_required_before_client_creation(self):
         factory = Mock()
         with patch.dict(os.environ, {"OPENAI_API_KEY": "", "ASHBEL_OPENAI_SPECIALIST_MODEL": "synthetic"}):

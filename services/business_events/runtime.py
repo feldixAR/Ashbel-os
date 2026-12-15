@@ -218,12 +218,15 @@ def process_event(event_id, context=None, clock=None):
                         next_attempt_at=None)
                 return {"id": event_id, "status": "review_required",
                         "reason": "management_source_version_mismatch"}
-        from services.business_events.departments import ROLES, register_department_experts, review_roles, roles_for
+        from services.business_events.departments import (
+            ROLES, register_department_experts, review_roles, roles_for, management_roles)
         register_department_experts()
         trace_id = new_uuid()
         event_scope = event['facts'].get('review_scope')
         selected_roles = roles_for(event['event_type'], event_scope)
-        if (event['event_type'] == 'source.snapshot'
+        if event["source"] == "scheduled_management":
+            selected_roles = management_roles(context)
+        elif (event['event_type'] == 'source.snapshot'
                 and event_scope in {'portfolio', 'deal', 'deal_priorities'}
                 and 'review_roles' in event['facts']):
             selected_roles = review_roles(event_scope, event['facts']['review_roles'])
