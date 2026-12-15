@@ -149,9 +149,12 @@ def test_live_policy_gates_and_real_shared_ceo_entry(app, monkeypatch):
              "trace_id": "fixture-trace", "status": "analyzed", "output": {
                  "departments": {"finance": {}}, "independent_auditor": {"passed": True},
                  "ai_specialists": {"status": "qa_verified_advice_only",
-                 "qa": {"passed": True, "task_id": "fixture-qa"},
+                 "qa": {"passed": True, "task_id": "fixture-qa",
+                        "status": "provider_checked", "provider_response_id": "fixture-qa-response",
+                        "model": "fixture-model", "measured_usage": {"output_tokens": 10}},
                  "specialists": {"finance": {"status": "completed_advice_only", "task_id": "fixture-fin",
-                                              "next_action": "בדיקה פנימית", "model": "fixture-model"}}}}}
+                                              "next_action": "בדיקה פנימית", "model": "fixture-model",
+                                              "provider_response_id": "fixture-fin-response"}}}}}
     monkeypatch.setattr(owner_chat.runtime, "get_event", lambda eid: event)
     r = send(client, csrf, cid, "מה כדאי לבדוק לפני התחייבות?")
     assert r.status_code == 200
@@ -159,6 +162,8 @@ def test_live_policy_gates_and_real_shared_ceo_entry(app, monkeypatch):
     assert evidence["spec_revision"] == "spec-one"
     assert evidence["model_status"] == "specialist_advice_qa_verified"
     assert evidence["runs"][0]["qa_task_id"] == "fixture-qa"
+    assert evidence["runs"][0]["qa_provider_response_id"] == "fixture-qa-response"
+    assert evidence["runs"][0]["specialists"][0]["provider_response_id"] == "fixture-fin-response"
     assert "בדיקה פנימית" in r.json["data"]["message"]
     assert review.call_args.kwargs["source_ref"] == "ashbelos:owner-console"
     policy.return_value = {"health": "read_ok", "revision": "spec-two", "text": "fixture changed"}

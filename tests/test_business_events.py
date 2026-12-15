@@ -853,3 +853,85 @@ def test_scoped_project_deal_priorities_has_persisted_decision_and_audit(monkeyp
     with get_session() as session:
         assert session.query(TaskModel).filter_by(trace_id=receipt["trace_id"]).count() == len(tasks)
     drain.assert_not_called()
+
+
+
+def test_owner_specialist_provider_receipts_and_bounded_latency(monkeypatch):
+    """No real API calls: exercise the Anthropic response path and persisted tasks."""
+    import time
+    from types import SimpleNamespace
+    import importlib
+    routing_module = importlib.import_module("routing.model_router")
+    from services.business_events import ai_specialists as specialists
+    from services.storage.models.base import new_uuid
+
+    monkeypatch.setenv("ASHBEL_SPECIALIST_PROVIDER", "anthropic")
+    monkeypatch.setattr(routing_module, "ANTHROPIC_API_KEY", "isolated-fixture")
+    calls = []
+
+    class Client:
+        def __init__(self, **options):
+            assert options["max_retries"] == 0
+            calls.append(options["timeout"])
+            self.messages = self
+
+        def create(self, **kwargs):
+            if "independent QA" in kwargs["system"]:
+                output, receipt = {"passed": True, "reason": "מקור תקין"}, "fixture-qa-receipt"
+            else:
+                output = {"role": "sales", "assessment": "חסר מידע", "next_action": "בדיקה פנימית",
+                          "missing": ["אישור"], "evidence_refs": ["fixture-range"]}
+                receipt = "fixture-specialist-receipt"
+            return SimpleNamespace(content=[SimpleNamespace(type="text", text=json.dumps(output))],
+                                   id=receipt, model=kwargs["model"],
+                                   usage=SimpleNamespace(input_tokens=10, output_tokens=6))
+
+    monkeypatch.setitem(sys.modules, "anthropic", SimpleNamespace(Anthropic=Client))
+    event = {"id": new_uuid(), "source_ref": "ashbelos:owner-console"}
+    trace_id = new_uuid()
+    deadline = time.monotonic() + 90
+    source = {"source_fingerprint": "fixture", "allowed_refs": ["fixture-range"]}
+    finding = specialists._traced("sales", event, {"owner_model_deadline": deadline}, trace_id, source)
+    assert finding["status"] == "completed_advice_only"
+    assert finding["provider_response_id"] == "fixture-specialist-receipt"
+    assert finding["measured_usage"] == {"input_tokens": 10, "output_tokens": 6}
+    qa = specialists._traced_qa(event, trace_id, source, {"sales": finding}, deadline=deadline)
+    assert qa["passed"] is True and qa["status"] == "provider_checked"
+    assert qa["provider_response_id"] == "fixture-qa-receipt"
+    assert qa["measured_usage"]["output_tokens"] == 6
+    assert calls == [20, 18]
+    with get_session() as s:
+        for receipt in (finding, qa):
+            task = s.get(TaskModel, receipt["task_id"])
+            assert task.status == "done" and task.trace_id == trace_id
+            assert task.output_data["provider_response_id"] == receipt["provider_response_id"]
+    with pytest.raises(TimeoutError, match="owner_model_budget_exhausted"):
+        routing_module.bounded_timeout(20, time.monotonic() + 2)
+    elapsed = specialists._traced("sales", event, {"owner_model_deadline": time.monotonic()},
+                                  trace_id, source)
+    assert elapsed["status"] == "failed" and elapsed["error_code"] == "TimeoutError"
+    assert calls == [20, 18]
+
+
+def test_owner_review_new_delivery_retries_without_repeating_same_delivery():
+    from flask import Flask
+    from api.routes.commands import _business_review
+    source = context()
+    source["governing_spec"] = {"revision": "fixture-revision"}
+    runtime = Mock()
+    runtime.now.return_value = dt.datetime(2026, 12, 15, tzinfo=dt.timezone.utc)
+    runtime.ingest_event.return_value = {"id": "fixture-event", "duplicate": False}
+    runtime.get_event.return_value = {
+        "status": "analyzed", "trace_id": "fixture-trace",
+        "output": {"ceo_decision": {"review_message": "fixture"}, "external_execution": False,
+                   "independent_auditor": {"passed": True}, "source_writeback": {"status": "not_attempted"}}}
+    keys = []
+    with Flask(__name__).app_context():
+        for delivery in ("session-one/turn-a", "session-one/turn-a", "session-two/turn-a"):
+            source["owner_review_delivery_id"] = delivery
+            _, status = _business_review(runtime, "fixture", source, None, "portfolio",
+                                         "ashbelos:owner-console", question="same text")
+            assert status == 200
+            keys.append(runtime.ingest_event.call_args.args[0]["source_event_id"])
+    assert keys[0] == keys[1] and keys[0] != keys[2]
+    assert "session" not in keys[0]

@@ -6,10 +6,16 @@ Advice has no external side effects and is opt-in for verified owner reviews.
 import concurrent.futures
 import datetime as dt
 import json
+import logging
+import time
 import os
 import re
 
 from services.business_events.departments import CONTRACTS
+
+log = logging.getLogger(__name__)
+OWNER_SPECIALIST_TIMEOUT = 20
+OWNER_QA_TIMEOUT = 18
 
 ROLES = ("sales", "engineering", "procurement", "pricing", "operations",
          "finance", "marketing", "strategy", "pmo", "knowledge")
@@ -37,7 +43,8 @@ def _invoke_model(name, system, prompt, max_tokens=360, timeout=7):
                                      use_cache=False, timeout=timeout)
     if not isinstance(result, str) or not result.strip() or result.strip() == FALLBACK_RESPONSE:
         raise RuntimeError("model_unavailable")
-    return result.strip()
+    # str.strip() discards the provider metadata on a str subclass.
+    return result if getattr(result, "provider", None) else result.strip()
 
 
 def _rules_excerpt(text, budget=4000):
@@ -74,7 +81,9 @@ def _payload(event, context):
     work = context.get("actions") or []
     items = ([r for r in work if r.get("subject") == subject][:1]
              if subject else [r for r in work if r.get("disposition") != "completed"][:3])
-    if event.get("source") == "scheduled_management":
+    if event.get("source") == "scheduled_management" or (
+            not subject and event.get("source_ref") == "ashbelos:owner-console"
+            and "decisions" in context and "capacity_state" in context):
         from services.integrations.business_source import context_plan
         items = context_plan(context, limit=3)["priority_items"] or items
     evidence = []
@@ -144,15 +153,23 @@ def _traced(role, event, context, trace_id, source):
         ))
     output = {"status": "failed", "role": role,
               "task_id": tid, "agent_id": agent_id}
+    started = time.monotonic()
     try:
         system = ("You are Asif Aluminum independent specialist for " + role +
                   ". Contract: " + CONTRACTS[role] +
                   ". Evidence-only, no fabricated values or completed actions. "
                   "No contact, spending, changing records or binding quotes. "
                   "Reply strict JSON keys role, assessment, next_action, "
-                  "missing (up to 3 strings), evidence_refs (actual source ranges).")
+                  "missing (up to 3 strings), evidence_refs (copy exact allowed_refs). "
+                  "Use concise Hebrew: assessment and next_action each one short sentence. "
+                  "Do not quote money amounts, URLs or claim that any action occurred.")
+        kwargs = {}
+        if event.get("source_ref") == "ashbelos:owner-console":
+            from routing.model_router import bounded_timeout
+            kwargs["timeout"] = bounded_timeout(
+                OWNER_SPECIALIST_TIMEOUT, context.get("owner_model_deadline"), reserve=OWNER_QA_TIMEOUT)
         answer = _invoke_model("claude_haiku", system,
-                               json.dumps(source, ensure_ascii=False))
+                               json.dumps(source, ensure_ascii=False), **kwargs)
         output.update(_provider_trace(answer, "claude_haiku"))
         output = {**_validated(answer, role, source["allowed_refs"]),
                   "status": "completed_advice_only",
@@ -162,6 +179,10 @@ def _traced(role, event, context, trace_id, source):
         output.update(getattr(exc, "trace", {}))
         output["error_code"] = type(exc).__name__
     finally:
+        # Log only role, outcome, exception class and latency, never prompts or secrets.
+        log.info("owner_ai_specialist role=%s status=%s error=%s elapsed_ms=%d",
+                 role, output["status"], output.get("error_code", "none"),
+                 (time.monotonic() - started) * 1000)
         with get_session() as session:
             task = session.get(TaskModel, tid)
             task.status = "done" if output["status"] == "completed_advice_only" else "failed"
@@ -171,7 +192,7 @@ def _traced(role, event, context, trace_id, source):
     return output
 
 
-def _independent_qa(source, answers):
+def _independent_qa(source, answers, *, timeout=6):
     if not answers:
         return {"passed": False, "reason": "no_verified_specialists"}
     trace = {}
@@ -182,7 +203,7 @@ def _independent_qa(source, answers):
             "money, outward action and missing source. Reply strict JSON with "
             "passed (boolean) and reason (short text). Read-only.",
             json.dumps({"source": source, "specialists": answers}, ensure_ascii=False),
-            max_tokens=190, timeout=6,
+            max_tokens=190, timeout=timeout,
         )
         trace = _provider_trace(raw, "claude_sonnet")
         fence = chr(96) * 3
@@ -198,7 +219,7 @@ def _independent_qa(source, answers):
                 **trace, **getattr(exc, "trace", {})}
 
 
-def _traced_qa(event, trace_id, source, accepted):
+def _traced_qa(event, trace_id, source, accepted, *, deadline=None):
     from services.storage.db import get_session
     from services.storage.models.task import TaskModel
     from services.storage.models.base import new_uuid
@@ -212,7 +233,17 @@ def _traced_qa(event, trace_id, source, accepted):
             input_data={"event_id": event["id"], "source_ref": event["source_ref"],
                         "source_fingerprint": source.get("source_fingerprint")},
         ))
-    qa = _independent_qa(source, accepted)
+    started = time.monotonic()
+    try:
+        if event.get("source_ref") == "ashbelos:owner-console":
+            from routing.model_router import bounded_timeout
+            qa = _independent_qa(source, accepted, timeout=bounded_timeout(OWNER_QA_TIMEOUT, deadline))
+        else:
+            qa = _independent_qa(source, accepted)
+    except TimeoutError:
+        qa = {"passed": False, "reason": "owner_model_budget_exhausted", "status": "unverified"}
+    log.info("owner_ai_qa status=%s passed=%s elapsed_ms=%d",
+             qa.get("status"), qa.get("passed") is True, (time.monotonic() - started) * 1000)
     qa["task_id"] = tid
     qa["agent_id"] = "asif_llm_qa"
     with get_session() as session:
@@ -306,7 +337,9 @@ def run_for_owner_review(event, context, roles, trace_id):
         answers = {r: job.result() for r, job in jobs.items()}
     accepted = {r: value for r, value in answers.items()
                 if value.get("status") == "completed_advice_only"}
-    qa = _traced_qa(event, trace_id, source, accepted)
+    qa = _traced_qa(event, trace_id, source, accepted,
+                    **({"deadline": context.get("owner_model_deadline")}
+                       if event.get("source_ref") == "ashbelos:owner-console" else {}))
     return {"status": "qa_verified_advice_only" if qa["passed"] and len(accepted) == len(selected)
             else "unverified",
             "specialists": answers, "qa": qa,

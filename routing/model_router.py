@@ -22,6 +22,7 @@ Usage:
 """
 
 import logging
+import time
 from typing import Optional
 
 from routing.model_registry import model_for_task, model_for_priority, get_model
@@ -29,6 +30,20 @@ from config.models          import ModelConfig
 from config.settings        import ANTHROPIC_API_KEY
 
 log = logging.getLogger(__name__)
+
+
+class ProviderText(str):
+    """String-compatible response with actual provider receipt metadata."""
+
+
+def bounded_timeout(preferred, deadline=None, *, reserve=0):
+    """Keep synchronous model work within the owner request's time budget."""
+    if deadline is None:
+        return preferred
+    remaining = deadline - time.monotonic() - reserve
+    if remaining < 3:
+        raise TimeoutError("owner_model_budget_exhausted")
+    return min(preferred, remaining)
 
 
 class ModelRouter:
@@ -165,7 +180,18 @@ class ModelRouter:
             system=system_block,
             messages=[{"role": "user", "content": user_prompt}],
         )
-        return response.content[0].text
+        text = ProviderText("".join(block.text for block in response.content
+                                    if isinstance(getattr(block, "text", None), str)))
+        text.actual_model = getattr(response, "model", None) or model.model_id
+        text.provider = "anthropic"
+        text.provider_response_id = getattr(response, "id", None)
+        usage = getattr(response, "usage", None)
+        text.measured_usage = {
+            key: getattr(usage, key) for key in (
+                "input_tokens", "output_tokens", "cache_creation_input_tokens", "cache_read_input_tokens")
+            if type(getattr(usage, key, None)) is int and getattr(usage, key) >= 0
+        }
+        return text
 
 
 # ── Singleton ─────────────────────────────────────────────────────────────────
