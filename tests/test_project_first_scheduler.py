@@ -77,6 +77,32 @@ class TestProjectFirstScheduler(unittest.TestCase):
             self.assertEqual(rs._job_followup(), poll.return_value)
         poll.assert_called_once_with(request_only=True)
 
+    def test_daily_plan_logs_only_bounded_verified_receipt(self):
+        review = Mock(return_value={"status": "review_required", "event_id": "event", "trace_id": "trace",
+            "background_review_verified": True, "qa_passed": True, "lead_review": {"identified_records": 9},
+            "executed_roles": ["sales"], "secret_raw_customer_data": "never-log", "external_execution": False})
+        bus = Mock()
+        modules = {
+            "services.integrations.business_source": module("services.integrations.business_source", enabled=lambda: True, load_business_context=lambda: {}, context_plan=lambda context: {}),
+            "services.business_events.runtime": module("services.business_events.runtime", enabled=lambda: True),
+            "events": module("events"),
+            "events.event_bus": module("events.event_bus", event_bus=bus),
+            "events.event_types": module("events.event_types", SCHEDULER_JOB_RAN="scheduler_job_ran"),
+            "services.integrations.governing_spec": module("services.integrations.governing_spec", load_governing_spec=lambda: {"health": "read_ok", "revision": "v1"}),
+            "scheduler.management_review": module("scheduler.management_review", run_management_review=review),
+        }
+        with patch.dict(sys.modules, modules), patch.object(rs, "_record_last_run"), self.assertLogs(rs.log, level="INFO") as captured:
+            self.assertEqual(rs._job_daily_plan(), review.return_value)
+        joined = "\n".join(captured.output)
+        self.assertIn("daily_management_receipt", joined)
+        self.assertIn("event", joined)
+        self.assertNotIn("never-log", joined)
+        bus.publish.assert_called_once()
+        review.return_value["qa_passed"] = False
+        with patch.dict(sys.modules, modules), patch.object(rs, "_record_last_run"), self.assertLogs(rs.log, level="INFO") as captured:
+            rs._job_daily_plan()
+        self.assertNotIn("daily_management_receipt", "\n".join(captured.output))
+
     def test_daily_plan_denies_legacy_fallback_if_sources_disabled(self):
         legacy = Mock(side_effect=AssertionError("legacy planning forbidden"))
         source = Mock(side_effect=AssertionError("disabled source read forbidden"))
