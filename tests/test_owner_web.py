@@ -128,7 +128,8 @@ def test_lost_response_holds_claim_and_never_replays(app, monkeypatch):
     assert engine.call_count == 1
 
 
-def test_live_policy_gates_and_real_shared_ceo_entry(app, monkeypatch):
+@pytest.mark.parametrize("intent", ["answer", "revision"])
+def test_live_policy_gates_and_real_shared_ceo_entry(app, monkeypatch, intent):
     from services.integrations import governing_spec
     client = app.test_client()
     csrf = login(client)
@@ -141,7 +142,7 @@ def test_live_policy_gates_and_real_shared_ceo_entry(app, monkeypatch):
     policy = Mock(return_value={"health": "read_ok", "revision": "spec-one", "text": "fixture"})
     monkeypatch.setattr(owner_chat, "load_business_context", live)
     monkeypatch.setattr(governing_spec, "load_governing_spec", policy)
-    model = Mock(return_value={"intent": "answer", "answer": "המלצה לדוגמה", "departments": ["finance"]})
+    model = Mock(return_value={"intent": intent, "answer": "המלצה לדוגמה", "departments": ["finance"]})
     monkeypatch.setattr(owner_chat, "_model_answer", model)
     review = Mock(return_value={"intent": "business_review", "event_id": "fixture-event", "message": "review"})
     monkeypatch.setattr(owner_chat, "_review", review)
@@ -170,7 +171,9 @@ def test_live_policy_gates_and_real_shared_ceo_entry(app, monkeypatch):
     assert evidence["runs"][0]["qa_task_id"] == "fixture-qa"
     assert evidence["runs"][0]["qa_provider_response_id"] == "fixture-qa-response"
     assert evidence["runs"][0]["specialists"][0]["provider_response_id"] == "fixture-fin-response"
-    assert "בדיקה פנימית" in r.json["data"]["message"]
+    assert r.json["data"]["message"] == "המלצה לדוגמה"
+    assert evidence["runs"][0]["specialists"][0]["verified_next_action"] == "בדיקה פנימית"
+    assert review.call_args.args[1]["owner_ceo_draft"] == "המלצה לדוגמה"
     assert review.call_args.kwargs["source_ref"] == "ashbelos:owner-console"
     policy.return_value = {"health": "read_ok", "revision": "spec-two", "text": "fixture changed"}
     event["output"]["ai_specialists"]["qa"]["ceo_passed"] = False
