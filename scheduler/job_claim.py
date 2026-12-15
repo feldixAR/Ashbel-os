@@ -49,7 +49,7 @@ def run_scheduled_once(job_id, callback, now=None):
         # Keep "returned" for legacy callbacks; never infer business success.
         if isinstance(result, dict):
             outcome = result.get("status")
-            if outcome in ("blocked", "review_required", "failed", "error", "skipped"):
+            if outcome in ("blocked", "review_required", "failed", "error", "skipped", "internal_verified"):
                 status = "failed" if outcome == "error" else outcome
         return result
     except Exception as exc:

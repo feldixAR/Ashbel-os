@@ -214,7 +214,7 @@ class DepartmentExpert(BaseAgent):
                 violations.append('missing_provenance')
             if any(d.get('mode') != 'native_deterministic' for d in departments.values()):
                 violations.append('unproven_agent_mode')
-            if context.get('capacity_state') != 'confirmed' and decision.get('code') == 'expand_outreach':
+            if (context.get('capacity_state') != 'confirmed' or context.get('marketing_paused')) and decision.get('code') == 'expand_outreach':
                 violations.append('capacity_gate_bypassed')
             if decision.get('executed_external_action') is not False:
                 violations.append('external_execution_not_proven')
@@ -225,8 +225,19 @@ class DepartmentExpert(BaseAgent):
                            or review.get('disposition') != 'hold_commitment'
                            or departments['finance']['financial_truth']['verified_contractor_profit_ils'] is not None):
                 violations.append('unverified_supplier_commitment')
+            if reconciliation := decision.get("management_reconciliation"):
+                from services.integrations.crm_writeback import MANAGEMENT_SUBJECT
+                target = reconciliation.get("work_item")
+                matches = [item for item in context["actions"]
+                           if item["subject"] == MANAGEMENT_SUBJECT and item["kind"] == "internal"
+                           and item["disposition"] != "completed"]
+                if (event["source"] != "scheduled_management" or matches != [target]
+                        or reconciliation.get("lead_review") != context.get("lead_review")
+                        or reconciliation.get("source_version") != context.get("source_version")):
+                    violations.append("management_reconciliation_mismatch")
             if decision.get('review_scope') == 'portfolio':
-                work = [item for item in context['actions'] if item['disposition'] != 'completed']
+                work = [item for item in [*context['actions'], *context.get('lead_followups', [])]
+                        if item['disposition'] != 'completed']
                 expected = {status: sum(item['disposition'] == status for item in work)
                             for status in ('actionable', 'waiting', 'future', 'blocked', 'needs_review')}
                 priorities = decision.get('priority_items') or []

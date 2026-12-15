@@ -5,6 +5,7 @@ data. It is never an owner-origin event and never calls owner-only AI or
 grants write/outbound permission. Analysis/successful QA is not execution.
 """
 from datetime import datetime
+import re
 from zoneinfo import ZoneInfo
 
 
@@ -40,6 +41,7 @@ def run_management_review(context, *, runtime=None):
                 "spec_revision": spec["revision"],
                 "source_version": context["source_version"],
                 "tab_digests": tab_digests,
+                "lead_review": context.get("lead_review"),
                 "review_scope": "portfolio",
                 "review_roles": [],
                 "lead_count": context["lead_count"],
@@ -68,7 +70,20 @@ def run_management_review(context, *, runtime=None):
             or (stored.get("facts") or {}).get("tab_digests") != tab_digests
             or not (output.get("independent_auditor") or {}).get("passed")):
         return {**receipt, "status": "blocked", "reason": "management_evidence_mismatch"}
-    receipt["writeback_status"] = (output.get("source_writeback") or {}).get("status")
+    writeback = output.get("source_writeback") or {}
+    receipt["writeback_status"] = writeback.get("status")
+    if writeback.get("status") == "verified":
+        from services.integrations.crm_writeback import MANAGEMENT_SUBJECT
+        action = (output.get("ceo_decision") or {}).get("management_reconciliation") or {}
+        target = action.get("work_item") or {}
+        match = re.fullmatch(r"'תור עבודה'!A([0-9]+):H\1",
+                             (target.get("evidence") or {}).get("range", ""))
+        if (not match or target.get("subject") != MANAGEMENT_SUBJECT
+                or not action.get("lead_review") or action["lead_review"] != context.get("lead_review")
+                or writeback.get("cell") != f"'תור עבודה'!F{match.group(1)}"):
+            return {**receipt, "status": "blocked", "reason": "writeback_evidence_mismatch"}
+        receipt.update(status="internal_verified", reason="lead_data_reconciliation_verified",
+                       cell=writeback["cell"], business_acceptance=False)
     previous = runtime.previous_management_snapshot(slot)
     old_digests = (previous or {}).get("tab_digests")
     receipt["source_comparison"] = {

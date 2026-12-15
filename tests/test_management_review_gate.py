@@ -73,6 +73,22 @@ class TestManagementReviewGate(unittest.TestCase):
         runtime.process_event.assert_called_once()
         runtime.get_event.assert_called_once_with("event-1")
 
+    def test_verified_internal_write_does_not_claim_business_acceptance(self):
+        runtime = fake_runtime()
+        runtime.get_event.return_value["output"]["source_writeback"] = {
+            "status": "verified", "cell": "'תור עבודה'!F13"}
+        from services.integrations.crm_writeback import MANAGEMENT_SUBJECT
+        ctx = source()
+        ctx["lead_review"] = {"identified_records": 20}
+        runtime.get_event.return_value["output"]["ceo_decision"] = {
+            "management_reconciliation": {
+                "lead_review": ctx["lead_review"],
+                "work_item": {"subject": MANAGEMENT_SUBJECT,
+                              "evidence": {"range": "'תור עבודה'!A13:H13"}}}}
+        result = run_management_review(ctx, runtime=runtime)
+        self.assertEqual(result["status"], "internal_verified")
+        self.assertFalse(result["business_acceptance"])
+
     def test_same_day_uses_same_id_next_day_different_id(self):
         runtime = fake_runtime()
         ctx = source()

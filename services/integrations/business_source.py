@@ -143,6 +143,17 @@ def _pilot_gate(values: list, fingerprint: str) -> dict:
     return {"state": state, "evidence": {"range": PILOT_RANGE, "snapshot_sha256": fingerprint}}
 
 
+def _closed_status(status):
+    return bool(re.match(r"^(הושלם|סגור|בוטל|לא רלוונטי|נגנז)(?:$|[\s—–:.-])",
+                         str(status).strip()))
+
+
+def _waiting_status(status, action):
+    return bool(re.match(r"^(להמתין|המתנה|בהמתנה|ממתין|ממתינים|בהשהיה|בהקפאה|לא לפנות)(?:$|[\s—–:.-])",
+                         str(status).strip())
+                or re.match(r"^(להמתין|המתנה|לא לפנות)(?:$|[\s—–:.-])", str(action).strip()))
+
+
 def _scheduled_lead_followups(leads, work, today, fingerprint):
     """Project dated CRM activities once. The lower queue section is a formula view."""
     # A work item explicitly linked to a lead row for the same date supersedes
@@ -155,13 +166,13 @@ def _scheduled_lead_followups(leads, work, today, fingerprint):
         due = row.get("תאריך פעולה", "")
         subject = row["שם הלקוח"].splitlines()
         action, status = row["פעולה הבאה"], row["סטטוס"]
-        if not due or not subject or status in {"הושלם", "סגור", "בוטל", "לא רלוונטי"}:
+        if not due or not subject or _closed_status(status):
             continue
         date = _due_date(due, today)
         if date and (row["_row"], date) in linked:
             continue
         disposition = "needs_review"
-        if action.startswith("להמתין") or status in {"בהקפאה", "בהשהיה"}:
+        if _waiting_status(status, action):
             disposition = "waiting"
         elif date and date > today:
             disposition = "future"
@@ -172,6 +183,8 @@ def _scheduled_lead_followups(leads, work, today, fingerprint):
                           "owner": "", "status": status, "source_type": "lead_followup",
                           "lead_id": row["מזהה ליד"], "phone": row.get("טלפון", ""), "kind": "customer",
                           "history": row["סיכום ומעקב"], "disposition": disposition,
+                          "contact_permission": row.get("הרשאת פנייה", ""),
+                          "verification_status": row.get("סטטוס אימות מקור", ""),
                           "blocked_reasons": [], "evidence": {
                               "range": f"'לידים'!A{row['_row']}:AE{row['_row']}",
                               "snapshot_sha256": fingerprint}})
@@ -212,11 +225,13 @@ def interpret_snapshot(payload: dict, spreadsheet_id: str, fetched_at: str) -> d
     capacity_confirmed = False
     for row in work:
         status = row["סטטוס מאומת"]
-        completed = status in {"הושלם", "סגור", "בוטל"}
+        completed = (_closed_status(status)
+                     or _closed_status(row["פעולה נדרשת"]))
         kind = _task_kind(row)
         text = " ".join(row[key] for key in WORK_HEADERS[:6])
         evidence = {"range": f"'תור עבודה'!A{row['_row']}:H{row['_row']}",
-                    "source_reference": row["מקור"], "snapshot_sha256": fingerprint}
+                    "source_reference": row["מקור"], "snapshot_sha256": fingerprint,
+                    "note_sha256": hashlib.sha256(row["הקשר ומידע חשוב"].encode()).hexdigest()}
         if not completed and status in {"ספק כשיר", "קיבולת מאומתת", "קיבולת ספק מאומתת"}:
             capacity_confirmed = True
         if not completed and re.search(r"ספק.{0,25}(חסום|לא זמין)|אין יכולת תמחור|לא להעביר.{0,35}(הצעות|תמחור)|תלות בספק יחיד", text):
@@ -234,7 +249,7 @@ def interpret_snapshot(payload: dict, spreadsheet_id: str, fetched_at: str) -> d
         if not completed:
             if due_date and due_date > today:
                 disposition = "future"
-            elif re.search(r"בהשהיה|בהקפאה", status):
+            elif _waiting_status(status, row["פעולה נדרשת"]) or re.search(r"בהשהיה|בהקפאה", status):
                 disposition = "waiting"
             elif pending_spec and not re.search(r"לתאם ביקור|להפנות לאולם|לשלוח.{0,15}לאולם", row["פעולה נדרשת"]):
                 disposition = "waiting"
@@ -259,6 +274,14 @@ def interpret_snapshot(payload: dict, spreadsheet_id: str, fetched_at: str) -> d
                                 "snapshot_sha256": fingerprint}}
                   for row in proposal_rows[:25]]
     capacity_state = "blocked" if capacity_blocked else "confirmed" if capacity_confirmed else "unknown"
+    marketing_paused = any(
+        not _closed_status(row["סטטוס מאומת"]) and re.search(
+            r"שיווק יזום מושהה|להשהות שיווק יזום|שיווק יזום נשאר מושהה",
+            row["פעולה נדרשת"] + " " + row["סטטוס מאומת"])
+        for row in work)
+    if marketing_paused:
+        decisions.append({"code": "marketing_paused", "instruction":
+                          "שיווק יזום מושהה לפי תור העבודה; לא לחדש ללא ראיה עדכנית."})
     if capacity_state == "unknown":
         decisions.append({"code": "supplier_capacity_unknown", "subject": "קיבולת ספקים",
                           "instruction": "לאמת קיבולת ספק לפני הרחבת לידים; היעדר חסימה אינו כשירות.",
@@ -266,8 +289,9 @@ def interpret_snapshot(payload: dict, spreadsheet_id: str, fetched_at: str) -> d
     # Preserve every task, but do not promote a conflicting action for execution.
     for action in actions:
         action["blocked_reasons"] = []
-        if capacity_state != "confirmed" and re.search(r"(הרחב|הרחבת|גיוס|איתור|רכישת).{0,15}לידים|ליד חדש|לידים חדשים|יצירת ביקוש|lead acquisition", action["action"], re.I):
-            action["blocked_reasons"].append(f"supplier_capacity_{capacity_state}")
+        if (capacity_state != "confirmed" or marketing_paused) and re.search(r"(הרחב|הרחבת|גיוס|איתור|רכישת).{0,15}לידים|ליד חדש|לידים חדשים|יצירת ביקוש|lead acquisition", action["action"], re.I):
+            action["blocked_reasons"].append("marketing_paused" if marketing_paused
+                                             else f"supplier_capacity_{capacity_state}")
         if any(d["code"] == "specification_pending" and d["subject"] == action["subject"] for d in decisions) and re.search(r"תמחור|לתמחר", action["action"]):
             action["blocked_reasons"].append("specification_pending")
         if action["blocked_reasons"] and action["disposition"] == "actionable":
@@ -291,6 +315,18 @@ def interpret_snapshot(payload: dict, spreadsheet_id: str, fetched_at: str) -> d
          "range": f"'לידים'!A{row['_row']}:AE{row['_row']}"}
         for row in leads if row["מזהה ליד"] and row["שם הלקוח"]
     ]
+    active_leads = [row for row in leads if row["מזהה ליד"] and row["שם הלקוח"]
+                    and not _closed_status(row["סטטוס"])]
+    lead_review = {
+        "identified_records": len(ids),
+        "active_unclosed_records": len(active_leads),
+        "missing_next_action": sum(not row["פעולה הבאה"] for row in active_leads),
+        "missing_followup_date": sum(not row.get("תאריך פעולה") for row in active_leads),
+        "dated_due_today": sum(_due_date(row.get("תאריך פעולה", ""), today) == today
+                               for row in active_leads),
+        "dated_overdue": sum(bool(date and date < today) for date in
+                             (_due_date(row.get("תאריך פעולה", ""), today) for row in active_leads)),
+    }
     return {"health": "read_ok", "fetched_at": fetched_at,
             "source_updated_at": payload.get("source_updated_at"),
             "source_version": payload.get("source_version"),
@@ -304,7 +340,8 @@ def interpret_snapshot(payload: dict, spreadsheet_id: str, fetched_at: str) -> d
             "proposal_lead_facts_total": len(proposal_rows),
             "proposal_lead_facts_truncated": max(0, len(proposal_rows) - len(lead_facts)),
             "capacity_state": capacity_state,
-            "lead_acquisition_allowed": capacity_state == "confirmed", "decisions": decisions,
+            "lead_acquisition_allowed": capacity_state == "confirmed" and not marketing_paused,
+            "marketing_paused": marketing_paused, "lead_review": lead_review, "decisions": decisions,
             "actions": actions, "pilot_gate": pilot,
             "source_ranges": payload.get("source_ranges") if coverage else (
                 [LEADS_RANGE, WORK_RANGE] + ([PILOT_RANGE] if len(ranges) == 3 else [])),
@@ -341,10 +378,14 @@ def context_plan(context: dict, *, limit: int | None = 10) -> dict:
     decisions = context["decisions"]
     top = next((d["instruction"] for d in decisions if d["code"] in {"supplier_capacity_blocked", "supplier_capacity_unknown"}),
                "לאמת את המשימות הפתוחות במקור לפני ביצוע.")
-    available = [a for a in context["actions"] if a["disposition"] == "actionable" and not a["blocked_reasons"]]
+    available = [a for a in [*context["actions"], *context.get("lead_followups", [])]
+                 if a["disposition"] == "actionable" and not a["blocked_reasons"]]
     available.sort(key=lambda a: (
-        0 if context["capacity_state"] != "confirmed" and a["kind"] == "supplier" else 1,
-        a["due_date"] or "9999-12-31"))
+        0 if a["kind"] == "customer" and a.get("due_date") else
+        1 if context["capacity_state"] != "confirmed" and a["kind"] == "supplier" else 2,
+        a.get("due_date") or "9999-12-31"))
+    if available and available[0]["kind"] == "customer" and available[0].get("due_date"):
+        top = "לבחון תחילה חזרת לקוח מתוארכת לפי ההרשאה והתנאי הרשומים; ללא פנייה אוטומטית."
     return {"business_context": context, "top_action": top,
             "priority_items": available[:limit],
             "recommendations_only": True}

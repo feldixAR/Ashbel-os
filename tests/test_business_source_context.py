@@ -339,3 +339,32 @@ def test_scheduled_review_reads_policy_before_crm_and_blocks_if_unavailable(monk
         result = _job_daily_plan()
     assert result == {"status": "blocked", "reason": "governing_spec_unavailable"}
     load.assert_not_called()
+
+
+def test_dated_customer_followup_precedes_supplier_and_waiting_is_not_promoted():
+    data = fixture()
+    headers = data["valueRanges"][0]["values"][0]
+    # Explicit headers for the two fields referenced below.
+    if "תאריך פעולה" not in headers:
+        headers.append("תאריך פעולה")
+    for name, identifier, status, action in [
+            ("חזרה אמיתית", "due-id", "פתוח", "חזרה מוסכמת"),
+            ("בהמתנה", "wait-id", "בהמתנה", "להמתין"),
+            ("סגור", "closed-id", "לא רלוונטי — סגור", "לא לפנות")]:
+        values = {"שם הלקוח": name, "מזהה ליד": identifier, "סטטוס": status,
+                  "פעולה הבאה": action, "תאריך פעולה": "2026-11-16"}
+        data["valueRanges"][0]["values"].append([values.get(header, "") for header in headers])
+    context = interpret_snapshot(data, "synthetic", "2026-11-16T12:00:00+00:00")
+    priorities = context_plan(context)["priority_items"]
+    assert priorities[0]["subject"] == "חזרה אמיתית"
+    assert not any(item["subject"] in ("בהמתנה", "סגור") for item in priorities)
+
+
+def test_explicit_marketing_pause_overrides_confirmed_capacity():
+    data = fixture()
+    rows = data["valueRanges"][1]["values"]
+    rows[1][3], rows[1][5] = "קיבולת מאומתת", ""
+    rows[3][3] = "שיווק יזום מושהה"
+    context = interpret_snapshot(data, "synthetic", "2026-11-16T12:00:00+00:00")
+    assert context["capacity_state"] == "confirmed"
+    assert not context["lead_acquisition_allowed"]

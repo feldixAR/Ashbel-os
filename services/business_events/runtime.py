@@ -98,7 +98,23 @@ def previous_management_snapshot(slot):
         return {"event_id": row.id, "source_event_id": row.source_event_id,
                 "source_version": facts.get("source_version"),
                 "snapshot_sha256": facts.get("snapshot_sha256"),
-                "tab_digests": facts.get("tab_digests")}
+                "tab_digests": facts.get("tab_digests"),
+                "lead_review": facts.get("lead_review")}
+
+
+def previous_verified_reconciliation(slot):
+    """Bounded lookback for an actual verified internal write, not a report."""
+    with get_session() as s:
+        rows = (s.query(BusinessEventModel)
+                .filter(BusinessEventModel.business_id == tenant(),
+                        BusinessEventModel.source == "scheduled_management",
+                        BusinessEventModel.source_event_id < f"daily-plan:{slot}",
+                        BusinessEventModel.status == "analyzed")
+                .order_by(BusinessEventModel.source_event_id.desc()).limit(45).all())
+        for row in rows:
+            if ((row.output or {}).get("source_writeback") or {}).get("status") == "verified":
+                return (row.facts or {}).get("lead_review")
+        return None
 
 
 def recent_events(limit=30):
@@ -278,6 +294,19 @@ def process_event(event_id, context=None, clock=None):
             decision.update(code='reconcile_provider_status', summary=departments['sales']['summary'],
                             next_action={'event_id': event_id, 'code': 'reconcile_provider_status',
                                          'execution': 'reconcile_persisted_evidence_only'})
+        if event["source"] == "scheduled_management":
+            from services.integrations.crm_writeback import MANAGEMENT_SUBJECT
+            quality = context.get("lead_review")
+            target = [item for item in context["actions"]
+                      if item["subject"] == MANAGEMENT_SUBJECT and item["kind"] == "internal"
+                      and item["disposition"] != "completed"]
+            prior = previous_verified_reconciliation(event["source_event_id"].split(":", 1)[1])
+            if (quality and quality == event["facts"].get("lead_review") and len(target) == 1
+                    and prior != quality):
+                decision["management_reconciliation"] = {
+                    "work_item": target[0], "lead_review": quality,
+                    "source_version": context["source_version"],
+                }
         auditor = _run_role('auditor', event, context, trace_id, {'departments': departments, 'ceo_decision': decision})
         # Genuine specialists are supplementary and can never override native
         # permission/cost QA or mutate the source of truth. Each completed
@@ -355,7 +384,8 @@ def _owner_review(event, context, plan):
         return {"code": "owner_deal_review", "summary": gate, "review_message": "\n".join(lines),
                 "review_scope": "deal", "next_action": {"work_item": item, "execution": "internal_review_only"}}
 
-    items = [a for a in context["actions"] if a["disposition"] != "completed"]
+    items = [a for a in [*context["actions"], *context.get("lead_followups", [])]
+             if a["disposition"] != "completed"]
     counts = {key: sum(a["disposition"] == key for a in items) for key in
               ("actionable", "waiting", "future", "blocked", "needs_review")}
     deals_only = facts.get("review_scope") == "deal_priorities"
@@ -366,7 +396,8 @@ def _owner_review(event, context, plan):
              "גבייה ורווח בפועל טרם אומתו. סכומי הצעה אינם משמשים כגבייה."]
     if deals_only:
         from services.integrations.business_source import context_plan
-        deal_context = {**context, "actions": [item for item in items if item["kind"] == "customer"]}
+        deal_context = {**context, "actions": [item for item in items if item["kind"] == "customer"],
+                        "lead_followups": []}
         plan = context_plan(deal_context)
     priorities = plan["priority_items"][:3]
     lines.extend(f"{i}. {item['subject']} — {item['action']}" for i, item in enumerate(priorities, 1))
