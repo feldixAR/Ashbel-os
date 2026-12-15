@@ -14,12 +14,20 @@ def run_management_review(context, *, runtime=None):
         return {"status": "blocked", "reason": "governing_spec_unavailable"}
     if context.get("health") != "read_ok" or not context.get("snapshot_sha256"):
         return {"status": "blocked", "reason": "business_source_unavailable"}
+    coverage = context.get("source_coverage") or {}
+    if (context.get("source_freshness") != "verified_same_version"
+            or not context.get("source_version")
+            or set(coverage) != {"לידים", "תור עבודה", "לוח בקרה"}
+            or any(not item.get("sha256") or not item.get("range_count")
+                   for item in coverage.values())):
+        return {"status": "blocked", "reason": "full_source_version_unverified"}
     stamp = datetime.fromisoformat(context["fetched_at"].replace("Z", "+00:00"))
     if stamp.tzinfo is None:
         return {"status": "blocked", "reason": "source_timestamp_unverified"}
     slot = stamp.astimezone(ZoneInfo("Asia/Jerusalem")).date().isoformat()
     if runtime is None:
         from services.business_events import runtime
+    tab_digests = {name: value["sha256"] for name, value in coverage.items()}
     try:
         event = runtime.ingest_event({
             "source": "scheduled_management",
@@ -30,6 +38,8 @@ def run_management_review(context, *, runtime=None):
             "facts": {
                 "snapshot_sha256": context["snapshot_sha256"],
                 "spec_revision": spec["revision"],
+                "source_version": context["source_version"],
+                "tab_digests": tab_digests,
                 "review_scope": "portfolio",
                 "review_roles": [],
                 "lead_count": context["lead_count"],
@@ -54,9 +64,20 @@ def run_management_review(context, *, runtime=None):
         return {**receipt, "status": "blocked", "reason": "management_analysis_not_verified"}
     if (not receipt["trace_id"] or output.get("source_fingerprint") != context["snapshot_sha256"]
             or (stored.get("facts") or {}).get("spec_revision") != spec["revision"]
+            or (stored.get("facts") or {}).get("source_version") != context["source_version"]
+            or (stored.get("facts") or {}).get("tab_digests") != tab_digests
             or not (output.get("independent_auditor") or {}).get("passed")):
         return {**receipt, "status": "blocked", "reason": "management_evidence_mismatch"}
     receipt["writeback_status"] = (output.get("source_writeback") or {}).get("status")
+    previous = runtime.previous_management_snapshot(slot)
+    old_digests = (previous or {}).get("tab_digests")
+    receipt["source_comparison"] = {
+        "previous_event_id": (previous or {}).get("event_id"),
+        "state": "compared" if old_digests else "no_verified_baseline",
+        "changed_tabs": ([name for name, digest in tab_digests.items()
+                          if digest != old_digests.get(name)] if old_digests else None),
+        "external_activity": "not_inferred",
+    }
     # source.snapshot is intentionally read-only. A separate, narrowly
     # authorized business action and its readback are required for completion.
     return receipt

@@ -439,7 +439,10 @@ def test_daily_management_review_uses_durable_event_and_no_owner_spoof(monkeypat
     monkeypatch.setenv("ASHBEL_AI_SPECIALISTS_ENABLED", "false")
     source = context()
     source.update(spreadsheet_id="synthetic", fetched_at="2026-12-15T07:30:00+02:00",
-                  governing_spec={"health": "read_ok", "revision": "v1"})
+                  governing_spec={"health": "read_ok", "revision": "v1"},
+                  source_freshness="verified_same_version", source_version="10",
+                  source_coverage={name: {"sha256": "digest", "range_count": 2}
+                                   for name in ("לידים", "תור עבודה", "לוח בקרה")})
     result = run_management_review(source)
     assert result["status"] == "review_required"
     assert result["writeback_status"] == "not_attempted"
@@ -460,6 +463,8 @@ def test_daily_management_review_uses_durable_event_and_no_owner_spoof(monkeypat
     source["fetched_at"] = "2026-12-16T07:30:00+02:00"
     following = run_management_review(source)
     assert following["event_id"] != result["event_id"]
+    assert following["source_comparison"]["previous_event_id"] == result["event_id"]
+    assert following["source_comparison"]["changed_tabs"] == []
 
 
 def test_scheduled_management_event_rejects_stale_policy():

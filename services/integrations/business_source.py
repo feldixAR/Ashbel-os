@@ -15,6 +15,7 @@ from urllib.parse import quote
 from zoneinfo import ZoneInfo
 
 SCOPE = "https://www.googleapis.com/auth/spreadsheets.readonly"
+METADATA_SCOPE = "https://www.googleapis.com/auth/drive.metadata.readonly"
 LEAD_HEADERS = ("שם הלקוח", "מזהה ליד", "סטטוס", "פעולה הבאה", "סיכום ומעקב")
 WORK_HEADERS = ("נושא / לקוח", "פעולה נדרשת", "מועד", "סטטוס מאומת",
                 "אחראי", "הקשר ומידע חשוב", "מקור", "קבוצה אחראית")
@@ -61,33 +62,45 @@ def _now() -> str:
 
 
 def _read_values(spreadsheet_id: str) -> dict:
-    """Only values.batchGet, fixed ranges, readonly OAuth scope and bounded IO."""
+    """Version-bracketed full-grid scan, bounded by range/cell/byte budgets."""
     from google.oauth2.service_account import Credentials
     from google.auth.transport.requests import Request
     import requests
+    from services.integrations.sheet_snapshot import read_plan, assemble_snapshot
 
-    raw = os.environ["ASHBEL_SHEETS_SERVICE_ACCOUNT_JSON"]
-    info = json.loads(raw)
-    # Do not trust credential-supplied endpoints or use domain-wide delegation.
+    info = json.loads(os.environ["ASHBEL_SHEETS_SERVICE_ACCOUNT_JSON"])
     if info.get("type") != "service_account" or info.get("token_uri") != "https://oauth2.googleapis.com/token":
         raise ValueError("invalid_credentials")
-    credentials = Credentials.from_service_account_info(info, scopes=[SCOPE])
+    credentials = Credentials.from_service_account_info(info, scopes=[SCOPE, METADATA_SCOPE])
     auth_request = Request(session=requests.Session())
     credentials.refresh(lambda **kwargs: auth_request(**{**kwargs, "timeout": 15}))
-    url = f"https://sheets.googleapis.com/v4/spreadsheets/{quote(spreadsheet_id, safe='')}/values:batchGet"
-    with requests.get(url, headers={"Authorization": f"Bearer {credentials.token}"},
-                      params=[("ranges", LEADS_RANGE), ("ranges", WORK_RANGE),
-                              ("ranges", PILOT_RANGE),
-                              ("valueRenderOption", "FORMATTED_VALUE")],
-                      timeout=(5, 15), stream=True, allow_redirects=False) as response:
-        response.raise_for_status()
-        chunks, size = [], 0
-        for chunk in response.iter_content(65536):
-            size += len(chunk)
-            if size > 4_000_000:
-                raise ValueError("response_too_large")
-            chunks.append(chunk)
-        return json.loads(b"".join(chunks))
+    identifier = quote(spreadsheet_id, safe="")
+    sheet_url = f"https://sheets.googleapis.com/v4/spreadsheets/{identifier}"
+    drive_url = f"https://www.googleapis.com/drive/v3/files/{identifier}"
+
+    def get(url, params):
+        with requests.get(url, headers={"Authorization": f"Bearer {credentials.token}"},
+                          params=params, timeout=(5, 15), stream=True,
+                          allow_redirects=False) as response:
+            response.raise_for_status()
+            chunks, size = [], 0
+            for chunk in response.iter_content(65536):
+                size += len(chunk)
+                if size > 4_000_000:
+                    raise ValueError("response_too_large")
+                chunks.append(chunk)
+            return json.loads(b"".join(chunks))
+
+    before = get(drive_url, {"fields": "version,modifiedTime"})
+    metadata = get(sheet_url, {"fields": "spreadsheetId,sheets.properties(sheetId,title,gridProperties)"})
+    if metadata.get("spreadsheetId") != spreadsheet_id:
+        raise ValueError("source_spreadsheet_mismatch")
+    _, ranges = read_plan(metadata)
+    params = [("ranges", entry["range"]) for entry in ranges]
+    params.append(("valueRenderOption", "FORMATTED_VALUE"))
+    response = get(sheet_url + "/values:batchGet", params)
+    after = get(drive_url, {"fields": "version,modifiedTime"})
+    return assemble_snapshot(metadata, response.get("valueRanges", []), before, after)
 
 
 def _records(values: list, required: tuple, max_rows: int, max_cols: int,
@@ -174,15 +187,25 @@ def interpret_snapshot(payload: dict, spreadsheet_id: str, fetched_at: str) -> d
     if len(ranges) not in (2, 3):
         raise ValueError("missing_ranges")
     lead_values = ranges[0].get("values", [])
-    if len(lead_values) == 1000 and any(str(v).strip() for v in lead_values[-1]):
-        raise ValueError("lead_range_exhausted")
-    leads = _records(lead_values, LEAD_HEADERS, 1000, 31)
-    work = _records(ranges[1].get("values", []), WORK_HEADERS, 50, 8, WORK_SECTION_END)
+    coverage = payload.get("verified_coverage")
+    if coverage:
+        if set(coverage) != {"לידים", "תור עבודה", "לוח בקרה"}:
+            raise ValueError("source_coverage_incomplete")
+        lead_grid, work_grid = coverage["לידים"], coverage["תור עבודה"]
+        lead_rows, lead_cols = lead_grid["rows"], lead_grid["cols"]
+        work_rows, work_cols = work_grid["rows"], work_grid["cols"]
+    else:
+        lead_rows, lead_cols, work_rows, work_cols = 1000, 31, 50, 8
+        if len(lead_values) == 1000 and any(str(v).strip() for v in lead_values[-1]):
+            raise ValueError("lead_range_exhausted")
+    leads = _records(lead_values, LEAD_HEADERS, lead_rows, lead_cols)
+    work = _records(ranges[1].get("values", []), WORK_HEADERS, work_rows, work_cols, WORK_SECTION_END)
     ids = [row["מזהה ליד"] for row in leads if row["מזהה ליד"]]
     if len(ids) != len(set(ids)):
         raise ValueError("duplicate_lead_ids")
-    fingerprint = hashlib.sha256(json.dumps(ranges, ensure_ascii=False,
-                                          sort_keys=True).encode()).hexdigest()
+    fingerprint = (payload["snapshot_sha256"] if coverage else
+                   hashlib.sha256(json.dumps(ranges, ensure_ascii=False,
+                                             sort_keys=True).encode()).hexdigest())
     pilot = _pilot_gate(ranges[2].get("values", []) if len(ranges) == 3 else [], fingerprint)
     decisions, actions = [], []
     capacity_blocked = False
@@ -268,8 +291,12 @@ def interpret_snapshot(payload: dict, spreadsheet_id: str, fetched_at: str) -> d
          "range": f"'לידים'!A{row['_row']}:AE{row['_row']}"}
         for row in leads if row["מזהה ליד"] and row["שם הלקוח"]
     ]
-    return {"health": "read_ok", "fetched_at": fetched_at, "source_updated_at": None,
-            "source_freshness": "not_verified", "spreadsheet_id": spreadsheet_id,
+    return {"health": "read_ok", "fetched_at": fetched_at,
+            "source_updated_at": payload.get("source_updated_at"),
+            "source_version": payload.get("source_version"),
+            "source_freshness": "verified_same_version" if coverage else "not_verified",
+            "source_coverage": coverage,
+            "spreadsheet_id": spreadsheet_id,
             "snapshot_sha256": fingerprint, "lead_count": len(leads), "work_count": len(work),
             "lead_followups": _scheduled_lead_followups(leads, work, today, fingerprint),
             "prospect_records": prospect_records,
@@ -279,7 +306,8 @@ def interpret_snapshot(payload: dict, spreadsheet_id: str, fetched_at: str) -> d
             "capacity_state": capacity_state,
             "lead_acquisition_allowed": capacity_state == "confirmed", "decisions": decisions,
             "actions": actions, "pilot_gate": pilot,
-            "source_ranges": [LEADS_RANGE, WORK_RANGE] + ([PILOT_RANGE] if len(ranges) == 3 else []),
+            "source_ranges": payload.get("source_ranges") if coverage else (
+                [LEADS_RANGE, WORK_RANGE] + ([PILOT_RANGE] if len(ranges) == 3 else [])),
             "financial_truth": {"collected_commission_ils": None,
                                 "recognition": "requires_collection_evidence"},
             "delivery_truth": "approved_draft_is_not_sent",

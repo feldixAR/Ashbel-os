@@ -8,14 +8,20 @@ def source():
     return {"health": "read_ok", "snapshot_sha256": "fingerprint",
             "spreadsheet_id": "synthetic", "lead_count": 20, "work_count": 3,
             "fetched_at": "2026-12-14T22:00:00+00:00",
-            "governing_spec": {"health": "read_ok", "revision": "v1"}}
+            "governing_spec": {"health": "read_ok", "revision": "v1"},
+            "source_freshness": "verified_same_version", "source_version": "10",
+            "source_coverage": {name: {"sha256": "digest", "range_count": 2}
+                                for name in ("לידים", "תור עבודה", "לוח בקרה")}}
 
 
 def fake_runtime():
     runtime = Mock()
+    runtime.previous_management_snapshot.return_value = None
     runtime.ingest_event.return_value = {"id": "event-1", "duplicate": False}
     runtime.get_event.return_value = {
-        "status": "analyzed", "trace_id": "trace-1", "facts": {"spec_revision": "v1"},
+        "status": "analyzed", "trace_id": "trace-1", "facts": {
+            "spec_revision": "v1", "source_version": "10",
+            "tab_digests": {name: "digest" for name in ("לידים", "תור עבודה", "לוח בקרה")}},
         "output": {"source_fingerprint": "fingerprint",
                    "independent_auditor": {"passed": True},
                    "source_writeback": {"status": "not_attempted"}},
@@ -37,6 +43,23 @@ class TestManagementReviewGate(unittest.TestCase):
         ctx["health"] = "unavailable"
         self.assertEqual(run_management_review(ctx, runtime=runtime)["status"], "blocked")
         runtime.ingest_event.assert_not_called()
+
+    def test_partial_source_blocks_before_event(self):
+        runtime = fake_runtime()
+        ctx = source()
+        del ctx["source_coverage"]["לוח בקרה"]
+        self.assertEqual(run_management_review(ctx, runtime=runtime)["reason"],
+                         "full_source_version_unverified")
+        runtime.ingest_event.assert_not_called()
+
+    def test_comparison_uses_previous_persisted_source(self):
+        runtime = fake_runtime()
+        runtime.previous_management_snapshot.return_value = {
+            "event_id": "prior", "tab_digests": {"לידים": "old",
+                "תור עבודה": "digest", "לוח בקרה": "digest"}}
+        result = run_management_review(source(), runtime=runtime)
+        self.assertEqual(result["source_comparison"]["changed_tabs"], ["לידים"])
+        self.assertEqual(result["source_comparison"]["external_activity"], "not_inferred")
 
     def test_analysis_is_not_completion(self):
         runtime = fake_runtime()

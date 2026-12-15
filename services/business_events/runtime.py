@@ -84,6 +84,23 @@ def get_event(event_id):
         return _serialize(row) if row else None
 
 
+def previous_management_snapshot(slot):
+    """Read the prior persisted source receipt, never extrapolate from chat."""
+    with get_session() as s:
+        row = (s.query(BusinessEventModel)
+               .filter(BusinessEventModel.business_id == tenant(),
+                       BusinessEventModel.source == "scheduled_management",
+                       BusinessEventModel.source_event_id < f"daily-plan:{slot}")
+               .order_by(BusinessEventModel.source_event_id.desc()).first())
+        if row is None:
+            return None
+        facts = row.facts or {}
+        return {"event_id": row.id, "source_event_id": row.source_event_id,
+                "source_version": facts.get("source_version"),
+                "snapshot_sha256": facts.get("snapshot_sha256"),
+                "tab_digests": facts.get("tab_digests")}
+
+
 def recent_events(limit=30):
     with get_session() as s:
         rows = s.query(BusinessEventModel).filter_by(business_id=tenant()).order_by(BusinessEventModel.created_at.desc()).limit(min(max(limit, 1), 100)).all()
@@ -174,7 +191,12 @@ def process_event(event_id, context=None, clock=None):
                     or spec.get("health") != "read_ok"
                     or not spec.get("revision")
                     or facts.get("spec_revision") != spec["revision"]
-                    or facts.get("snapshot_sha256") != context["snapshot_sha256"]):
+                    or facts.get("snapshot_sha256") != context["snapshot_sha256"]
+                    or context.get("source_freshness") != "verified_same_version"
+                    or facts.get("source_version") != context.get("source_version")
+                    or facts.get("tab_digests") != {
+                        name: value.get("sha256")
+                        for name, value in (context.get("source_coverage") or {}).items()}):
                 _finish(event_id, token, status="review_required",
                         last_error_code="management_source_version_mismatch",
                         next_attempt_at=None)
@@ -367,6 +389,7 @@ def process_pending(limit=20, context=None):
         ).values(status='dead_letter', lease_token=None, lease_until=None, last_error_code='lease_exhausted'))
         rows = s.query(BusinessEventModel.id).filter(
             BusinessEventModel.business_id == tenant(),
+            BusinessEventModel.source != "scheduled_management",
             or_(BusinessEventModel.status.in_(['pending', 'retry', 'blocked']),
                 and_(BusinessEventModel.status == 'processing', BusinessEventModel.lease_until < stamp)),
             or_(BusinessEventModel.next_attempt_at.is_(None), BusinessEventModel.next_attempt_at <= stamp),
