@@ -40,11 +40,18 @@ def _locate(rows, subject):
 
 
 def _append_once(read_rows, replace, sheet_id, subject, expected_range, marker, summary,
-                 expected_note_sha256=None):
-    original = _locate(read_rows(), subject)
+                 expected_note_sha256=None, expected_project_request=None):
+    rows = read_rows()
+    original = _locate(rows, subject)
     if original is None:
         return _blocked('work_item_or_note_not_unique')
     row, old = original
+    if expected_project_request:
+        action = rows[row - 1][1]
+        request_lines = [line.strip() for line in str(action).splitlines()
+                         if "[ashbel-project-review:" in line.lower()]
+        if request_lines != [f"[ashbel-project-review:{expected_project_request}]"]:
+            return _blocked("project_request_changed")
     cell = f"'תור עבודה'!F{row}"
     line = f'{marker} {summary}'
     if old.count(marker) == 1 and line in old.splitlines():
@@ -138,6 +145,23 @@ def write_review_note(event, context, decision):
                    f"{quality['dated_due_today']} מתוארכים להיום, {quality['dated_overdue']} בעבר. "
                    f"גרסת CRM {context['source_version']}. "
                    "חסר אינו אפס; לא הוסקה פעילות חיצונית ולא שונה מועד.")
+        request_id = (event.get("facts") or {}).get("project_request_id")
+        if request_id:
+            if (reconciliation.get("project_request_id") != request_id
+                    or not re.fullmatch(r"[0-9a-f]{32}", request_id)
+                    or not re.fullmatch(r"[0-9a-f-]{32,36}", str(reconciliation.get("trace_id", "")))):
+                return _blocked("invalid_project_review_receipt")
+            roles = reconciliation.get("executed_roles")
+            if not isinstance(roles, list) or not roles or any(
+                    not isinstance(role, str) or not re.fullmatch(r"[a-z_]+", role) for role in roles):
+                return _blocked("invalid_project_review_roles")
+            summary += (f" בקשת פרויקט {request_id}; trace {reconciliation['trace_id']}; "
+                        f"מחלקות דטרמיניסטיות: {', '.join(roles)}; "
+                        "מבקר דטרמיניסטי עבר. "
+                        + ("מודל מומחים ו־QA נפרד תועדו כייעוץ מאומת בלבד."
+                           if reconciliation.get("ai_specialists_status") == "qa_verified_advice_only"
+                           else "אין הוכחת הפעלת מודל.")
+                        + " אין פעולה חיצונית.")
     if review := decision.get('supplier_review'):
         manufacturing, market = review['manufacturing'], review['market']
         installation_low, installation_high = review['installation']
@@ -212,7 +236,9 @@ def write_review_note(event, context, decision):
         receipt = _append_once(read_rows, replace, int(sheet_id), item['subject'],
                                item.get('evidence', {}).get('range'), marker, summary,
                                expected_note_sha256=(item.get('evidence', {}).get('note_sha256')
-                                                     if management else None))
+                                                     if management else None),
+                               expected_project_request=((event.get("facts") or {}).get("project_request_id")
+                                                         if management else None))
         # Calendar is a separate verified side effect of an already verified CRM
         # change. Never report it as synchronized when the provider is unconnected.
         if receipt['status'] == 'verified' and not management:
