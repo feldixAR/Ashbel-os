@@ -193,7 +193,8 @@ def test_live_policy_gates_and_real_shared_ceo_entry(app, monkeypatch, intent):
     second = send(client, csrf, cid, "ואם המחיר לא סופי?").json["data"]
     assert second["evidence"]["spec_revision"] == "spec-two"
     assert second["evidence"]["ceo_draft_status"] == "not_verified"
-    assert "המלצה לדוגמה" not in second["message"] and "תוצאה מאומתת מהמקור" in second["message"]
+    assert "המלצה לדוגמה" not in second["message"] and "תוצאה מאומתת מהמקור" not in second["message"]
+    assert "לא ניתן לאמת תשובה מלאה לבקשה הנוכחית" in second["message"]
     policy.return_value = {"health": "unavailable"}
     assert send(client, csrf, cid, "מה השתנה?").status_code == 503
     expected_calls = 4 if intent == "investigate" else 2
@@ -280,3 +281,97 @@ def test_selected_supplier_records_unabridged_and_bounded(monkeypatch):
     assert specialist.call_count == 2 and qa.call_count == 1
     event["facts"]["owner_defer_models"] = True
     assert ai.run_for_owner_review(event, context, ["procurement"], "trace")["status"] == "deferred_to_final_review"
+
+
+@pytest.mark.parametrize("assessment,index,expected", [
+    ("ייצור בלבד 65,351 ₪", 1, None),
+    ("ייצור ₪65351", 1, None),
+    ("בדיקת מחיר התקנה", 1, None),
+    ("ייצור 65,351 ₪, התקנה טרם אומתה", 1, None),
+    ("מקור 65,351 ₪ ועוד 65,351 ₪", 1, None),
+    ("ייצור 65,351 ₪", 2, "unverified_currency_claim"),
+    ("ייצור 70,000 ₪", 1, "unverified_currency_claim"),
+    ("ייצור 65,350 ₪", 1, "unverified_currency_claim"),
+    ("ייצור 65,351.50 ₪", 1, "unverified_currency_claim"),
+    ("ייצור 65,351,000 ₪", 1, "unverified_currency_claim"),
+    ("ייצור 351 ₪", 1, "unverified_currency_claim"),
+    ("ייצור -65,351 ₪", 1, "unverified_currency_claim"),
+    ("ייצור ₪-65,351", 1, "unverified_currency_claim"),
+    ("ייצור - 65,351 ₪", 1, "unverified_currency_claim"),
+    ("ייצור −65,351 ₪", 1, "unverified_currency_claim"),
+    ("ייצור ₪ ללא מחיר", 1, "unverified_currency_claim"),
+    ("ייצור 65,351 ₪ ועוד ₪", 1, "unverified_currency_claim"),
+    ("שלחתי הצעת ייצור 65,351 ₪", 1, "unsupported_outbound_claim"),
+    ("גביתי 65,351 ₪", 1, "unsupported_outbound_claim"),
+    ("חתמנו על 65,351 ₪", 1, "unsupported_outbound_claim"),
+    ("התחייבנו לייצור", 1, "unsupported_outbound_claim"),
+    ("HTTPS://example.test", 1, "unsupported_outbound_claim"),
+    ("ייצור 65,351 ₪", 3, "invalid_evidence_index"),
+])
+def test_source_bound_specialist_currency_and_outbound_gate(assessment, index, expected):
+    import json
+    from services.business_events.ai_specialists import _validated
+
+    records = [
+        {"ref": "S14", "action": "הצעת ייצור 65,351 ₪ לפני מע״מ", "status": "אין מחיר התקנה"},
+        {"ref": "S16", "action": "כתובת אחרת 70,000 ₪", "status": "אומדן"},
+    ]
+    raw = json.dumps({"assessment": assessment, "next_action": "בדיקה פנימית",
+                      "missing": [], "evidence_index": index}, ensure_ascii=False)
+    if expected:
+        with pytest.raises(ValueError, match=expected):
+            _validated(raw, "pricing", ["S14", "S16"], indexed=True, currency_evidence=records)
+    else:
+        result = _validated(raw, "pricing", ["S14", "S16"], indexed=True, currency_evidence=records)
+        assert result["assessment"] == assessment
+        assert result["external_execution"] is False
+        assert result["evidence_refs"] == ["S14"]
+
+
+def test_specialist_without_full_record_retains_currency_prohibition():
+    import json
+    from services.business_events.ai_specialists import _validated
+    raw = json.dumps({"assessment": "65,351 ₪", "next_action": "בדיקה",
+                      "missing": [], "evidence_index": 1}, ensure_ascii=False)
+    with pytest.raises(ValueError, match="unsupported_outbound_or_money_claim"):
+        _validated(raw, "pricing", ["S14"], indexed=True)
+
+
+@pytest.mark.parametrize("receipt", [None, "עדכון פנימי מאומת ברשומה שנבחרה"])
+def test_failed_final_qa_preserves_only_scoped_receipt(app, monkeypatch, receipt):
+    import hashlib
+    digest = hashlib.sha256("טיוטה שלא אומתה".encode()).hexdigest()
+    def event(eid):
+        good = eid == "other"
+        return {"source": "fixture", "source_ref": "ashbelos:owner-console",
+                "facts": {"spec_revision": "r", "review_roles": ["pricing"],
+                          "owner_review_refs": ["S14"], "ceo_draft_sha256": digest},
+                "output": {"source_fingerprint": "snapshot",
+                           "ceo_decision": {"review_message": "לקוח אחר 0501234567"},
+                           "independent_auditor": {"passed": True},
+                           "ai_specialists": {
+                               "status": "qa_verified_advice_only" if good else "unverified",
+                               "coverage": {"reviewed_refs": ["S14"], "selected_roles": ["pricing"],
+                                            "record_scope": "whole_selected_work_records_contact_redacted",
+                                            "record_digest": "digest"},
+                               "qa": {"passed": good, "status": "provider_checked", "task_id": "qa-"+eid,
+                                      "provider_response_id": "qa-response-"+eid, "ceo_passed": good,
+                                      "ceo_draft_sha256": digest},
+                               "specialists": {"pricing": {"status": "completed_advice_only" if good else "failed",
+                                                           "task_id": "specialist-"+eid,
+                                                           "provider_response_id": "provider-"+eid,
+                                                           "next_action": "פעולה ישנה לא קשורה"}}}}}
+    monkeypatch.setattr(owner_chat.runtime, "get_event", event)
+    with app.app_context():
+        response, status = ok({"message": "טיוטה שלא אומתה", "owner_model_prose": True,
+                               "event_ids": ["other", "final"], "draft_review_event_id": "final",
+                               "verified_tool_receipts": [receipt] if receipt else []})
+        response, status = owner_chat._web_evidence(response, status, "fixture", {
+            "snapshot_sha256": "snapshot", "governing_spec": {"revision": "r"}})
+        data = response.get_json()["data"]
+        assert data["evidence"]["ceo_draft_status"] == "not_verified"
+        assert "טיוטה שלא אומתה" not in data["message"]
+        assert "לקוח אחר" not in data["message"] and "0501234567" not in data["message"]
+        assert "פעולה ישנה לא קשורה" not in data["message"]
+        if receipt:
+            assert receipt in data["message"]
