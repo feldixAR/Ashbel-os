@@ -91,17 +91,8 @@ def enabled():
 
 def _invoke_model(name, system, prompt, max_tokens=360, timeout=7, *, structured=False, draft_review=False):
     provider = os.getenv("ASHBEL_SPECIALIST_PROVIDER", "anthropic").strip().lower()
-    if provider == "openai":
-        from services.business_events.openai_responses import invoke
-        return invoke(name, system, prompt, max_tokens=max_tokens, timeout=timeout)
-    if provider != "anthropic":
+    if provider not in {"anthropic", "openai"}:
         raise ValueError("unsupported_specialist_provider")
-    from routing.model_registry import get_model
-    from routing.model_router import model_router
-    from routing.fallback_policy import FALLBACK_RESPONSE
-    model = get_model(name)
-    if model is None:
-        raise RuntimeError("model_not_registered")
     options = {}
     if structured:
         # Reuse the provider-neutral, static result contracts. Never embed
@@ -116,8 +107,18 @@ def _invoke_model(name, system, prompt, max_tokens=360, timeout=7, *, structured
             }
         else:
             options["output_schema"] = QA_SCHEMA if name == "claude_sonnet" else OWNER_SPECIALIST_SCHEMA
-    result = model_router.call_model(model, system, prompt, max_tokens,
-                                     use_cache=False, timeout=timeout, **options)
+    from routing.fallback_policy import FALLBACK_RESPONSE
+    if provider == "openai":
+        from services.business_events.openai_responses import invoke
+        result = invoke(name, system, prompt, max_tokens=max_tokens, timeout=timeout, **options)
+    else:
+        from routing.model_registry import get_model
+        from routing.model_router import model_router
+        model = get_model(name)
+        if model is None:
+            raise RuntimeError("model_not_registered")
+        result = model_router.call_model(model, system, prompt, max_tokens,
+                                         use_cache=False, timeout=timeout, **options)
     if getattr(result, "stop_reason", None) in {"max_tokens", "refusal"}:
         raise IncompleteProviderOutput(_provider_trace(result, name))
     if not isinstance(result, str) or not result.strip() or result.strip() == FALLBACK_RESPONSE:
@@ -258,7 +259,7 @@ def _traced(role, event, context, trace_id, source):
     started = time.monotonic()
     try:
         web = event.get("source_ref") == "ashbelos:owner-console"
-        indexed = web and os.getenv("ASHBEL_SPECIALIST_PROVIDER", "anthropic").strip().lower() == "anthropic"
+        indexed = web
         contract = (
             "Return assessment, next_action, missing, evidence_index. "
             "Choose exactly one index actually listed in items (not a range, not a guessed index). "

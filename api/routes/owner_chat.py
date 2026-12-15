@@ -569,10 +569,12 @@ def _respond_context(message, state, source, context, source_ref):
             # Read-only fallback uses the existing priority function, never the
             # business-event dispatcher (which can invoke model specialists).
             query = _topic_words(message)
-            if query in {"מה עושים עכשיו", "מה עושים", "מה צריך לעשות עכשיו",
+            continuing_tasks = (state.get("last_queue") == "tasks" and
+                                query in {"המשך", "תמשיך", "מה ההמשך", "תראה לי עוד", "הצג עוד"})
+            if continuing_tasks or query in {"מה עושים עכשיו", "מה עושים", "מה צריך לעשות עכשיו",
                          "מה סדר העדיפויות", "הצג משימות", "מה המשימות שלי",
                          "מה הפעולות הבאות", "מה לקדם היום", "מה עושים היום"}:
-                detail, seen = _task_page(context, state, "tasks")
+                detail, seen = _task_page(context, state, "more" if continuing_tasks else "tasks")
                 detail = _URL.sub("[קישור הוסר]", _PRIVATE.sub("[פרטי קשר הוסרו]", detail))
                 return _receipt({"intent": "owner_source_tasks_only",
                                  "source_read_only": True, "task_seen": sorted(seen),
