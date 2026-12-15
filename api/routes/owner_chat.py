@@ -44,7 +44,6 @@ _PLAN_FIELDS = {
     "subject": {"type": ["string", "null"]},
     "areas": _STRING_LIST, "contact_ids": _STRING_LIST, "departments": _STRING_LIST,
     "only_previous": {"type": "boolean"}, "fact": {"type": "string"},
-    "evidence_refs": _STRING_LIST,
     "openings": {"type": "array", "items": _OPENING_SCHEMA}, "scenario": _SCENARIO_SCHEMA,
 }
 _OWNER_PLAN_SCHEMA = _object_schema({
@@ -323,7 +322,7 @@ def _model_answer(message, state, context, candidates, item, *, tool_results=Non
         "ל־update החזר fact שהוא ציטוט רציף ומדויק של עובדה מדווחת בהודעה הנוכחית. "
         "החזר JSON בלבד: intent, subject (מחרוזת או null), areas (רשימת מחרוזות), contact_ids (מזהי הרשומות שנבחרו), only_previous, steps, fact, openings, scenario, answer. "
         "שדות נדרשים שאינם רלוונטיים: subject=null, areas=[], departments=[], steps=[], answer=\"\". השמט scenario אם אין כל הנתונים. "
-        "מלא answer רק עבור answer, research, draft או revision, עד 1000 תווים, או 1800 אם ביקש להרחיב. בכל תשובה חופשית ציין evidence_refs: עד שלוש שורות row מדויקות מתוך crm שעליהן נשענות העובדות; אם אין ראיה מספקת, ציין חוסר ולא מסקנה. בחר procurement לבדיקת ספק ולא sales כברירת מחדל."
+        "מלא answer רק עבור answer, research, draft או revision, עד 1000 תווים, או 1800 אם ביקש להרחיב. בתשובה חופשית בלבד השתמש בשדה areas (שאינו משמש למיקום במסלול זה) לעד שלוש שורות row מדויקות מתוך crm שעליהן נשענות העובדות; אם אין ראיה מספקת, ציין חוסר ולא מסקנה. בחר procurement לבדיקת ספק ולא sales כברירת מחדל."
     )
     user_prompt = _PRIVATE.sub("[פרטי קשר הוסרו]", prompt)
     deadline = context.get("owner_model_deadline")
@@ -380,7 +379,7 @@ def _model_answer(message, state, context, candidates, item, *, tool_results=Non
             answer = result.get("answer")
             if (intent in _RESPONSE_TOOLS and isinstance(answer, str) and 1 <= len(answer.strip()) <= 2100
                     and all(url.rstrip(".,;)") in links for url in _URL.findall(answer))):
-                return {"intent": intent, "subject": subject, "evidence_refs": result.get("evidence_refs"), **({"departments": [r for r in result["departments"] if r in ROLES[:-1]][:4]} if isinstance(result.get("departments"), list) else {}), "answer": re.sub(r"\*\*([^*\n]+)\*\*", r"\1", answer.strip())}
+                return {"intent": intent, "subject": subject, "evidence_refs": result.get("areas"), **({"departments": [r for r in result["departments"] if r in ROLES[:-1]][:4]} if isinstance(result.get("departments"), list) else {}), "answer": re.sub(r"\*\*([^*\n]+)\*\*", r"\1", answer.strip())}
             log.warning("Owner conversation model returned an invalid response: %s", model_key)
         except Exception as exc:
             log.warning("Owner conversation model unavailable: %s %s", model_key, type(exc).__name__)
