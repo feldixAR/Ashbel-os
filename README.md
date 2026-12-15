@@ -8,7 +8,8 @@ Autonomous Business Operating System for אשבל אלומיניום (Ashbal Alu
 
 | Doc | Purpose |
 |-----|---------|
-| [`CLAUDE.md`](CLAUDE.md) | Agent context — architecture, governance adapter, session log |
+| [`AGENTS.md`](AGENTS.md) | Shared coding-agent entry point and verification gate |
+| [`CLAUDE.md`](CLAUDE.md) | Claude adapter to the shared instructions |
 | [`docs/ashbelos-governance.md`](docs/ashbelos-governance.md) | **Governance source of truth** — product layers, sensitive flow, Wave One, fallback |
 | [`docs/ashbelos-token-efficiency-policy.md`](docs/ashbelos-token-efficiency-policy.md) | **Token policy source of truth** |
 | [`docs/AGENT.md`](docs/AGENT.md) | Agent contracts — registration, routing, local-first |
@@ -23,14 +24,15 @@ Autonomous Business Operating System for אשבל אלומיניום (Ashbal Alu
 
 - Python 3.11, Flask + Gunicorn
 - PostgreSQL (Railway add-on)
-- Deployed on Railway — auto-deploy from `master`
+- Deployed on Railway — verify the active source branch before release
 
 ## Quick Start
 
 ```bash
-cp .env.example .env  # fill in values
-PYTHONPATH=. venv/Scripts/pytest tests/ -q  # must be green
-git push origin master  # Railway auto-deploys
+python -m pip install -r requirements.txt
+python scripts/verify.py quick tests/test_verify_runner.py  # choose affected tests
+python scripts/verify.py full --junitxml=test-results.xml  # clean test checkout
+# Existing CI runs full regression + PostgreSQL integration; verify before release.
 ```
 
 ## Health Check

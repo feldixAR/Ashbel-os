@@ -5,9 +5,11 @@ on:
     branches:
       - qa/company-foundation
       - feat/durable-business-events
+      - qa/verification-efficiency
   pull_request:
     branches:
       - master
+      - fix/telegram-owner-chat
       - qa/company-foundation
   workflow_dispatch:
 
@@ -41,7 +43,7 @@ jobs:
       - name: Install dependencies
         run: python -m pip install -r requirements.txt
       - name: Full isolated regression suite
-        run: python -m pytest -q --junitxml=test-results.xml
+        run: python scripts/verify.py full --junitxml=test-results.xml
       - name: Repeat concurrent claim checks after contention fix
         run: |
           for attempt in 1 2 3; do
