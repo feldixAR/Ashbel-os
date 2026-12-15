@@ -238,6 +238,22 @@ def test_scheduler_does_not_publish_when_management_gate_blocks(monkeypatch):
     publish.assert_not_called()
 
 
+def test_scheduler_blocks_before_crm_if_live_policy_unavailable(monkeypatch):
+    monkeypatch.setenv("ASHBEL_SOURCE_CONTEXT_ENABLED", "true")
+    monkeypatch.setenv("ASHBEL_BUSINESS_EVENTS_ENABLED", "true")
+    from scheduler.revenue_scheduler import _job_daily_plan
+    with patch("services.integrations.business_source.load_business_context", side_effect=AssertionError("unverified policy")) as read, \
+         patch("services.integrations.governing_spec.load_governing_spec", return_value={"health": "unavailable"}) as policy, \
+         patch("scheduler.management_review.run_management_review") as review, \
+         patch("events.event_bus.event_bus.publish") as publish, \
+         patch("scheduler.revenue_scheduler._record_last_run"):
+        assert _job_daily_plan() == {"status": "blocked", "reason": "governing_spec_unavailable"}
+    policy.assert_called_once_with()
+    read.assert_not_called()
+    review.assert_not_called()
+    publish.assert_not_called()
+
+
 def test_supplier_remediation_is_not_customer_spec_and_ranks_first():
     data = fixture()
     rows = data["valueRanges"][1]["values"]
