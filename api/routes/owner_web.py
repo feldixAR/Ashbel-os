@@ -232,6 +232,7 @@ def send_message(identifier):
             # Context derives only from server responses. Fresh live CRM/spec
             # remain authoritative; transient user text is never business data.
             update_context = state["context"]
+            update_context["last_intent"] = data.get("intent")
             if data.get("intent") != "business_conversation_fallback":
                 if "subject" in data:
                     update_context["subject"] = data["subject"]
@@ -249,6 +250,7 @@ def send_message(identifier):
         else:
             # An explicit engine error is a recorded outcome, not a success.
             # Source failures are safe to retry with a new request after recovery.
+            state["context"]["last_intent"] = None
             receipt = {"hash": digest, "status": status, "error": result.get("error") or "הפעולה לא אומתה."}
             if status == 422:
                 recent = state["context"].get("turns", [])[-5:]

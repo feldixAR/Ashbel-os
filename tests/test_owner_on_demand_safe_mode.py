@@ -67,7 +67,8 @@ def test_source_queue_continuation_requires_existing_tasks_context():
             patch.object(owner_chat, "_task_page", return_value=("עמוד שני", {"a", "b"})) as page, \
             patch.object(owner_chat, "_review") as review, \
             patch.object(owner_chat, "_execute_plan") as execute:
-        state = {"last_queue": "tasks", "task_seen": ["a"], "task_offset": 1}
+        state = {"last_intent": "owner_source_tasks_only", "last_queue": "tasks",
+                 "task_seen": ["a"], "task_offset": 1}
         response, status = owner_chat._respond_context(
             "תמשיך", state, "fixture", {}, "ashbelos:owner-console")
         assert status == 200
@@ -78,6 +79,10 @@ def test_source_queue_continuation_requires_existing_tasks_context():
         page.reset_mock()
         response, status = owner_chat._respond_context(
             "תמשיך", {}, "fixture", {}, "ashbelos:owner-console")
+        assert status == 503
+        response, status = owner_chat._respond_context(
+            "תמשיך", {**state, "last_intent": "owner_source_status_only"},
+            "fixture", {}, "ashbelos:owner-console")
         assert status == 503
         page.assert_not_called()
         review.assert_not_called()
