@@ -636,3 +636,101 @@ def test_existing_poll_consumes_explicit_project_review_once_with_persisted_role
     assert len(writes) == 1
     with get_session() as session:
         assert session.query(TaskModel).filter_by(trace_id=outcome["trace_id"]).count() == len(tasks)
+
+
+def test_scheduled_poll_blocks_without_live_policy_before_crm_read(monkeypatch):
+    from unittest.mock import Mock
+    from services.integrations import business_source, governing_spec
+    read = Mock(side_effect=AssertionError("CRM must not be read without policy"))
+    enqueue = Mock()
+    drain = Mock()
+    monkeypatch.setattr(governing_spec, "load_governing_spec", lambda: {"health": "unavailable"})
+    monkeypatch.setattr(business_source, "load_business_context", read)
+    monkeypatch.setattr(rt, "enqueue_source_snapshot", enqueue)
+    monkeypatch.setattr(rt, "process_pending", drain)
+    assert rt.poll_source_and_process() == {
+        "status": "blocked", "reason": "governing_spec_unavailable", "results": []}
+    read.assert_not_called()
+    enqueue.assert_not_called()
+    drain.assert_not_called()
+
+
+@pytest.mark.parametrize("patch", [
+    {"source_freshness": "unverified"},
+    {"source_version": ""},
+    {"source_coverage": {"לידים": {"sha256": "digest", "range_count": 1}}},
+    {"health": "unavailable"},
+])
+def test_scheduled_poll_blocks_unverified_source(monkeypatch, patch):
+    from unittest.mock import Mock
+    from services.integrations import business_source, governing_spec
+    source = context()
+    source.update(source_freshness="verified_same_version", source_version="10",
+                  source_coverage={name: {"sha256": "digest", "range_count": 2}
+                                   for name in ("לידים", "תור עבודה", "לוח בקרה")})
+    source.update(patch)
+    monkeypatch.setattr(governing_spec, "load_governing_spec",
+                        lambda: {"health": "read_ok", "revision": "v1"})
+    monkeypatch.setattr(business_source, "load_business_context", lambda: source)
+    enqueue = Mock()
+    drain = Mock()
+    monkeypatch.setattr(rt, "enqueue_source_snapshot", enqueue)
+    monkeypatch.setattr(rt, "process_pending", drain)
+    result = rt.poll_source_and_process()
+    assert result["status"] == "blocked"
+    assert result["reason"] == "business_source_unverified"
+    enqueue.assert_not_called()
+    drain.assert_not_called()
+
+
+def test_scheduled_poll_reads_live_policy_then_complete_source_once(monkeypatch):
+    from unittest.mock import Mock
+    from services.integrations import business_source, governing_spec
+    source = context()
+    source.update(source_freshness="verified_same_version", source_version="10",
+                  source_coverage={name: {"sha256": "digest", "range_count": 2}
+                                   for name in ("לידים", "תור עבודה", "לוח בקרה")})
+    order = []
+    def policy():
+        order.append("policy")
+        return {"health": "read_ok", "revision": "v1"}
+    def crm():
+        order.append("crm")
+        return source
+    monkeypatch.setattr(governing_spec, "load_governing_spec", policy)
+    monkeypatch.setattr(business_source, "load_business_context", crm)
+    enqueue = Mock()
+    drain = Mock(return_value=[])
+    monkeypatch.setattr(rt, "enqueue_source_snapshot", enqueue)
+    monkeypatch.setattr(rt, "process_pending", drain)
+    assert rt.poll_source_and_process() == {"source_health": "read_ok", "results": []}
+    assert order == ["policy", "crm"]
+    enqueue.assert_called_once_with(source)
+    drain.assert_called_once_with(context=source)
+
+
+def test_scheduled_poll_stops_if_source_unverified_after_review(monkeypatch):
+    from unittest.mock import Mock
+    from scheduler import management_review
+    from services.integrations import business_source, governing_spec
+    source = context()
+    source.update(source_freshness="verified_same_version", source_version="10",
+                  source_coverage={name: {"sha256": "digest", "range_count": 2}
+                                   for name in ("לידים", "תור עבודה", "לוח בקרה")})
+    monkeypatch.setattr(governing_spec, "load_governing_spec",
+                        lambda: {"health": "read_ok", "revision": "v1"})
+    monkeypatch.setattr(business_source, "load_business_context",
+                        Mock(side_effect=[source, {"health": "unavailable"}]))
+    monkeypatch.setattr(management_review, "project_request_id", lambda ctx: "a" * 32)
+    monkeypatch.setattr(management_review, "run_management_review",
+                        Mock(return_value={"status": "internal_verified"}))
+    enqueue = Mock()
+    drain = Mock()
+    monkeypatch.setattr(rt, "enqueue_source_snapshot", enqueue)
+    monkeypatch.setattr(rt, "process_pending", drain)
+    result = rt.poll_source_and_process()
+    assert result["reason"] == "business_source_unverified_after_review"
+    assert result["project_review"]["status"] == "internal_verified"
+    enqueue.assert_not_called()
+    drain.assert_not_called()
+
