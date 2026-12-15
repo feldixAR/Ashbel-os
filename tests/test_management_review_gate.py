@@ -73,6 +73,27 @@ class TestManagementReviewGate(unittest.TestCase):
         runtime.process_event.assert_called_once()
         runtime.get_event.assert_called_once_with("event-1")
 
+    def test_daily_plan_exposes_bounded_independent_review_receipt(self):
+        runtime = fake_runtime()
+        record = runtime.get_event.return_value
+        counts = {key: 1 for key in ("identified_records", "active_unclosed_records",
+            "missing_next_action", "missing_followup_date", "dated_due_today", "dated_overdue")}
+        record["facts"].update(snapshot_sha256="fingerprint", lead_review=counts)
+        record["output"].update(departments={"sales": {}, "finance": {}}, external_execution=False,
+            ceo_decision={"code": "prioritize", "priority_items": [{"evidence": {"range": "'תור עבודה'!A5:H5"},
+                "kind": "customer", "disposition": "actionable", "customer_name": "private"}]})
+        result = run_management_review(source(), runtime=runtime)
+        self.assertTrue(result["background_review_verified"])
+        self.assertTrue(result["qa_passed"])
+        self.assertEqual(result["executed_roles"], ["finance", "sales"])
+        self.assertEqual(result["lead_review"], counts)
+        self.assertNotIn("customer_name", str(result))
+        self.assertEqual(result["status"], "review_required")
+        self.assertEqual(result["writeback_status"], "not_attempted")
+        record["output"]["external_execution"] = True
+        unsafe = run_management_review(source(), runtime=runtime)
+        self.assertNotIn("background_review_verified", unsafe)
+
     def test_verified_internal_write_does_not_claim_business_acceptance(self):
         runtime = fake_runtime()
         runtime.get_event.return_value["output"]["source_writeback"] = {
