@@ -9,7 +9,31 @@ import re
 from zoneinfo import ZoneInfo
 
 
-def run_management_review(context, *, runtime=None):
+PROJECT_SUBJECT = "הפעלת החברה הרב־סוכנית — ביצוע ובקרת תוצאה"
+PROJECT_REQUEST = re.compile(r"\[ashbel-project-review:([0-9a-f]{32})\]")
+
+
+def project_request_id(context):
+    """Only one exact typed request on the existing internal management row.
+
+    The existing Google Sheets ACL is the trust boundary. Sheet text is never
+    executed as instructions; customer rows, arbitrary payloads and multiple
+    requests are not accepted. No write or model permission is granted here.
+    """
+    items = [a for a in context.get("actions", [])
+             if a.get("subject") == PROJECT_SUBJECT]
+    if len(items) != 1 or items[0].get("kind") != "internal" or items[0].get("disposition") == "completed":
+        return None
+    lines = str(items[0].get("action", "")).splitlines()
+    candidates = [line.strip() for line in lines if "[ashbel-project-review:" in line.lower()]
+    if not candidates:
+        return None
+    if len(candidates) != 1 or not PROJECT_REQUEST.fullmatch(candidates[0]):
+        raise ValueError("project_request_invalid_or_ambiguous")
+    return PROJECT_REQUEST.fullmatch(candidates[0]).group(1)
+
+
+def run_management_review(context, *, runtime=None, project_request=None):
     spec = context.get("governing_spec") or {}
     if spec.get("health") != "read_ok" or not spec.get("revision"):
         return {"status": "blocked", "reason": "governing_spec_unavailable"}
@@ -28,11 +52,46 @@ def run_management_review(context, *, runtime=None):
     slot = stamp.astimezone(ZoneInfo("Asia/Jerusalem")).date().isoformat()
     if runtime is None:
         from services.business_events import runtime
+    if project_request is not None:
+        try:
+            valid = project_request_id(context) == project_request
+        except ValueError:
+            valid = False
+        if not valid or not re.fullmatch(r"[0-9a-f]{32}", project_request):
+            return {"status": "blocked", "reason": "project_request_not_verified"}
+    source_event_id = f"project-review:{project_request}" if project_request else f"daily-plan:{slot}"
+    if project_request:
+        prior = runtime.get_source_event("scheduled_management", source_event_id)
+        if prior:
+            # A new source snapshot after a completed request is not permission
+            # to execute the same request again. Expose the persisted receipt.
+            recovery_attempted = False
+            prior_facts = prior.get("facts") or {}
+            if (prior.get("status") in {"pending", "retry", "blocked", "processing"}
+                    and prior_facts.get("snapshot_sha256") == context["snapshot_sha256"]
+                    and prior_facts.get("source_version") == context["source_version"]
+                    and prior_facts.get("spec_revision") == spec["revision"]
+                    and prior_facts.get("project_request_id") == project_request):
+                # The existing event lease and retry bound decide whether it
+                # can resume. Never create a replacement event on retry.
+                recovery_attempted = True
+                runtime.process_event(prior["id"], context=context)
+                recovered = runtime.get_event(prior["id"])
+                if recovered is None or recovered.get("id") != prior["id"]:
+                    return {"status": "blocked", "reason": "project_request_readback_missing",
+                            "event_id": prior["id"], "project_request_id": project_request}
+                prior = recovered
+            prior_output = prior.get("output") or {}
+            return {"status": "recovery_checked" if recovery_attempted else "already_recorded",
+                    "event_id": prior["id"],
+                    "event_status": prior.get("status"), "trace_id": prior.get("trace_id"),
+                    "writeback_status": (prior_output.get("source_writeback") or {}).get("status"),
+                    "project_request_id": project_request, "business_acceptance": False}
     tab_digests = {name: value["sha256"] for name, value in coverage.items()}
     try:
         event = runtime.ingest_event({
             "source": "scheduled_management",
-            "source_event_id": f"daily-plan:{slot}",
+            "source_event_id": source_event_id,
             "source_ref": context["spreadsheet_id"],
             "event_type": "source.snapshot",
             "occurred_at": context["fetched_at"],
@@ -47,17 +106,19 @@ def run_management_review(context, *, runtime=None):
                 "review_roles": [],
                 "lead_count": context["lead_count"],
                 "work_count": context["work_count"],
+                **({"project_request_id": project_request} if project_request else {}),
             },
         })
     except ValueError:
         # Same day with different source content: never overwrite the first
         # receipt or silently relabel it as the current source.
-        return {"status": "blocked", "reason": "daily_event_conflict", "slot": slot}
+        return {"status": "blocked", "reason": "project_request_conflict" if project_request else "daily_event_conflict", "slot": slot}
     event_id = event["id"]
     runtime.process_event(event_id, context=context)
     stored = runtime.get_event(event_id)
     receipt = {"status": "review_required", "reason": "business_execution_not_verified",
-               "event_id": event_id, "slot": slot, "duplicate": event["duplicate"]}
+               "event_id": event_id, "slot": slot, "duplicate": event["duplicate"],
+               **({"project_request_id": project_request} if project_request else {})}
     if not stored:
         return {**receipt, "status": "blocked", "reason": "event_readback_missing"}
     receipt["trace_id"] = stored.get("trace_id")
@@ -69,10 +130,14 @@ def run_management_review(context, *, runtime=None):
             or (stored.get("facts") or {}).get("spec_revision") != spec["revision"]
             or (stored.get("facts") or {}).get("source_version") != context["source_version"]
             or (stored.get("facts") or {}).get("tab_digests") != tab_digests
+            or (project_request is not None and (stored.get("facts") or {}).get("project_request_id") != project_request)
             or not (output.get("independent_auditor") or {}).get("passed")):
         return {**receipt, "status": "blocked", "reason": "management_evidence_mismatch"}
     writeback = output.get("source_writeback") or {}
     receipt["writeback_status"] = writeback.get("status")
+    if project_request:
+        receipt["execution_mode"] = output.get("mode")
+        receipt["model_specialists_status"] = (output.get("ai_specialists") or {}).get("status")
     if writeback.get("status") == "verified":
         from services.integrations.crm_writeback import MANAGEMENT_SUBJECT
         action = (output.get("ceo_decision") or {}).get("management_reconciliation") or {}
@@ -81,6 +146,7 @@ def run_management_review(context, *, runtime=None):
                              (target.get("evidence") or {}).get("range", ""))
         if (not match or target.get("subject") != MANAGEMENT_SUBJECT
                 or not action.get("lead_review") or action["lead_review"] != context.get("lead_review")
+                or (project_request and action.get("project_request_id") != project_request)
                 or writeback.get("cell") != f"'תור עבודה'!F{match.group(1)}"):
             return {**receipt, "status": "blocked", "reason": "writeback_evidence_mismatch"}
         receipt.update(status="internal_verified", reason="lead_data_reconciliation_verified",
