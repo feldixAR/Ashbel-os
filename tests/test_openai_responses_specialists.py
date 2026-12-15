@@ -66,6 +66,34 @@ class TestOpenAIResponses(TestCase):
         self.assertEqual(answer.actual_model, "actual-model")
         self.assertEqual(answer.measured_usage["total_tokens"], 25)
 
+    def test_owner_schema_reaches_openai_transport(self):
+        from services.business_events import ai_specialists as ai
+        from services.business_events.openai_responses import QA_SCHEMA
+        with patch.dict(os.environ, {"ASHBEL_SPECIALIST_PROVIDER": "openai"}), \
+                patch("services.business_events.openai_responses.invoke", return_value="{}") as transport:
+            ai._invoke_model("claude_sonnet", "system", "{}", structured=True, draft_review=True)
+            schema = transport.call_args.kwargs["output_schema"]
+            self.assertEqual(set(schema["required"]), set(QA_SCHEMA["required"]) | {"ceo_passed", "ceo_reason"})
+            self.assertFalse(schema["additionalProperties"])
+            ai._invoke_model("claude_haiku", "system", "{}", structured=True)
+            self.assertEqual(transport.call_args.kwargs["output_schema"], ai.OWNER_SPECIALIST_SCHEMA)
+            self.assertIn("evidence_index", ai.OWNER_SPECIALIST_SCHEMA["required"])
+
+    def test_explicit_schema_is_not_replaced_by_default(self):
+        factory = Mock()
+        client = Mock()
+        factory.return_value.__enter__ = Mock(return_value=client)
+        factory.return_value.__exit__ = Mock(return_value=False)
+        client.responses.create.return_value = SimpleNamespace(
+            status="completed", output_text="{}", model="synthetic", id="test", usage=None)
+        from services.business_events.ai_specialists import OWNER_SPECIALIST_SCHEMA
+        with patch.dict(os.environ, {"OPENAI_API_KEY": "synthetic",
+                                    "ASHBEL_OPENAI_SPECIALIST_MODEL": "synthetic"}):
+            invoke("claude_haiku", "system", "{}", max_tokens=100, timeout=5,
+                   client_factory=factory, output_schema=OWNER_SPECIALIST_SCHEMA)
+        self.assertEqual(client.responses.create.call_args.kwargs["text"]["format"]["schema"],
+                         OWNER_SPECIALIST_SCHEMA)
+
     def test_background_provider_disabled_by_default(self):
         from services.business_events import ai_specialists as ai
         with patch.dict(os.environ, {"ASHBEL_AI_SPECIALISTS_ENABLED": "true",

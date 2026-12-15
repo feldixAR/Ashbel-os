@@ -50,7 +50,7 @@ def _metadata(response):
     return values
 
 
-def invoke(role, system, prompt, *, max_tokens, timeout, client_factory=None):
+def invoke(role, system, prompt, *, max_tokens, timeout, client_factory=None, output_schema=None):
     # Existing role aliases are retained for the legacy provider; OpenAI model
     # identifiers must be configured explicitly, never guessed or silently changed.
     is_qa = role == "claude_sonnet"
@@ -65,7 +65,7 @@ def invoke(role, system, prompt, *, max_tokens, timeout, client_factory=None):
         # The existing API-key adapter is not a ChatGPT plan transport.
         # Owner authorization excludes separately billed API usage.
         raise ProviderAccessBlocked("openai_plan_access_pending")
-    schema = QA_SCHEMA if is_qa else SPECIALIST_SCHEMA
+    schema = output_schema if output_schema is not None else (QA_SCHEMA if is_qa else SPECIALIST_SCHEMA)
     with client_factory(api_key=key, max_retries=0, timeout=timeout) as client:
         response = client.responses.create(
             model=model, instructions=system, input=prompt, store=False,
