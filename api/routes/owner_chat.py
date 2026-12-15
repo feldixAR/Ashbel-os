@@ -6,6 +6,7 @@ import json
 import logging
 import os
 import re
+import time
 from zoneinfo import ZoneInfo
 
 from api.middleware import _error, ok
@@ -196,7 +197,7 @@ def _recent_changes(context, source, subject):
 
 def _model_answer(message, state, context, candidates, item, *, tool_results=None):
     from routing.model_registry import get_model
-    from routing.model_router import model_router
+    from routing.model_router import model_router, bounded_timeout
 
     links = set()
     evidence = []
@@ -287,10 +288,14 @@ def _model_answer(message, state, context, candidates, item, *, tool_results=Non
         "מלא answer רק עבור answer, research, draft או revision, עד 1000 תווים, או 1800 אם ביקש להרחיב."
     )
     user_prompt = _PRIVATE.sub("[פרטי קשר הוסרו]", prompt)
-    for model_key, timeout in (("claude_sonnet", 18), ("claude_haiku", 12)):
+    deadline = context.get("owner_model_deadline")
+    choices = (("claude_sonnet", 24), ("claude_haiku", 15)) if deadline is not None else (
+        ("claude_sonnet", 18), ("claude_haiku", 12))
+    for model_key, timeout in choices:
         try:
             payload = model_router.call_model(get_model(model_key), system, user_prompt, 900,
-                                              use_cache=bool(live_rules), timeout=timeout)
+                                              use_cache=bool(live_rules),
+                                              timeout=bounded_timeout(timeout, deadline))
             payload = payload.strip().removeprefix("```json").removesuffix("```").strip()
             result = json.loads(payload)
             intent = result.get("intent")
@@ -361,6 +366,9 @@ def _refresh_owner_context(previous):
         return None
     if previous.get("governing_spec"):
         fresh = {**fresh, "governing_spec": previous["governing_spec"]}
+    for key in ("owner_model_deadline", "owner_review_delivery_id"):
+        if key in previous:
+            fresh[key] = previous[key]
     return fresh
 
 
@@ -377,6 +385,7 @@ def respond(text, state, *, source_ref=SOURCE_REF):
     if source_ref not in {SOURCE_REF, "ashbelos:owner-console"}:
         return _error("מקור פנייה לא מורשה.", 403)
     web = source_ref == "ashbelos:owner-console"
+    deadline = time.monotonic() + 95 if web else None
     message = " ".join(text.split())
     if len(message) > 1800 or "[ashbel-event:" in message.lower():
         return _error("אפשר לשלוח עד 1,800 תווים בהודעה.", 400)
@@ -399,6 +408,11 @@ def respond(text, state, *, source_ref=SOURCE_REF):
         # Empty or incompatible policy is a blocker, never old chat memory.
         if not (context.get("governing_spec") or {}).get("revision"):
             return _error("גרסת האפיון המחייב לא אומתה.", 503)
+        # Internal only: leave headroom for source reads, event persistence and
+        # the 120-second web worker. Every explicit owner message gets its own
+        # read-only review receipt; a transport replay retains the same ID.
+        context = {**context, "owner_model_deadline": deadline,
+                   "owner_review_delivery_id": state.get("delivery_id")}
         response, status = _respond_context(message, state, source, context, source_ref)
         return _web_evidence(response, status, source, context)
     return _respond_context(message, state, source, context, source_ref)
@@ -701,12 +715,18 @@ def _web_evidence(response, status, source, context):
                "model_status": ai.get("status", "not_run"),
                "model_qa": ai_qa.get("passed") is True,
                "qa_task_id": ai_qa.get("task_id"),
+               "qa_provider_response_id": ai_qa.get("provider_response_id"),
+               "qa_model": ai_qa.get("model"),
+               "qa_usage": ai_qa.get("measured_usage"),
+               "qa_status": ai_qa.get("status"),
                "specialists": []}
         for role, finding in (ai.get("specialists") or {}).items():
             run["specialists"].append({"role": role, "status": finding.get("status"),
                                        "task_id": finding.get("task_id"),
                                        "model": finding.get("model"),
-                                       "provider_response_id": finding.get("provider_response_id")})
+                                       "provider_response_id": finding.get("provider_response_id"),
+                                       "measured_usage": finding.get("measured_usage"),
+                                       "error_code": finding.get("error_code")})
             if (ai.get("status") == "qa_verified_advice_only" and ai_qa.get("passed") is True
                     and finding.get("status") == "completed_advice_only"):
                 advice.append(f"{role}: {finding.get('next_action', '')}")
