@@ -6,8 +6,8 @@ Routing priority:
     2. learning override  (from MemoryStore — set by learning engine)
     3. task_type mapping  (from config/models.py)
 
-All actual API calls go through _call_anthropic().
-Fallback chain is executed by fallback_policy.execute().
+Live legacy model transport is disabled pending approved OpenAI plan access.
+Fallback chain stops on provider access denial.
 
 Usage:
     from routing.model_router import model_router
@@ -27,7 +27,7 @@ from typing import Optional
 
 from routing.model_registry import model_for_task, model_for_priority, get_model
 from config.models          import ModelConfig
-from config.settings        import ANTHROPIC_API_KEY
+from routing.provider_access import ProviderAccessBlocked
 
 log = logging.getLogger(__name__)
 
@@ -76,8 +76,10 @@ class ModelRouter:
             task_type=task_type,
         )
 
-        # Record cost
-        self._record_cost(model, user_prompt, result)
+        # Failed or unverified transport has no measurable provider receipt.
+        from routing.fallback_policy import FALLBACK_RESPONSE
+        if result != FALLBACK_RESPONSE:
+            self._record_cost(model, user_prompt, result)
 
         return result
 
@@ -157,47 +159,9 @@ class ModelRouter:
         Raises on failure — caller (fallback_policy) handles exceptions.
         use_cache=True adds cache_control to system prompt (prompt caching).
         """
-        if not ANTHROPIC_API_KEY:
-            raise RuntimeError("ANTHROPIC_API_KEY not set")
-
-        import anthropic
-        options = {"timeout": timeout, "max_retries": 0} if timeout is not None else {}
-        client = anthropic.Anthropic(api_key=ANTHROPIC_API_KEY, **options)
-
-        if use_cache:
-            system_block = [
-                {
-                    "type": "text",
-                    "text": system_prompt,
-                    "cache_control": {"type": "ephemeral"},
-                }
-            ]
-        else:
-            system_block = system_prompt
-
-        format_options = ({"output_config": {"format": {"type": "json_schema",
-                                                       "schema": output_schema}}}
-                          if output_schema is not None else {})
-        response = client.messages.create(
-            model=model.model_id,
-            max_tokens=max_tokens,
-            system=system_block,
-            messages=[{"role": "user", "content": user_prompt}],
-            **format_options,
-        )
-        text = ProviderText("".join(block.text for block in response.content
-                                    if isinstance(getattr(block, "text", None), str)))
-        text.actual_model = getattr(response, "model", None) or model.model_id
-        text.provider = "anthropic"
-        text.provider_response_id = getattr(response, "id", None)
-        text.stop_reason = getattr(response, "stop_reason", None)
-        usage = getattr(response, "usage", None)
-        text.measured_usage = {
-            key: getattr(usage, key) for key in (
-                "input_tokens", "output_tokens", "cache_creation_input_tokens", "cache_read_input_tokens")
-            if type(getattr(usage, key, None)) is int and getattr(usage, key) >= 0
-        }
-        return text
+        # No subscription entitlement or approved server transport is configured.
+        # Do not use the legacy Anthropic credential, even as fallback.
+        raise ProviderAccessBlocked("openai_plan_access_pending")
 
 
 # ── Singleton ─────────────────────────────────────────────────────────────────

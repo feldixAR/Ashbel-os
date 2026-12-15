@@ -857,38 +857,38 @@ def test_scoped_project_deal_priorities_has_persisted_decision_and_audit(monkeyp
 
 
 def test_owner_specialist_provider_receipts_and_bounded_latency(monkeypatch):
-    """No real API calls: exercise the Anthropic response path and persisted tasks."""
+    """Exercise provider-neutral receipts, schema and persisted QA without an SDK."""
     import time
-    from types import SimpleNamespace
     import importlib
     routing_module = importlib.import_module("routing.model_router")
     from services.business_events import ai_specialists as specialists
     from services.storage.models.base import new_uuid
 
+    # The historical alias routes through the tested call boundary; the actual
+    # live legacy transport is denied separately by the access regression.
     monkeypatch.setenv("ASHBEL_SPECIALIST_PROVIDER", "anthropic")
-    monkeypatch.setattr(routing_module, "ANTHROPIC_API_KEY", "isolated-fixture")
     calls = []
     formats = []
 
-    class Client:
-        def __init__(self, **options):
-            assert options["max_retries"] == 0
-            calls.append(options["timeout"])
-            self.messages = self
+    def fake_receipt(model, system, prompt, max_tokens, **options):
+        calls.append(options["timeout"])
+        formats.append((max_tokens, {"type": "json_schema",
+                                     "schema": options["output_schema"]}))
+        if "independent QA" in system:
+            output, receipt = {"passed": True, "reason": "מקור תקין"}, "fixture-qa-receipt"
+        else:
+            output = {"assessment": "חסר מידע", "next_action": "בדיקה פנימית",
+                      "missing": ["אישור"], "evidence_index": 1}
+            receipt = "fixture-specialist-receipt"
+        answer = routing_module.ProviderText(json.dumps(output))
+        answer.actual_model = model.model_id
+        answer.provider = "fixture"
+        answer.provider_response_id = receipt
+        answer.stop_reason = "end_turn"
+        answer.measured_usage = {"input_tokens": 10, "output_tokens": 6}
+        return answer
 
-        def create(self, **kwargs):
-            formats.append((kwargs["max_tokens"], kwargs["output_config"]["format"]))
-            if "independent QA" in kwargs["system"]:
-                output, receipt = {"passed": True, "reason": "מקור תקין"}, "fixture-qa-receipt"
-            else:
-                output = {"assessment": "חסר מידע", "next_action": "בדיקה פנימית",
-                          "missing": ["אישור"], "evidence_index": 1}
-                receipt = "fixture-specialist-receipt"
-            return SimpleNamespace(content=[SimpleNamespace(type="text", text=json.dumps(output))],
-                                   id=receipt, model=kwargs["model"], stop_reason="end_turn",
-                                   usage=SimpleNamespace(input_tokens=10, output_tokens=6))
-
-    monkeypatch.setitem(sys.modules, "anthropic", SimpleNamespace(Anthropic=Client))
+    monkeypatch.setattr(routing_module.model_router, "call_model", fake_receipt)
     event = {"id": new_uuid(), "source_ref": "ashbelos:owner-console"}
     trace_id = new_uuid()
     deadline = time.monotonic() + 90

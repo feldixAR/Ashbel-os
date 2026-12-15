@@ -230,6 +230,9 @@ def _recent_changes(context, source, subject):
 
 def _model_error_category(exc):
     """Classify an SDK rejection without logging provider messages or input."""
+    from routing.provider_access import ProviderAccessBlocked
+    if isinstance(exc, ProviderAccessBlocked):
+        return "provider_access_blocked"
     if type(exc).__name__ != "BadRequestError":
         return "provider_error"
     body = getattr(exc, "body", None)
@@ -403,7 +406,7 @@ def _model_answer(message, state, context, candidates, item, *, tool_results=Non
             log.warning("Owner conversation model unavailable: %s %s category=%s system_chars=%d prompt_chars=%d",
                         model_key, type(exc).__name__, category, len(system), len(user_prompt))
             if (type(exc).__name__ in {"AuthenticationError", "PermissionDeniedError"}
-                    or category == "provider_credit_or_billing"):
+                    or category in {"provider_credit_or_billing", "provider_access_blocked"}):
                 break
     return None
 
@@ -563,6 +566,19 @@ def _respond_context(message, state, source, context, source_ref):
     plan = _model_answer(message, state, context, candidates, item)
     if not plan:
         if source_ref == "ashbelos:owner-console":
+            # Read-only fallback uses the existing priority function, never the
+            # business-event dispatcher (which can invoke model specialists).
+            query = _topic_words(message)
+            if query in {"מה עושים עכשיו", "מה עושים", "מה צריך לעשות עכשיו",
+                         "מה סדר העדיפויות", "הצג משימות", "מה המשימות שלי",
+                         "מה הפעולות הבאות", "מה לקדם היום", "מה עושים היום"}:
+                detail, seen = _task_page(context, state, "tasks")
+                detail = _URL.sub("[קישור הוסר]", _PRIVATE.sub("[פרטי קשר הוסרו]", detail))
+                return _receipt({"intent": "owner_source_tasks_only",
+                                 "source_read_only": True, "task_seen": sorted(seen),
+                                 "task_offset": len(seen), "last_queue": "tasks"},
+                                "מנוע ה-AI טרם מחובר בהרשאה. תור העבודה החי לפי כללי התעדוף הקיימים (קריאה בלבד, לא ייעוץ מומחים):\n\n"
+                                + detail)
             scoped = _explicit_source_status(message, items)
             if scoped:
                 return _receipt({"intent": "owner_source_status_only",

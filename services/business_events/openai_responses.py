@@ -5,6 +5,7 @@ requires existing feature gates, explicit provider selection, model IDs and
 a separately configured API key. Tests inject a fake client, never bill.
 """
 import os
+from routing.provider_access import ProviderAccessBlocked
 
 SPECIALIST_SCHEMA = {
     "type": "object",
@@ -61,8 +62,9 @@ def invoke(role, system, prompt, *, max_tokens, timeout, client_factory=None):
     if not 1 <= max_tokens <= 800 or len(prompt) > 24000 or len(system) > 4000:
         raise ValueError("openai_request_budget_exceeded")
     if client_factory is None:
-        from openai import OpenAI
-        client_factory = OpenAI
+        # The existing API-key adapter is not a ChatGPT plan transport.
+        # Owner authorization excludes separately billed API usage.
+        raise ProviderAccessBlocked("openai_plan_access_pending")
     schema = QA_SCHEMA if is_qa else SPECIALIST_SCHEMA
     with client_factory(api_key=key, max_retries=0, timeout=timeout) as client:
         response = client.responses.create(
