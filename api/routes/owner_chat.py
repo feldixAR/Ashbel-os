@@ -719,6 +719,8 @@ def _web_evidence(response, status, source, context):
                "qa_model": ai_qa.get("model"),
                "qa_usage": ai_qa.get("measured_usage"),
                "qa_status": ai_qa.get("status"),
+               "qa_stop_reason": ai_qa.get("stop_reason"),
+               "qa_reason": ai_qa.get("reason"),
                "specialists": []}
         for role, finding in (ai.get("specialists") or {}).items():
             run["specialists"].append({"role": role, "status": finding.get("status"),
@@ -726,7 +728,8 @@ def _web_evidence(response, status, source, context):
                                        "model": finding.get("model"),
                                        "provider_response_id": finding.get("provider_response_id"),
                                        "measured_usage": finding.get("measured_usage"),
-                                       "error_code": finding.get("error_code")})
+                                       "error_code": finding.get("error_code"),
+                                       "stop_reason": finding.get("stop_reason")})
             if (ai.get("status") == "qa_verified_advice_only" and ai_qa.get("passed") is True
                     and finding.get("status") == "completed_advice_only"):
                 advice.append(f"{role}: {finding.get('next_action', '')}")

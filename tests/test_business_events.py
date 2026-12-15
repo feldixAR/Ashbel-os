@@ -868,6 +868,7 @@ def test_owner_specialist_provider_receipts_and_bounded_latency(monkeypatch):
     monkeypatch.setenv("ASHBEL_SPECIALIST_PROVIDER", "anthropic")
     monkeypatch.setattr(routing_module, "ANTHROPIC_API_KEY", "isolated-fixture")
     calls = []
+    formats = []
 
     class Client:
         def __init__(self, **options):
@@ -876,6 +877,7 @@ def test_owner_specialist_provider_receipts_and_bounded_latency(monkeypatch):
             self.messages = self
 
         def create(self, **kwargs):
+            formats.append((kwargs["max_tokens"], kwargs["output_config"]["format"]))
             if "independent QA" in kwargs["system"]:
                 output, receipt = {"passed": True, "reason": "מקור תקין"}, "fixture-qa-receipt"
             else:
@@ -883,7 +885,7 @@ def test_owner_specialist_provider_receipts_and_bounded_latency(monkeypatch):
                           "missing": ["אישור"], "evidence_refs": ["fixture-range"]}
                 receipt = "fixture-specialist-receipt"
             return SimpleNamespace(content=[SimpleNamespace(type="text", text=json.dumps(output))],
-                                   id=receipt, model=kwargs["model"],
+                                   id=receipt, model=kwargs["model"], stop_reason="end_turn",
                                    usage=SimpleNamespace(input_tokens=10, output_tokens=6))
 
     monkeypatch.setitem(sys.modules, "anthropic", SimpleNamespace(Anthropic=Client))
@@ -900,6 +902,11 @@ def test_owner_specialist_provider_receipts_and_bounded_latency(monkeypatch):
     assert qa["provider_response_id"] == "fixture-qa-receipt"
     assert qa["measured_usage"]["output_tokens"] == 6
     assert calls == [20, 18]
+    assert formats[0][0] == 480 and formats[1][0] == 220
+    assert formats[0][1]["type"] == formats[1][1]["type"] == "json_schema"
+    assert formats[0][1]["schema"]["required"] == ["role", "assessment", "next_action", "missing", "evidence_refs"]
+    assert formats[1][1]["schema"]["required"] == ["passed", "reason"]
+    assert finding["stop_reason"] == qa["stop_reason"] == "end_turn"
     with get_session() as s:
         for receipt in (finding, qa):
             task = s.get(TaskModel, receipt["task_id"])
@@ -935,3 +942,22 @@ def test_owner_review_new_delivery_retries_without_repeating_same_delivery():
             keys.append(runtime.ingest_event.call_args.args[0]["source_event_id"])
     assert keys[0] == keys[1] and keys[0] != keys[2]
     assert "session" not in keys[0]
+
+
+def test_truncated_provider_response_never_becomes_verified_advice(monkeypatch):
+    import importlib
+    from types import SimpleNamespace
+    from services.business_events import ai_specialists as specialists
+    routing_module = importlib.import_module("routing.model_router")
+    monkeypatch.setenv("ASHBEL_SPECIALIST_PROVIDER", "anthropic")
+    result = routing_module.ProviderText('{"role":"sales"}')
+    result.actual_model = "fixture-model"
+    result.provider = "anthropic"
+    result.provider_response_id = "fixture-truncated"
+    result.measured_usage = {"output_tokens": 480}
+    result.stop_reason = "max_tokens"
+    monkeypatch.setattr(routing_module.model_router, "call_model", Mock(return_value=result))
+    with pytest.raises(specialists.IncompleteProviderOutput) as e:
+        specialists._invoke_model("claude_haiku", "system", "prompt", structured=True)
+    assert e.value.trace["provider_response_id"] == "fixture-truncated"
+    assert e.value.trace["stop_reason"] == "max_tokens"

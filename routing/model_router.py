@@ -150,7 +150,8 @@ class ModelRouter:
     @staticmethod
     def call_model(model: ModelConfig, system_prompt: str,
                    user_prompt: str, max_tokens: int = 800,
-                   use_cache: bool = False, *, timeout: float | None = None) -> str:
+                   use_cache: bool = False, *, timeout: float | None = None,
+                   output_schema: dict | None = None) -> str:
         """
         Direct call to a specific model. No routing, no fallback.
         Raises on failure — caller (fallback_policy) handles exceptions.
@@ -174,17 +175,22 @@ class ModelRouter:
         else:
             system_block = system_prompt
 
+        format_options = ({"output_config": {"format": {"type": "json_schema",
+                                                       "schema": output_schema}}}
+                          if output_schema is not None else {})
         response = client.messages.create(
             model=model.model_id,
             max_tokens=max_tokens,
             system=system_block,
             messages=[{"role": "user", "content": user_prompt}],
+            **format_options,
         )
         text = ProviderText("".join(block.text for block in response.content
                                     if isinstance(getattr(block, "text", None), str)))
         text.actual_model = getattr(response, "model", None) or model.model_id
         text.provider = "anthropic"
         text.provider_response_id = getattr(response, "id", None)
+        text.stop_reason = getattr(response, "stop_reason", None)
         usage = getattr(response, "usage", None)
         text.measured_usage = {
             key: getattr(usage, key) for key in (
