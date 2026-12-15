@@ -541,7 +541,7 @@ def _explicit_source_status(message, items):
     for row in items:
         name = re.split(r"[·—–|]", row["subject"], maxsplit=1)[0]
         phrase = _topic_words(name)
-        if len(phrase.split()) >= 2 and (" " + phrase + " ") in words:
+        if len(phrase.split()) >= 2 and words.strip() == "מה הסטטוס של " + phrase:
             matches.append(row)
     if len(matches) != 1:
         return None
