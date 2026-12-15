@@ -21,8 +21,6 @@ SOURCE_REF = "ashbelos:owner-telegram"
 _QUEUE_TOOLS = {"tasks", "all_tasks", "more", "calls", "all_calls", "deals"}
 _ACTION_TOOLS = _QUEUE_TOOLS | {"contact_cards", "call_brief", "prospecting", "project", "changes", "update", "external_action", "pricing"}
 _RESPONSE_TOOLS = {"answer", "research", "draft", "revision"}
-# Revisions can contain changed facts even when the classifier calls them formatting.
-_DRAFT_QA_TOOLS = {"answer", "research", "revision"}
 _INVESTIGATION_TOOLS = {"project", "changes", "prospecting", "tasks", "deals", "calls", "update", "external_action", "pricing"}
 
 # The existing intent and tool validators remain authoritative. A static
@@ -46,6 +44,7 @@ _PLAN_FIELDS = {
     "subject": {"type": ["string", "null"]},
     "areas": _STRING_LIST, "contact_ids": _STRING_LIST, "departments": _STRING_LIST,
     "only_previous": {"type": "boolean"}, "fact": {"type": "string"},
+    "evidence_refs": _STRING_LIST,
     "openings": {"type": "array", "items": _OPENING_SCHEMA}, "scenario": _SCENARIO_SCHEMA,
 }
 _OWNER_PLAN_SCHEMA = _object_schema({
@@ -324,7 +323,7 @@ def _model_answer(message, state, context, candidates, item, *, tool_results=Non
         "ל־update החזר fact שהוא ציטוט רציף ומדויק של עובדה מדווחת בהודעה הנוכחית. "
         "החזר JSON בלבד: intent, subject (מחרוזת או null), areas (רשימת מחרוזות), contact_ids (מזהי הרשומות שנבחרו), only_previous, steps, fact, openings, scenario, answer. "
         "שדות נדרשים שאינם רלוונטיים: subject=null, areas=[], departments=[], steps=[], answer=\"\". השמט scenario אם אין כל הנתונים. "
-        "מלא answer רק עבור answer, research, draft או revision, עד 1000 תווים, או 1800 אם ביקש להרחיב."
+        "מלא answer רק עבור answer, research, draft או revision, עד 1000 תווים, או 1800 אם ביקש להרחיב. בכל תשובה חופשית ציין evidence_refs: עד שלוש שורות row מדויקות מתוך crm שעליהן נשענות העובדות; אם אין ראיה מספקת, ציין חוסר ולא מסקנה. בחר procurement לבדיקת ספק ולא sales כברירת מחדל."
     )
     user_prompt = _PRIVATE.sub("[פרטי קשר הוסרו]", prompt)
     deadline = context.get("owner_model_deadline")
@@ -381,7 +380,7 @@ def _model_answer(message, state, context, candidates, item, *, tool_results=Non
             answer = result.get("answer")
             if (intent in _RESPONSE_TOOLS and isinstance(answer, str) and 1 <= len(answer.strip()) <= 2100
                     and all(url.rstrip(".,;)") in links for url in _URL.findall(answer))):
-                return {"intent": intent, "subject": subject, **({"departments": [r for r in result["departments"] if r in ROLES[:-1]][:4]} if isinstance(result.get("departments"), list) else {}), "answer": re.sub(r"\*\*([^*\n]+)\*\*", r"\1", answer.strip())}
+                return {"intent": intent, "subject": subject, "evidence_refs": result.get("evidence_refs"), **({"departments": [r for r in result["departments"] if r in ROLES[:-1]][:4]} if isinstance(result.get("departments"), list) else {}), "answer": re.sub(r"\*\*([^*\n]+)\*\*", r"\1", answer.strip())}
             log.warning("Owner conversation model returned an invalid response: %s", model_key)
         except Exception as exc:
             log.warning("Owner conversation model unavailable: %s %s", model_key, type(exc).__name__)
@@ -461,6 +460,61 @@ def respond(text, state, *, source_ref=SOURCE_REF):
     return _respond_context(message, state, source, context, source_ref)
 
 
+def _domain_roles(message, item, requested):
+    """Trusted minimum expertise for critical business domains; model choices supplement it."""
+    preferred = []
+    if (item and item.get("kind") == "supplier") or re.search(r"ספק|רכש|יצרן|מפעל|ייצור", message):
+        preferred.append("procurement")
+    if re.search(r"רווח|תזרים|גבייה|מקדמ|עלות|מחיר|תשלום|הכנס", message):
+        preferred.append("finance")
+    if re.search(r"התקנ|מסיר|אחריות|הובלה|אספק", message):
+        preferred.append("operations")
+    if re.search(r"מפרט|פרופיל|זיגוג|פתחים|הנדס|מידות", message):
+        preferred.append("engineering")
+    if not preferred and item and item.get("kind") == "customer":
+        preferred.append("sales")
+    requested = requested if isinstance(requested, (list, tuple)) else []
+    return tuple(dict.fromkeys(r for r in [*preferred, *requested] if r in ROLES[:-1]))[:4]
+
+
+def _review_generated_reply(source, context, items, message, plan, reply, *, receipts=()):
+    """Every model-written answer gets one final QA gate, independent of classifier."""
+    if not reply or len(reply) > 2100:
+        return {}
+    selected = plan.get("subject")
+    matches = [row for row in items if row["subject"] == selected]
+    focus = matches[0] if len(matches) == 1 else _spoken_item(message, items, None)
+    roles = _domain_roles(message, focus, plan.get("departments"))
+    all_rows = {row.get("evidence", {}).get("range"): row for row in context.get("actions", [])
+                if row.get("evidence", {}).get("range")}
+    declared = plan.get("evidence_refs")
+    if declared is not None and (not isinstance(declared, list) or
+            any(not isinstance(ref, str) or ref not in all_rows for ref in declared)):
+        return {}
+    refs = list(dict.fromkeys(declared or []))
+    if focus and focus.get("evidence", {}).get("range"):
+        refs.append(focus["evidence"]["range"])
+    words = _topic_words(message).split()
+    pairs = {f"{a} {b}" for a, b in zip(words, words[1:]) if len(a) >= 2 and len(b) >= 2}
+    for ref, row in all_rows.items():
+        if row.get("kind") == "customer" and _spoken_item(message, [row], None):
+            refs.append(ref)
+        if "procurement" in roles and row.get("kind") == "supplier":
+            haystack = " " + _topic_words(row.get("action", "") + " " + row.get("status", "")) + " "
+            if any(f" {pair} " in haystack for pair in pairs):
+                refs.append(ref)
+    refs = list(dict.fromkeys(refs))
+    if len(refs) > 3:
+        return {}
+    if "procurement" in roles and not any(all_rows[ref].get("kind") == "supplier" for ref in refs):
+        return {}
+    review = _review(source, {**context, "owner_ceo_draft": reply,
+                             "owner_review_refs": refs, "owner_tool_receipts": list(receipts)},
+                     focus, "deal" if focus else "portfolio",
+                     roles=roles, question=message, source_ref="ashbelos:owner-console")
+    return {k: v for k, v in (review or {}).items() if k not in {"intent", "message"}}
+
+
 def _respond_context(message, state, source, context, source_ref):
     transport = {} if source_ref == SOURCE_REF else {"source_ref": source_ref}
     items, item, candidates = _conversation_scope(context, state, message)
@@ -500,6 +554,7 @@ def _respond_context(message, state, source, context, source_ref):
     results = []
     event_ids = []
     verified_write = {}
+    web = source_ref == "ashbelos:owner-console"
     # A reported business fact changes priority. Apply its authorized write
     # first, then re-plan the subsequent read-only steps from fresh data.
     steps = sorted(plan["steps"], key=lambda step: step.get("intent") != "update")
@@ -507,7 +562,7 @@ def _respond_context(message, state, source, context, source_ref):
         if (step["intent"] not in _INVESTIGATION_TOOLS
                 or (step["intent"] == "update" and verified_write)):
             continue
-        response, status = _execute_plan(step, source, context, items, item, state, message, **transport)
+        response, status = _execute_plan(step, source, {**context, "owner_defer_models": True} if web else context, items, item, state, message, **transport)
         payload = response.get_json()
         if status != 200:
             results.append({"tool": step["intent"], "status": "unverified", "detail": payload.get("error")})
@@ -555,6 +610,15 @@ def _respond_context(message, state, source, context, source_ref):
     if answer and answer.get("answer"):
         receipts = [result["detail"] for result in results if result["tool"] in {"update", "external_action"}]
         reply = "\n\n".join([answer["answer"], *filter(None, receipts)])
+        if web:
+            review = _review_generated_reply(source, context, items, message, answer, reply,
+                                             receipts=[r["detail"] for r in results if r["status"] == "verified"
+                                                       or r["tool"] in {"update", "external_action"}])
+            final_id = review.get("event_id")
+            return _receipt({"intent": "business_investigation", "event_ids": [*event_ids, *([final_id] if final_id else [])],
+                             "owner_model_prose": True, "draft_review_event_id": final_id,
+                             "verified_tool_receipts": receipts, **verified_write}, reply,
+                            item["subject"] if item else None)
         return _receipt({"intent": "business_investigation", "event_ids": event_ids, **verified_write}, reply,
                         item["subject"] if item else None)
     available = [result["detail"] for result in results
@@ -567,7 +631,7 @@ def _respond_context(message, state, source, context, source_ref):
 def _execute_plan(plan, source, context, items, item, state, message, *, source_ref=SOURCE_REF):
     route = plan["intent"]
     requested = plan.get("departments")
-    roles = tuple(role for role in ROLES[:-1] if isinstance(requested, list) and role in requested[:4])
+    roles = tuple(dict.fromkeys(role for role in (requested or [])[:4] if role in ROLES[:-1])) if isinstance(requested, list) else ()
     selected = plan.get("subject")
     if selected:
         matching = [row for row in items if row["subject"] == selected]
@@ -575,6 +639,8 @@ def _execute_plan(plan, source, context, items, item, state, message, *, source_
             item = matching[0]
         elif route in {"update", "project", "changes"}:
             item = None
+    if source_ref == "ashbelos:owner-console":
+        roles = _domain_roles(message, item, roles)
     if route == "pricing":
         from services.integrations.pricing_reference import evaluate_openings
         analysis = evaluate_openings(message, plan.get("openings"),
@@ -717,18 +783,11 @@ def _execute_plan(plan, source, context, items, item, state, message, *, source_
     result = {"intent": f"business_{route}"}
     if source_ref == "ashbelos:owner-console" and not selected:
         item = _spoken_item(message, items, None)
-    if source_ref == "ashbelos:owner-console" and route in _DRAFT_QA_TOOLS:
-        # A free-form recommendation must reach the real event/QA pipeline,
-        # not simply return unchecked language-model prose.
-        # Transient draft stays in this request, not CRM or durable business
-        # memory. The event records only its digest. Independent QA checks it
-        # alongside specialist advice without a fourth model invocation.
-        review = _review(source, {**context, "owner_ceo_draft": plan["answer"]},
-                         item, "deal" if item else "portfolio",
-                         roles=roles, question=message, source_ref=source_ref)
-        if not review:
-            return _error("סקירת המומחים טרם אומתה. לא ניתן להציג המלצה מאומתת.", 503)
-        result.update({k: v for k, v in review.items() if k != "intent" and k != "message"})
+    if source_ref == "ashbelos:owner-console":
+        review = _review_generated_reply(source, context, items, message, plan, plan["answer"])
+        result.update(review)
+        result["owner_model_prose"] = True
+        result["draft_review_event_id"] = review.get("event_id")
     return _receipt(result, plan["answer"], item["subject"] if item else None)
 
 
@@ -756,6 +815,28 @@ def _web_evidence(response, status, source, context):
         audit = out.get("independent_auditor") or {}
         ai = out.get("ai_specialists") or {}
         ai_qa = ai.get("qa") or {}
+        coverage = ai.get("coverage") or {}
+        selected_roles = coverage.get("selected_roles") or []
+        specialists = ai.get("specialists") or {}
+        actual_roles = [role for role, finding in specialists.items() if finding.get("status") == "completed_advice_only"
+                        and finding.get("provider_response_id") and finding.get("task_id")]
+        provider_ids = [specialists[r]["provider_response_id"] for r in actual_roles]
+        source_refs = coverage.get("reviewed_refs") or []
+        facts = event.get("facts") or {}
+        declared_refs = facts.get("owner_review_refs") or []
+        required_roles = (facts.get("review_roles") or [])[:2]
+        assurance = (bool(source_refs and coverage.get("record_digest") and selected_roles)
+                     and coverage.get("record_scope") == "whole_selected_work_records_contact_redacted"
+                     and set(declared_refs).issubset(source_refs)
+                     and set(required_roles).issubset(selected_roles)
+                     and set(selected_roles) == set(actual_roles)
+                     and len(set(provider_ids)) == len(provider_ids)
+                     and ai_qa.get("status") == "provider_checked"
+                     and bool(ai_qa.get("task_id") and ai_qa.get("provider_response_id"))
+                     and ai_qa.get("task_id") not in [specialists[r]["task_id"] for r in actual_roles]
+                     and ai_qa.get("provider_response_id") not in provider_ids
+                     and out.get("source_fingerprint") == context.get("snapshot_sha256")
+                     and facts.get("spec_revision") == context["governing_spec"]["revision"])
         if audit.get("passed") is True:
             native_fallback = (out.get("ceo_decision") or {}).get("review_message") or native_fallback
         run = {"event_id": eid, "trace_id": event.get("trace_id"),
@@ -763,7 +844,7 @@ def _web_evidence(response, status, source, context):
                "deterministic_roles": sorted(out.get("departments", {})),
                "deterministic_qa": audit.get("passed") is True,
                "model_status": ai.get("status", "not_run"),
-               "model_qa": ai_qa.get("passed") is True,
+               "model_qa": ai_qa.get("passed") is True and (not facts.get("ceo_draft_sha256") or assurance),
                "qa_task_id": ai_qa.get("task_id"),
                "qa_provider_response_id": ai_qa.get("provider_response_id"),
                "qa_model": ai_qa.get("model"),
@@ -774,6 +855,7 @@ def _web_evidence(response, status, source, context):
                "ceo_draft_passed": ai_qa.get("ceo_passed") is True,
                "ceo_draft_sha256": ai_qa.get("ceo_draft_sha256"),
                "ceo_draft_reason": ai_qa.get("ceo_reason"),
+               "source_and_role_assurance": assurance, "coverage": coverage,
                "specialists": []}
         for role, finding in (ai.get("specialists") or {}).items():
             run["specialists"].append({"role": role, "status": finding.get("status"),
@@ -784,7 +866,7 @@ def _web_evidence(response, status, source, context):
                                        "error_code": finding.get("error_code"),
                                        "validation_code": finding.get("validation_code"),
                                        "stop_reason": finding.get("stop_reason")})
-            if (ai.get("status") == "qa_verified_advice_only" and ai_qa.get("passed") is True
+            if (ai.get("status") == "qa_verified_advice_only" and run["model_qa"]
                     and finding.get("status") == "completed_advice_only"):
                 run["specialists"][-1]["verified_next_action"] = finding.get("next_action", "")
                 advice.append(f"{role}: {finding.get('next_action', '')}")
@@ -795,10 +877,12 @@ def _web_evidence(response, status, source, context):
            for r in evidence["runs"]):
         evidence["model_status"] = "specialist_advice_qa_verified"
         evidence["qa_scope"] = "specialist_advice_only"
-    if data.get("intent") in {f"business_{route}" for route in _DRAFT_QA_TOOLS}:
+    if data.pop("owner_model_prose", False):
         digest = hashlib.sha256(data["message"].encode()).hexdigest()
-        draft_verified = any(r["deterministic_qa"] and r["model_qa"]
+        draft_event_id = data.pop("draft_review_event_id", None)
+        draft_verified = any(r["event_id"] == draft_event_id and r["deterministic_qa"] and r["model_qa"]
                              and r["model_status"] == "qa_verified_advice_only"
+                             and r["source_and_role_assurance"]
                              and r["ceo_draft_passed"] and r["ceo_draft_sha256"] == digest
                              for r in evidence["runs"])
         evidence["ceo_draft_status"] = "verified" if draft_verified else "not_verified"
@@ -808,11 +892,15 @@ def _web_evidence(response, status, source, context):
             # Never display a factual draft that independent QA could not
             # justify. Preserve only the already validated native decision.
             data["message"] = "טיוטת ההמלצה לא עברה אימות מלא."
-            if native_fallback:
+            receipts = data.pop("verified_tool_receipts", [])
+            if receipts:
+                data["message"] += "\n\n" + "\n\n".join(receipts)
+            elif native_fallback:
                 data["message"] += "\n\n" + native_fallback
     if advice and evidence.get("ceo_draft_status") != "verified" and "מומחים עצמאיים (ייעוץ פנימי" not in data["message"]:
         data["message"] += "\n\nהמלצות מומחים שעברו בקרת איכות (ייעוץ בלבד):\n" + "\n".join(advice[:4])
-    elif not advice and data.get("intent") != "business_draft":
+    elif not advice and evidence.get("ceo_draft_status") != "verified":
         data["message"] += "\n\nהפעלת מומחי AI ובקרתם לא אומתה בבקשה זו."
+    data.pop("verified_tool_receipts", None)
     data["evidence"] = evidence
     return ok(data)
