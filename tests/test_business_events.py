@@ -585,3 +585,54 @@ def test_scheduled_management_event_rejects_stale_policy():
     stored = rt.get_event(event["id"])
     assert stored["last_error_code"] == "management_source_version_mismatch"
     assert not stored["trace_id"]
+
+def test_existing_poll_consumes_explicit_project_review_once_with_persisted_roles(monkeypatch):
+    """Use the real durable inbox, role executor and audit; no live Sheets/model calls."""
+    from scheduler.management_review import PROJECT_SUBJECT
+    from services.integrations import business_source, governing_spec, crm_writeback
+    rid = "a" * 32
+    monkeypatch.delenv("ASHBEL_PROJECT_REVIEW_AI_REQUEST_ID", raising=False)
+    monkeypatch.setenv("ASHBEL_AI_SPECIALISTS_ENABLED", "true")
+    monkeypatch.setenv("ASHBEL_MANAGEMENT_AI_ENABLED", "true")
+    source = context()
+    source.update(spreadsheet_id="synthetic", fetched_at="2026-12-15T07:30:00+02:00",
+                  source_freshness="verified_same_version", source_version="10",
+                  source_coverage={name: {"sha256": "digest", "range_count": 2}
+                                   for name in ("לידים", "תור עבודה", "לוח בקרה")},
+                  lead_review={"identified_records": 1, "active_unclosed_records": 1,
+                               "missing_next_action": 0, "missing_followup_date": 0,
+                               "dated_due_today": 0, "dated_overdue": 0})
+    source["actions"].append({"subject": PROJECT_SUBJECT, "kind": "internal",
+        "action": f"review\n[ashbel-project-review:{rid}]", "disposition": "actionable",
+        "blocked_reasons": [], "due_date": None, "evidence": {"range": "'תור עבודה'!A13:H13",
+        "note_sha256": "b" * 64}})
+    monkeypatch.setattr(business_source, "load_business_context", lambda: source)
+    monkeypatch.setattr(governing_spec, "load_governing_spec", lambda: {"health": "read_ok", "revision": "v1"})
+    writes = []
+    def fake_managed_write(event, ctx, decision):
+        if event["facts"].get("project_request_id") != rid:
+            return {"status": "not_attempted"}
+        writes.append(decision["management_reconciliation"])
+        return {"status": "verified", "cell": "'תור עבודה'!F13"}
+    monkeypatch.setattr(crm_writeback, "write_review_note", fake_managed_write)
+    outcome = rt.poll_source_and_process()["project_review"]
+    assert outcome["status"] == "internal_verified"
+    assert outcome["business_acceptance"] is False
+    stored = rt.get_event(outcome["event_id"])
+    out = stored["output"]
+    assert stored["source_event_id"] == f"project-review:{rid}"
+    assert out["independent_auditor"]["passed"] and not out["external_execution"]
+    assert out["ai_specialists"]["reason"] == "project_review_model_budget_not_authorized"
+    assert writes[0]["project_request_id"] == rid
+    assert writes[0]["trace_id"] == outcome["trace_id"]
+    with get_session() as session:
+        tasks = session.query(TaskModel).filter_by(trace_id=outcome["trace_id"]).all()
+        assert {t.action for t in tasks} == set(writes[0]["executed_roles"]) | {"auditor"}
+        assert all(t.status == "done" and t.model_used == "native_deterministic" for t in tasks)
+    source["source_version"] = "changed-after-write"
+    replay = rt.poll_source_and_process()["project_review"]
+    assert replay["status"] == "already_recorded"
+    assert replay["event_id"] == outcome["event_id"]
+    assert len(writes) == 1
+    with get_session() as session:
+        assert session.query(TaskModel).filter_by(trace_id=outcome["trace_id"]).count() == len(tasks)
