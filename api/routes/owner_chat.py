@@ -82,8 +82,8 @@ def _receipt(data, text, subject=None):
     return ok({**data, "message": text, "subject": subject})
 
 
-def _review(source, context, subject=None, scope="portfolio", *, roles=(), question=None):
-    result, status = _business_review(runtime, source, context, subject, scope, SOURCE_REF, roles=roles, question=question)
+def _review(source, context, subject=None, scope="portfolio", *, roles=(), question=None, source_ref=SOURCE_REF):
+    result, status = _business_review(runtime, source, context, subject, scope, source_ref, roles=roles, question=question)
     return result.get_json()["data"] if status == 200 else None
 
 
@@ -149,10 +149,10 @@ def _task_page(context, state, route):
     return f"{summary}\n\n{text}", seen
 
 
-def _queue_reply(source, context, items, state, message, route, *, roles=()):
+def _queue_reply(source, context, items, state, message, route, *, roles=(), source_ref=SOURCE_REF):
     words = _topic_words(message)
     calls = route in {"calls", "all_calls"} or (route == "more" and state.get("last_queue") == "calls")
-    data = _review(source, context, scope="deal_priorities" if route == "deals" else "portfolio", roles=roles, question=message)
+    data = _review(source, context, scope="deal_priorities" if route == "deals" else "portfolio", roles=roles, question=message, source_ref=source_ref)
     if not data:
         return _error("סקירת המשימות טרם אומתה. אפשר לנסות שוב.", 503)
     data = dict(data)
@@ -333,7 +333,7 @@ def _model_answer(message, state, context, candidates, item, *, tool_results=Non
             answer = result.get("answer")
             if (intent in _RESPONSE_TOOLS and isinstance(answer, str) and 1 <= len(answer.strip()) <= 2100
                     and all(url.rstrip(".,;)") in links for url in _URL.findall(answer))):
-                return {"intent": intent, "subject": subject, "answer": re.sub(r"\*\*([^*\n]+)\*\*", r"\1", answer.strip())}
+                return {"intent": intent, "subject": subject, **({"departments": [r for r in result["departments"] if r in ROLES[:-1]][:4]} if isinstance(result.get("departments"), list) else {}), "answer": re.sub(r"\*\*([^*\n]+)\*\*", r"\1", answer.strip())}
             log.warning("Owner conversation model returned an invalid response: %s", model_key)
         except Exception as exc:
             log.warning("Owner conversation model unavailable: %s %s", model_key, type(exc).__name__)
@@ -372,7 +372,11 @@ def _priority_after_write(context):
     return "לא אומתה כרגע פעולה בעדיפות מיידית. יתר המשימות נשארות בתור העבודה."
 
 
-def respond(text, state):
+def respond(text, state, *, source_ref=SOURCE_REF):
+    """Single CEO entry; the transport alone supplies the trusted source."""
+    if source_ref not in {SOURCE_REF, "ashbelos:owner-console"}:
+        return _error("מקור פנייה לא מורשה.", 403)
+    web = source_ref == "ashbelos:owner-console"
     message = " ".join(text.split())
     if len(message) > 1800 or "[ashbel-event:" in message.lower():
         return _error("אפשר לשלוח עד 1,800 תווים בהודעה.", 400)
@@ -380,20 +384,33 @@ def respond(text, state):
     if not (runtime.enabled() and source):
         return _error("המנוע העסקי אינו זמין כרגע.", 503)
     context = load_business_context()
-    if context.get("health") != "read_ok":
+    if context.get("health") != "read_ok" or (web and not context.get("snapshot_sha256")):
         return _error("קריאת ה־CRM נכשלה. אפשר לנסות שוב בעוד רגע.", 503)
     # Controlled rollout: the live Docs/Drive canary must first prove that the
     # existing service account can read the canonical governing specification.
     # Once enabled, re-read on EVERY owner request and fail closed if unavailable.
-    if os.getenv("ASHBEL_LIVE_SPEC_REQUIRED", "false").strip().lower() == "true":
+    if web or os.getenv("ASHBEL_LIVE_SPEC_REQUIRED", "false").strip().lower() == "true":
         from services.integrations.governing_spec import load_governing_spec
         spec = load_governing_spec()
         if spec.get("health") != "read_ok":
             return _error("מסמך האפיון המחייב אינו נגיש כעת. אין להציג החלטה כמאומתת.", 503)
         context = {**context, "governing_spec": spec}
+    if web:
+        # Empty or incompatible policy is a blocker, never old chat memory.
+        if not (context.get("governing_spec") or {}).get("revision"):
+            return _error("גרסת האפיון המחייב לא אומתה.", 503)
+        response, status = _respond_context(message, state, source, context, source_ref)
+        return _web_evidence(response, status, source, context)
+    return _respond_context(message, state, source, context, source_ref)
+
+
+def _respond_context(message, state, source, context, source_ref):
+    transport = {} if source_ref == SOURCE_REF else {"source_ref": source_ref}
     items, item, candidates = _conversation_scope(context, state, message)
     plan = _model_answer(message, state, context, candidates, item)
     if not plan:
+        if source_ref == "ashbelos:owner-console":
+            return _error("מנוע השיחה של המנכ״ל אינו זמין כרגע. מומחי AI לא הופעלו.", 503)
         return _receipt({"intent": "business_conversation_fallback"},
                         "ניתוח הבקשה התעכב. אפשר לנסות שוב בעוד רגע.")
     # Independent execution gate: a persuasive free-text model response is
@@ -411,7 +428,7 @@ def respond(text, state):
                         "מפרט חדש מחייב חילוץ כל הפתחים ובדיקת מחיר מקור לפני סכום. "
                         "הכלי לא אימת עדיין מחיר לכל הפרטים, לכן לא נוצר תמחור או הצעה.")
     if plan["intent"] != "investigate":
-        response, status = _execute_plan(plan, source, context, items, item, state, message)
+        response, status = _execute_plan(plan, source, context, items, item, state, message, **transport)
         if plan["intent"] != "update" or status != 200:
             return response, status
         data = response.get_json()["data"]
@@ -433,7 +450,7 @@ def respond(text, state):
         if (step["intent"] not in _INVESTIGATION_TOOLS
                 or (step["intent"] == "update" and verified_write)):
             continue
-        response, status = _execute_plan(step, source, context, items, item, state, message)
+        response, status = _execute_plan(step, source, context, items, item, state, message, **transport)
         payload = response.get_json()
         if status != 200:
             results.append({"tool": step["intent"], "status": "unverified", "detail": payload.get("error")})
@@ -490,7 +507,7 @@ def respond(text, state):
                     "הניתוח הכולל התעכב." + (f"\n\n{detail}" if detail else ""))
 
 
-def _execute_plan(plan, source, context, items, item, state, message):
+def _execute_plan(plan, source, context, items, item, state, message, *, source_ref=SOURCE_REF):
     route = plan["intent"]
     requested = plan.get("departments")
     roles = tuple(role for role in ROLES[:-1] if isinstance(requested, list) and role in requested[:4])
@@ -571,7 +588,7 @@ def _execute_plan(plan, source, context, items, item, state, message):
                               if isinstance(region, str) and 2 <= len(region.strip()) <= 40
                               and _topic_words(region) and _topic_words(region) in query}
                              )) if isinstance(regions, (list, tuple)) else ()
-        response, status = _business_review(runtime, source, context, None, "prospecting", SOURCE_REF, areas=areas, question=message)
+        response, status = _business_review(runtime, source, context, None, "prospecting", source_ref, areas=areas, question=message)
         if status != 200:
             return response, status
         data = response.get_json()["data"]
@@ -592,7 +609,7 @@ def _execute_plan(plan, source, context, items, item, state, message):
             lead = _lead_for_owner_fact(message, state, context)
             if lead:
                 from services.integrations.lead_writeback import write_owner_lead_fact
-                result = write_owner_lead_fact(lead, fact, context, source_ref=SOURCE_REF)
+                result = write_owner_lead_fact(lead, fact, context, source_ref=source_ref)
                 if result.get("status") == "verified":
                     changed = result.get("verified_changes") or {}
                     detail = ("; ".join(f"{key}: {value}" for key, value in changed.items())
@@ -609,7 +626,7 @@ def _execute_plan(plan, source, context, items, item, state, message):
             saved = re.search(r"עדכון בעלים: (.*?) \| החלטת מנכ״ל:", line)
             if saved and _topic_words(saved.group(1)) == words:
                 return _receipt({"intent": "business_note_already_saved"}, "העדכון הזה כבר מופיע ב־CRM.", item["subject"])
-        result, status = _record_owner_update(runtime, source, context, item, fact, SOURCE_REF,
+        result, status = _record_owner_update(runtime, source, context, item, fact, source_ref,
                                              delivery_id=state.get("delivery_id"))
         if status != 200:
             return result, status
@@ -617,18 +634,18 @@ def _execute_plan(plan, source, context, items, item, state, message):
         return _receipt(data, f"{item['subject']}\nהעדכון נרשם ואומת ב־CRM ({data['crm_cell']}).", item["subject"])
 
     if route == "changes":
-        data = _review(source, context, item, "deal", roles=roles, question=message) if item else _review(source, context, roles=roles, question=message)
+        data = _review(source, context, item, "deal", roles=roles, question=message, source_ref=source_ref) if item else _review(source, context, roles=roles, question=message, source_ref=source_ref)
         if not data:
             return _error("סקירת השינויים טרם אומתה.", 503)
         explicit = _spoken_item(message, items, None)
         return _receipt(data, _recent_changes(context, source, explicit["subject"] if explicit else None))
 
     if route in _QUEUE_TOOLS:
-        return _queue_reply(source, context, items, state, message, route, roles=roles)
+        return _queue_reply(source, context, items, state, message, route, roles=roles, source_ref=source_ref)
     if route in {"update", "project"} and not item:
         return _error("לאיזה פרויקט או לקוח התכוונת?", 422)
     if route == "project":
-        data = _review(source, context, item, "deal", roles=roles, question=message)
+        data = _review(source, context, item, "deal", roles=roles, question=message, source_ref=source_ref)
         if not data:
             return _error("בדיקת הפרויקט טרם אומתה. אפשר לנסות שוב.", 503)
         text = f"{item['subject']}\n{_short(item['status'], 205)}"
@@ -640,4 +657,69 @@ def _execute_plan(plan, source, context, items, item, state, message):
         text += f"\n\nהצעד הבא\n{_short(item['action'], 205)}"
         return _receipt(data, text, item["subject"])
 
-    return _receipt({"intent": f"business_{route}"}, plan["answer"], item["subject"] if item else None)
+    result = {"intent": f"business_{route}"}
+    if source_ref == "ashbelos:owner-console" and not selected:
+        item = _spoken_item(message, items, None)
+    if source_ref == "ashbelos:owner-console" and route in {"answer", "research"}:
+        # A free-form recommendation must reach the real event/QA pipeline,
+        # not simply return unchecked language-model prose.
+        review = _review(source, context, item, "deal" if item else "portfolio",
+                         roles=roles, question=message, source_ref=source_ref)
+        if not review:
+            return _error("סקירת המומחים טרם אומתה. לא ניתן להציג המלצה מאומתת.", 503)
+        result.update({k: v for k, v in review.items() if k != "intent" and k != "message"})
+    return _receipt(result, plan["answer"], item["subject"] if item else None)
+
+
+def _web_evidence(response, status, source, context):
+    if status != 200:
+        return response, status
+    data = response.get_json()["data"]
+    evidence = {
+        "source_version": context.get("source_version") or context.get("snapshot_sha256"),
+        "spec_revision": context["governing_spec"]["revision"],
+        "as_of": context.get("as_of_date_il"),
+        "model_status": "not_verified",
+        "qa_scope": "not_verified",
+        "runs": [],
+    }
+    ids = list(dict.fromkeys([*(data.get("event_ids") or []),
+                              *([data["event_id"]] if data.get("event_id") else [])]))
+    advice = []
+    for eid in ids:
+        event = runtime.get_event(eid) or {}
+        if event.get("source") != source or event.get("source_ref") != "ashbelos:owner-console":
+            continue
+        out = event.get("output") or {}
+        audit = out.get("independent_auditor") or {}
+        ai = out.get("ai_specialists") or {}
+        ai_qa = ai.get("qa") or {}
+        run = {"event_id": eid, "trace_id": event.get("trace_id"),
+               "status": event.get("status"),
+               "deterministic_roles": sorted(out.get("departments", {})),
+               "deterministic_qa": audit.get("passed") is True,
+               "model_status": ai.get("status", "not_run"),
+               "model_qa": ai_qa.get("passed") is True,
+               "qa_task_id": ai_qa.get("task_id"),
+               "specialists": []}
+        for role, finding in (ai.get("specialists") or {}).items():
+            run["specialists"].append({"role": role, "status": finding.get("status"),
+                                       "task_id": finding.get("task_id"),
+                                       "model": finding.get("model"),
+                                       "provider_response_id": finding.get("provider_response_id")})
+            if (ai.get("status") == "qa_verified_advice_only" and ai_qa.get("passed") is True
+                    and finding.get("status") == "completed_advice_only"):
+                advice.append(f"{role}: {finding.get('next_action', '')}")
+        evidence["runs"].append(run)
+    if evidence["runs"] and all(r["deterministic_qa"] for r in evidence["runs"]):
+        evidence["qa_scope"] = "deterministic_event_review"
+    if any(r["model_status"] == "qa_verified_advice_only" and r["model_qa"]
+           for r in evidence["runs"]):
+        evidence["model_status"] = "specialist_advice_qa_verified"
+        evidence["qa_scope"] = "specialist_advice_only"
+    if advice and "מומחים עצמאיים (ייעוץ פנימי" not in data["message"]:
+        data["message"] += "\n\nהמלצות מומחים שעברו בקרת איכות (ייעוץ בלבד):\n" + "\n".join(advice[:4])
+    elif not advice and data.get("intent") not in {"business_draft", "business_revision"}:
+        data["message"] += "\n\nהפעלת מומחי AI ובקרתם לא אומתה בבקשה זו."
+    data["evidence"] = evidence
+    return ok(data)

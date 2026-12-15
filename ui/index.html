@@ -4,7 +4,7 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0" />
   <meta http-equiv="Cache-Control" content="no-cache, no-store, must-revalidate" />
-  <title>AshbelOS — Operating Console</title>
+  <title>AshbelOS — מנכ״ל</title>
   <link rel="stylesheet" href="/ui/css/app.css?v=p29" />
   <link rel="stylesheet" href="/ui/css/import_review.css?v=bir1" />
   <style>
@@ -13,7 +13,14 @@
     .business-chat[hidden], #osShell[hidden] { display: none; }
     .business-chat-header { display: flex; align-items: center; justify-content: space-between; gap: 12px;
       padding: 12px 16px; border-bottom: 1px solid var(--border); }
-    .business-chat-header h1 { font-size: 20px; }
+    .business-chat-header h1 { font-size: 18px; }
+    .chat-header-actions { display: flex; gap: 6px; flex-wrap: wrap; justify-content: flex-end; }
+    .chat-status { font-size: 13px; margin: 0; padding: 0 16px; color: var(--muted); }
+    .chat-evidence { font-size: 12px; color: var(--muted); margin: 0 8px; max-width: 100%; overflow-wrap: anywhere; }
+    .chat-evidence pre { white-space: pre-wrap; overflow-wrap: anywhere; font: inherit; direction: ltr; text-align: left; }
+    @media (max-width: 450px) { .business-chat-header { gap: 5px; padding: 10px; }
+      .business-chat-header h1 { font-size: 16px; } .chat-header-actions .btn { padding: 6px 7px; font-size: 12px; } }
+
     .business-chat-thread { flex: 1; min-height: 0; overflow-y: auto; display: flex; flex-direction: column;
       align-items: flex-start; gap: 12px; padding: 16px; }
     .business-chat-message { max-width: 95%; margin: 0; padding: 10px 14px; border-radius: 16px;
@@ -32,13 +39,11 @@
 <div class="modal-overlay hidden" id="apiModal">
   <div class="modal">
     <h2>AshbelOS</h2>
-    <p style="font-family:var(--mono);font-size:11px;color:var(--muted);letter-spacing:.5px">SECURE ACCESS — API KEY REQUIRED</p>
-    <input class="modal-input" id="apiKeyInput" type="password" placeholder="Enter API key..." autocomplete="off" />
-    <button class="btn btn-primary" id="apiKeySubmit" style="width:100%">CONNECT</button>
-    <label style="display:flex;align-items:center;gap:8px;margin-top:10px;font-size:11px;color:var(--muted);cursor:pointer">
-      <input type="checkbox" id="apiRemember" /> זכור במכשיר זה
-    </label>
-    <div class="modal-note">ⓘ Set <code>OS_API_KEY</code> on Railway.</div>
+    <p style="font-family:var(--mono);font-size:11px;color:var(--muted);letter-spacing:.5px">כניסה מאובטחת לניהול העסק</p>
+    <input class="modal-input" id="apiKeyInput" type="password" placeholder="מפתח הגישה הקיים" autocomplete="off" />
+    <button class="btn btn-primary" id="apiKeySubmit" style="width:100%">התחברות</button>
+    <div id="apiLoginError" role="alert" class="modal-note"></div>
+    <div class="modal-note">מפתח הגישה אינו נשמר בדפדפן.</div>
   </div>
 </div>
 
@@ -80,11 +85,15 @@
 <main id="businessChat" class="business-chat" hidden aria-labelledby="chatTitle">
   <header class="business-chat-header">
     <h1 id="chatTitle">מנכ״ל AshbelOS</h1>
-    <button type="button" class="btn" id="chatReset">שיחה חדשה</button>
+    <div class="chat-header-actions">
+      <button type="button" class="btn" id="chatReset">שיחה חדשה</button>
+      <button type="button" class="btn" id="chatLogout">התנתקות</button>
+    </div>
   </header>
   <div class="business-chat-thread" id="chatThread" role="log" aria-live="polite">
-    <p class="business-chat-message">מה חדש בעסק?</p>
+    <p class="business-chat-message">מה תרצה לקדם היום?</p>
   </div>
+  <p id="chatStatus" class="chat-status" role="status"></p>
   <form class="business-chat-compose" id="chatCompose">
     <textarea id="chatInput" rows="2" maxlength="1800" aria-label="הודעה למנכ״ל"
       placeholder="כתוב הודעה…" enterkeyhint="send"></textarea>
@@ -93,7 +102,7 @@
 </main>
 
 <!-- ── Operating Console Shell ────────────────────────────────────── -->
-<div class="os-shell" id="osShell">
+<div class="os-shell" id="osShell" hidden>
 
   <!-- 1. Shell Header: logo | profile | command bar | actions -->
   <header class="shell-header">
@@ -244,12 +253,12 @@
 </div>
 
 <!-- ── Scripts ────────────────────────────────────────────────────── -->
-<script src="/ui/js/api.js?v=p31"></script>
+<script src="/ui/js/api.js?v=owner1"></script>
 <script src="/ui/js/components/toast.js?v=p29"></script>
 <script src="/ui/js/components/ui.js?v=p29"></script>
 <script src="/ui/js/components/upload_modal.js?v=bir1"></script>
 <script src="/ui/js/components/draft_modal.js?v=p29"></script>
-<script src="/ui/js/shell.js?v=p32"></script>
+<script src="/ui/js/shell.js?v=owner1"></script>
 <script src="/ui/js/panels/console.js?v=p29"></script>
 
 </body>

@@ -224,6 +224,11 @@ def _business_review(runtime, source, context, item, review, source_ref, *, area
     key = hashlib.sha256(f"v2\n{day}\n{snapshot}\n{scope}\n{subject}".encode()).hexdigest()
     if source_ref != "ashbelos:owner-console":
         key = hashlib.sha256(f"{source_ref}\n{key}".encode()).hexdigest()
+    # A newly approved live spec invalidates a cached owner review even when
+    # the CRM snapshot and question are unchanged.
+    spec_revision = (context.get("governing_spec") or {}).get("revision")
+    if source_ref == "ashbelos:owner-console" and spec_revision:
+        key = hashlib.sha256(f"{key}\n{spec_revision}".encode()).hexdigest()
     if areas:
         key = hashlib.sha256(f"{key}\n{areas}".encode()).hexdigest()
     if roles is not None:

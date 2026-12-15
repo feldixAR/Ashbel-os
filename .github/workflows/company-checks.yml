@@ -11,6 +11,7 @@ on:
       - master
       - fix/telegram-owner-chat
       - qa/company-foundation
+      - qa/verification-efficiency
   workflow_dispatch:
 
 permissions:
