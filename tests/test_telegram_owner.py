@@ -392,3 +392,55 @@ def test_call_brief_uses_current_customer_followup_and_excludes_overdue_leads(we
         assert "\n0501234567\n" in reply and "פתיחה מוצעת" in reply
     else:
         assert "לא מצאתי" in reply and "0501234567" not in reply
+
+
+@pytest.mark.parametrize("pricing_status", ["blocked", "reference_only"])
+def test_compound_pricing_preserves_tool_evidence_without_model_promotion(monkeypatch, pricing_status):
+    from api.routes import owner_chat
+
+    monkeypatch.setenv("ASHBEL_CRM_WRITEBACK_SOURCE", "owner_internal")
+    monkeypatch.setenv("ASHBEL_LIVE_SPEC_REQUIRED", "false")
+    monkeypatch.setattr(owner_chat.runtime, "enabled", lambda: True)
+    monkeypatch.setattr(owner_chat, "load_business_context", lambda: {
+        "health": "read_ok", "actions": [], "decisions": [], "capacity_state": "confirmed",
+    })
+    model = Mock(return_value={"intent": "investigate", "steps": [
+        {"intent": "pricing"}, {"intent": "tasks"},
+    ]})
+    monkeypatch.setattr(owner_chat, "_model_answer", model)
+    pricing_detail = "מחיר חסר — אין הצעה" if pricing_status == "blocked" else "אומדן השוואה בלבד — אין הצעה"
+    execute = Mock()
+    monkeypatch.setattr(owner_chat, "_execute_plan", execute)
+    with Flask(__name__).app_context():
+        execute.side_effect = [
+            ok({"message": pricing_detail, "pricing_status": pricing_status}),
+            ok({"message": "בדיקת משימה פנימית"}),
+        ]
+        response, status = owner_chat.respond("קיבלתי מפרט חדש, תמחור ומה המשימות שלי?", {})
+    assert status == 200
+    assert response.get_json()["data"]["pricing_status"] == pricing_status
+    assert pricing_detail in response.get_json()["data"]["message"]
+    assert "בדיקת משימה פנימית" in response.get_json()["data"]["message"]
+    assert model.call_count == 1
+    assert execute.call_count == 2
+
+
+def test_compound_pricing_cannot_omit_live_pricing_step(monkeypatch):
+    from api.routes import owner_chat
+
+    monkeypatch.setenv("ASHBEL_CRM_WRITEBACK_SOURCE", "owner_internal")
+    monkeypatch.setenv("ASHBEL_LIVE_SPEC_REQUIRED", "false")
+    monkeypatch.setattr(owner_chat.runtime, "enabled", lambda: True)
+    monkeypatch.setattr(owner_chat, "load_business_context", lambda: {
+        "health": "read_ok", "actions": [], "decisions": [], "capacity_state": "confirmed",
+    })
+    monkeypatch.setattr(owner_chat, "_model_answer", Mock(return_value={
+        "intent": "investigate", "steps": [{"intent": "tasks"}],
+    }))
+    execute = Mock()
+    monkeypatch.setattr(owner_chat, "_execute_plan", execute)
+    with Flask(__name__).app_context():
+        response, status = owner_chat.respond("קיבלתי מפרט חדש, תמחור ומה המשימות שלי?", {})
+    assert status == 200
+    assert response.get_json()["data"]["pricing_status"] == "blocked"
+    execute.assert_not_called()
