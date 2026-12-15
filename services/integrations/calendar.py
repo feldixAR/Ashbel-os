@@ -83,6 +83,12 @@ class EventResult:
     error:      Optional[str]  = None
 
 
+def _has_external_attendees(event: dict) -> bool:
+    """Google can return the calendar's own attendee on an internal event."""
+    return any(not isinstance(attendee, dict) or attendee.get("self") is not True
+               for attendee in (event.get("attendees") or []))
+
+
 def _find_existing_owner_calendar_event(get, base: str,
                                         event: CalendarEvent):
     """Find an already-linked task by private marker, then adopt one legacy event.
@@ -95,7 +101,10 @@ def _find_existing_owner_calendar_event(get, base: str,
         "privateExtendedProperty": "asif_crm_task_id=" + event.task_id,
         "maxResults": "20", "showDeleted": "false",
     })
-    marked = get(base + "?" + private_query).get("items", [])
+    marked_result = get(base + "?" + private_query)
+    marked = marked_result.get("items", [])
+    if marked_result.get("nextPageToken"):
+        return None, "calendar_existing_identity_ambiguous"
     if len(marked) > 1:
         return None, "calendar_existing_identity_ambiguous"
     if len(marked) == 1:
@@ -113,19 +122,23 @@ def _find_existing_owner_calendar_event(get, base: str,
         "timeMax": local_end.isoformat(), "maxResults": "50",
         "singleEvents": "true", "showDeleted": "false",
     })
-    candidates = get(base + "?" + query).get("items", [])
+    candidate_result = get(base + "?" + query)
+    if candidate_result.get("nextPageToken"):
+        return None, "calendar_existing_identity_ambiguous"
+    candidates = candidate_result.get("items", [])
     # Existing manually created but CRM-linked reminders are not new tasks.
     crm_document = "1Ky38uQqsT1un6HwiDauuiKmgOg398dj7Z2hRkc2PVrU"
     matching = []
     for candidate in candidates:
         if (candidate.get("status") == "cancelled"
-                or candidate.get("attendees")
                 or name not in candidate.get("summary", "")
                 or crm_document not in candidate.get("description", "")):
             continue
         start = candidate.get("start") or {}
         if str(start.get("dateTime") or start.get("date") or "")[:10] != event.date:
             continue
+        if _has_external_attendees(candidate):
+            return None, "calendar_existing_external_attendees"
         prior = (candidate.get("extendedProperties") or {}).get("private") or {}
         if prior.get("asif_crm_task_id") not in (None, event.task_id):
             return None, "calendar_existing_identity_conflict"
@@ -281,6 +294,9 @@ class CalendarService:
                         body["start"] = start
                         body["end"] = end
             if existing:
+                if _has_external_attendees(existing) or existing.get("status") == "cancelled":
+                    return EventResult(success=False, mode="api",
+                                       error="calendar_existing_event_not_internal")
                 # Do not overwrite events if someone repurposed the same ID.
                 if (existing.get("extendedProperties", {}).get("private", {})
                         .get("asif_crm_task_id") not in (None, event.task_id)):
@@ -292,7 +308,7 @@ class CalendarService:
                             "private", {}).get("asif_crm_task_id") != event.task_id):
                     request(target, "PATCH", {key: body[key] for key in
                             ("summary", "description", "start", "end",
-                             "colorId", "attendees", "reminders", "extendedProperties")})
+                             "colorId", "reminders", "extendedProperties")})
             else:
                 try:
                     request(base, "POST", body)
@@ -306,7 +322,8 @@ class CalendarService:
             if (any(verified.get(key) != body[key] for key in checks)
                     or verified.get("extendedProperties", {}).get("private", {})
                         .get("asif_crm_task_id") != event.task_id
-                    or verified.get("status") == "cancelled"):
+                    or verified.get("status") == "cancelled"
+                    or _has_external_attendees(verified)):
                 return EventResult(success=False, mode="api",
                                    error="calendar_readback_mismatch")
             return EventResult(success=True, mode="api", event_id=event_id,
