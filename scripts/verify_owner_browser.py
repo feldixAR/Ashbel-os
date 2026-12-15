@@ -1,0 +1,125 @@
+"""Real browser → actual Flask owner routes/SQLite/CEO entry; isolated
+model, CRM and policy fixtures. It never uses live credentials or provider."""
+from pathlib import Path
+from urllib.parse import urlparse
+from unittest.mock import Mock
+import mimetypes
+import os
+import shutil
+from flask import Flask, send_from_directory
+from sqlalchemy import create_engine
+from sqlalchemy.orm import sessionmaker
+from sqlalchemy.pool import StaticPool
+from playwright.sync_api import sync_playwright
+
+os.environ.update(ENV="test", ENVIRONMENT="test", DATABASE_URL="sqlite:///:memory:",
+                  OS_API_KEY="fixture-private-key", ASHBEL_CRM_WRITEBACK_SOURCE="fixture-source")
+from api.routes import owner_web, owner_chat
+from services.storage import db
+from services.storage.models.memory import MemoryModel
+from services.integrations import governing_spec
+
+root = Path.cwd()
+BASE = "https://owner.test"
+calls = []
+engine = create_engine("sqlite://", poolclass=StaticPool, connect_args={"check_same_thread": False})
+MemoryModel.__table__.create(engine)
+db.SessionLocal = sessionmaker(bind=engine, expire_on_commit=False)
+app = Flask(__name__)
+app.register_blueprint(owner_web.bp, url_prefix="/api")
+client = app.test_client(use_cookies=False)
+owner_chat.runtime.enabled = lambda: True
+owner_chat.load_business_context = lambda: {
+    "health": "read_ok", "snapshot_sha256": "fixture-crm", "actions": [],
+    "decisions": [], "capacity_state": "confirmed"}
+governing_spec.load_governing_spec = lambda: {"health": "read_ok", "revision": "fixture-v1", "text": "fixture"}
+def model(text, state, context, candidates, item, **kw):
+    return {"intent": "answer", "answer": "תשובת מנכ״ל: " + text, "departments": ["finance"]}
+owner_chat._model_answer = model
+owner_chat._review = Mock(return_value={"intent": "business_review", "event_id": "fixture-event", "message": "בדיקה"})
+owner_chat.runtime.get_event = lambda eid: {
+    "source": "fixture-source", "source_ref": "ashbelos:owner-console",
+    "trace_id": "fixture-trace", "status": "analyzed", "output": {
+      "departments": {"finance": {}}, "independent_auditor": {"passed": True},
+      "ai_specialists": {"status": "disabled", "specialists": {}}}}
+@app.get("/")
+def index():
+    return send_from_directory(root/"ui", "index.html")
+@app.get("/ui/<path:path>")
+def assets(path):
+    return send_from_directory(root/"ui", path)
+
+def handle(route):
+    req = route.request
+    path = urlparse(req.url).path
+    headers = req.all_headers()
+    if path.startswith("/api/owner/conversations/") and path.endswith("/messages"):
+        body = req.post_data_json
+        assert not headers.get("x-api-key"), "browser retained key"
+        assert headers.get("x-ashbel-csrf")
+        calls.append((path.split("/")[4], body["request_id"], body["message"]))
+        # Simulate a genuinely lost response AFTER the actual route committed
+        # the receipt. The retry must return the stored result, not execute again.
+        lost = body["message"] == "כשל רשת" and sum(c[2] == "כשל רשת" for c in calls) == 1
+    else:
+        lost = False
+    res = client.open(path, method=req.method, base_url=BASE,
+                      headers=headers, data=req.post_data or None)
+    if lost:
+        assert res.status_code == 200
+        route.abort()
+        return
+    route.fulfill(status=res.status_code, headers=dict(res.headers), body=res.get_data())
+
+with sync_playwright() as p:
+    browser=p.chromium.launch(executable_path=shutil.which("google-chrome") or shutil.which("chromium") or None,args=["--no-sandbox"])
+    ctx=browser.new_context(viewport={"width":393,"height":740},is_mobile=True,has_touch=True)
+    page=ctx.new_page()
+    page.route("https://owner.test/**",handle)
+    errors=[]
+    page.on('pageerror',lambda e:errors.append(str(e)))
+    page.goto("https://owner.test/")
+    page.locator("#apiKeyInput").wait_for()
+    page.locator("#apiKeyInput").fill("fixture-private-key")
+    page.locator("#apiKeySubmit").click()
+    page.locator("#businessChat").wait_for(state="visible")
+    page.locator("#chatSend").wait_for(state="visible")
+    def message(t):
+        page.locator("#chatInput").fill(t)
+        page.locator("#chatSend").click()
+        page.locator("#chatThread .business-chat-message").filter(has_text="תשובת מנכ״ל: "+t).wait_for()
+    message("מה כדאי לעשות אם מפרט השתנה?")
+    message("ואם נמתין למדידה?")
+    message("תיקון, התכוונתי לוויטרינה")
+    first=calls[-1][0]
+    assert all(c[0]==first for c in calls)
+    assert page.locator("#chatThread").inner_text().count("תשובת מנכ״ל:")==3
+    page.locator("#chatReset").click()
+    page.get_by_text("מה תרצה לקדם היום?",exact=True).wait_for()
+    message("נושא אחר לגמרי")
+    assert calls[-1][0]!=first
+    assert "ואם נמתין" not in page.locator("#chatThread").inner_text()
+    page.reload()
+    page.locator("#chatThread .business-chat-message").filter(has_text="תשובת מנכ״ל: נושא אחר לגמרי").wait_for()
+    page.locator("#chatInput").fill("כשל רשת")
+    page.locator("#chatSend").click()
+    page.locator("#chatStatus").get_by_text("החיבור לשרת לא אומת.").wait_for()
+    page.locator("#chatSend").click()
+    page.locator("#chatThread .business-chat-message").filter(has_text="תשובת מנכ״ל: כשל רשת").wait_for()
+    assert calls[-1][1]==calls[-2][1]
+    assert owner_chat._review.call_count == 5, owner_chat._review.call_count
+    assert page.evaluate("Object.values(localStorage).every(v => !v.includes('fixture-private-key')) && Object.values(sessionStorage).every(v => !v.includes('fixture-private-key'))")
+    assert page.evaluate("document.documentElement.scrollWidth <= innerWidth+1")
+    page.locator("#chatLogout").click()
+    page.locator("#apiKeyInput").wait_for(state="visible")
+    assert page.locator("#businessChat").is_hidden()
+    # Desktop login, new conversation. Same fixture only.
+    page.set_viewport_size({"width":1280,"height":800})
+    page.locator("#apiKeyInput").fill("fixture-private-key")
+    page.locator("#apiKeySubmit").click()
+    page.locator("#chatInput").wait_for(state="visible")
+    message("בדיקה במחשב")
+    assert page.evaluate("document.documentElement.scrollWidth <= innerWidth+1")
+    assert not errors, errors
+    print("PASS: real mobile and desktop browser UI; auth, free text, follow-up, correction, new context, reload, same-ID transport retry, no stored key, logout. ACTUAL OWNER ROUTES AND SQLITE; CRM/POLICY/MODEL FIXTURES ONLY.")
+    browser.close()

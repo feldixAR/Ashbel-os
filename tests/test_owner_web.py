@@ -177,10 +177,10 @@ def test_strict_claim_cas_and_expired_conversation(app, monkeypatch):
     cid = new(client, csrf)
     # Reuse actual existing memory table's primary-key/atomic compare-and-swap.
     key = str(uuid.uuid4())
-    MemoryStore.strict_create("fixture", key, {"pending": False})
-    assert MemoryStore.strict_cas("fixture", key, 1, {"pending": True})
-    assert not MemoryStore.strict_cas("fixture", key, 1, {"pending": True})
-    assert MemoryStore.strict_read("fixture", key) == ({"pending": True}, 2)
+    owner_web.MemoryStore.strict_create("fixture", key, {"pending": False})
+    assert owner_web.MemoryStore.strict_cas("fixture", key, 1, {"pending": True})
+    assert not owner_web.MemoryStore.strict_cas("fixture", key, 1, {"pending": True})
+    assert owner_web.MemoryStore.strict_read("fixture", key) == ({"pending": True}, 2)
     original = owner_web._now()
     monkeypatch.setattr(owner_web, "_now", lambda: original + owner_web.CONVERSATION_SECONDS + 1)
     assert client.get(f"/api/owner/conversations/{cid}", base_url=BASE).status_code == 404
