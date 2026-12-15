@@ -128,7 +128,7 @@ def test_lost_response_holds_claim_and_never_replays(app, monkeypatch):
     assert engine.call_count == 1
 
 
-@pytest.mark.parametrize("intent", ["answer", "revision"])
+@pytest.mark.parametrize("intent", ["answer", "research", "revision", "draft", "investigate"])
 def test_live_policy_gates_and_real_shared_ceo_entry(app, monkeypatch, intent):
     from services.integrations import governing_spec
     client = app.test_client()
@@ -142,17 +142,27 @@ def test_live_policy_gates_and_real_shared_ceo_entry(app, monkeypatch, intent):
     policy = Mock(return_value={"health": "read_ok", "revision": "spec-one", "text": "fixture"})
     monkeypatch.setattr(owner_chat, "load_business_context", live)
     monkeypatch.setattr(governing_spec, "load_governing_spec", policy)
-    model = Mock(return_value={"intent": intent, "answer": "המלצה לדוגמה", "departments": ["finance"]})
+    answer = {"intent": "answer" if intent == "investigate" else intent, "answer": "המלצה לדוגמה", "departments": ["finance"]}
+    model = Mock(return_value=answer)
+    if intent == "investigate":
+        model.side_effect = lambda *args, **kw: answer if kw.get("tool_results") is not None else {"intent": "investigate", "steps": [{"intent": "tasks"}]}
+        def step_tool(*args, **kwargs):
+            assert args[2]["owner_defer_models"] is True
+            return owner_chat._receipt({}, "בדיקה דטרמיניסטית")
+        monkeypatch.setattr(owner_chat, "_execute_plan", step_tool)
     monkeypatch.setattr(owner_chat, "_model_answer", model)
     review = Mock(return_value={"intent": "business_review", "event_id": "fixture-event", "message": "review"})
     monkeypatch.setattr(owner_chat, "_review", review)
     import hashlib
     draft_digest = hashlib.sha256("המלצה לדוגמה".encode()).hexdigest()
     event = {"source": "isolated_fixture", "source_ref": "ashbelos:owner-console",
-             "trace_id": "fixture-trace", "status": "analyzed", "output": {
+             "trace_id": "fixture-trace", "status": "analyzed",
+             "facts": {"spec_revision": "spec-one", "review_roles": ["finance"], "owner_review_refs": [], "ceo_draft_sha256": draft_digest}, "output": {
+                 "source_fingerprint": "crm-fixture",
                  "departments": {"finance": {}}, "independent_auditor": {"passed": True},
                  "ceo_decision": {"review_message": "תוצאה מאומתת מהמקור"},
                  "ai_specialists": {"status": "qa_verified_advice_only",
+                 "coverage": {"reviewed_refs": ["A1"], "selected_roles": ["finance"], "record_scope": "whole_selected_work_records_contact_redacted", "record_digest": "digest"},
                  "qa": {"passed": True, "task_id": "fixture-qa",
                         "status": "provider_checked", "provider_response_id": "fixture-qa-response",
                         "model": "fixture-model", "measured_usage": {"output_tokens": 10},
@@ -167,6 +177,7 @@ def test_live_policy_gates_and_real_shared_ceo_entry(app, monkeypatch, intent):
     assert evidence["spec_revision"] == "spec-one"
     assert evidence["model_status"] == "specialist_advice_qa_verified"
     assert evidence["ceo_draft_status"] == "verified" and evidence["qa_scope"] == "ceo_draft_and_specialist_advice"
+    assert evidence["runs"][0]["source_and_role_assurance"] is True
     assert "המלצה לדוגמה" in r.json["data"]["message"]
     assert evidence["runs"][0]["qa_task_id"] == "fixture-qa"
     assert evidence["runs"][0]["qa_provider_response_id"] == "fixture-qa-response"
@@ -176,17 +187,20 @@ def test_live_policy_gates_and_real_shared_ceo_entry(app, monkeypatch, intent):
     assert review.call_args.args[1]["owner_ceo_draft"] == "המלצה לדוגמה"
     assert review.call_args.kwargs["source_ref"] == "ashbelos:owner-console"
     policy.return_value = {"health": "read_ok", "revision": "spec-two", "text": "fixture changed"}
-    event["output"]["ai_specialists"]["qa"]["ceo_passed"] = False
+    event["facts"]["spec_revision"] = "spec-two"
+    # Even a passed provider QA cannot validate missing record coverage.
+    event["output"]["ai_specialists"]["coverage"] = {}
     second = send(client, csrf, cid, "ואם המחיר לא סופי?").json["data"]
     assert second["evidence"]["spec_revision"] == "spec-two"
     assert second["evidence"]["ceo_draft_status"] == "not_verified"
     assert "המלצה לדוגמה" not in second["message"] and "תוצאה מאומתת מהמקור" in second["message"]
     policy.return_value = {"health": "unavailable"}
     assert send(client, csrf, cid, "מה השתנה?").status_code == 503
-    assert model.call_count == 2
+    expected_calls = 4 if intent == "investigate" else 2
+    assert model.call_count == expected_calls
     live.return_value = {"health": "unavailable"}
     assert send(client, csrf, cid, "אפשר להתקדם?").status_code == 503
-    assert model.call_count == 2
+    assert model.call_count == expected_calls
 
 
 def test_strict_claim_cas_and_expired_conversation(app, monkeypatch):
@@ -215,3 +229,52 @@ def test_freeform_owner_followup_uses_provider_json_contract(monkeypatch):
     assert response["answer"] == "העסקאות נפרדות"
     assert model.call_args.kwargs["output_schema"] == owner_chat._OWNER_PLAN_SCHEMA
     assert "investigate" in owner_chat._OWNER_PLAN_SCHEMA["properties"]["intent"]["enum"]
+
+
+def test_supplier_domain_coverage_overrides_model_sales_guess(monkeypatch):
+    supplier = {"subject": "הכשרת ספק חלופי", "kind": "supplier", "action": "הצעת ייצור של אלפא בטא, לבדוק התקנה", "status": "חסר", "evidence": {"range": "S14"}}
+    customer = {"subject": "משפחת כהן", "kind": "customer", "action": "בחירת פרופילים", "status": "המתנה", "evidence": {"range": "S2"}}
+    context = {"actions": [supplier, customer]}
+    review = Mock(return_value={"intent": "business_review", "event_id": "e", "message": "native"})
+    monkeypatch.setattr(owner_chat, "_review", review)
+    plan = {"intent": "draft", "departments": ["sales", "finance"], "evidence_refs": ["S14"]}
+    returned = owner_chat._review_generated_reply("fixture", context, [supplier, customer],
+        "מה חסר כדי להכשיר ספק אלפא בטא?", plan, "בדיקת התקנה")
+    assert returned["event_id"] == "e"
+    assert review.call_args.kwargs["roles"][0] == "procurement"
+    assert review.call_args.args[1]["owner_review_refs"] == ["S14"]
+    plan["evidence_refs"] = ["invented"]
+    assert owner_chat._review_generated_reply("fixture", context, [supplier, customer],
+        "מה חסר כדי להכשיר ספק אלפא בטא?", plan, "בדיקת התקנה") == {}
+    assert review.call_count == 1
+
+
+def test_selected_supplier_records_unabridged_and_bounded(monkeypatch):
+    import hashlib
+    from services.business_events import ai_specialists as ai
+    monkeypatch.setattr(ai, "enabled", lambda: True)
+    draft = "נדרש אימות"
+    event = {"source_ref": "ashbelos:owner-console", "event_type": "source.snapshot", "source": "fixture", "facts": {
+        "review_scope": "portfolio", "review_roles": ["procurement", "finance"], "owner_review_refs": ["S14"],
+        "ceo_draft_sha256": hashlib.sha256(draft.encode()).hexdigest()}}
+    context = {"health": "read_ok", "snapshot_sha256": "fixture", "governing_spec": {"health": "read_ok", "revision": "r", "text": "policy"},
+               "owner_ceo_draft": draft, "actions": [
+        {"kind": "customer", "subject": "other", "evidence": {"range": "S2"}, "status": "unrelated"},
+        {"kind": "supplier", "subject": "supplier", "evidence": {"range": "S14"}, "status": "open",
+         "action": "x" * 300 + " material gate", "history": "y" * 600 + " later dated evidence"}]}
+    specialist = Mock(return_value={"status": "completed_advice_only"})
+    qa = Mock(return_value={"passed": True, "ceo_passed": True})
+    monkeypatch.setattr(ai, "_traced", specialist)
+    monkeypatch.setattr(ai, "_traced_qa", qa)
+    result = ai.run_for_owner_review(event, context, ["sales", "finance", "procurement"], "trace")
+    assert result["status"] == "qa_verified_advice_only"
+    assert result["coverage"]["reviewed_refs"] == ["S14"] and result["coverage"]["selected_roles"] == ["procurement", "finance"]
+    assert qa.call_args.args[2]["selected_live_records"][0]["action"].endswith("material gate")
+    assert qa.call_args.args[2]["selected_live_records"][0]["history"].endswith("later dated evidence")
+    assert specialist.call_count == 2 and qa.call_count == 1
+    context["actions"][1]["history"] = "z" * 20000
+    blocked = ai.run_for_owner_review(event, context, ["sales", "finance", "procurement"], "trace")
+    assert blocked["reason"] == "coverage_budget_exceeded"
+    assert specialist.call_count == 2 and qa.call_count == 1
+    event["facts"]["owner_defer_models"] = True
+    assert ai.run_for_owner_review(event, context, ["procurement"], "trace")["status"] == "deferred_to_final_review"
