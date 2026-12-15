@@ -316,6 +316,12 @@ class DepartmentExpert(BaseAgent):
                         or reconciliation.get("lead_review") != context.get("lead_review")
                         or reconciliation.get("source_version") != context.get("source_version")):
                     violations.append("management_reconciliation_mismatch")
+                request_id = facts.get("project_request_id")
+                if request_id and (reconciliation.get("project_request_id") != request_id
+                                   or reconciliation.get("executed_roles") != sorted(departments)
+                                   or reconciliation.get("trace_id") != previous.get("trace_id")
+                                   or any(not item.get("task_id") for item in departments.values())):
+                    violations.append("project_review_trace_mismatch")
             if decision.get('review_scope') == 'portfolio':
                 work = [item for item in [*context['actions'], *context.get('lead_followups', [])]
                         if item['disposition'] != 'completed']
