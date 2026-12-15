@@ -379,7 +379,10 @@ def respond(text, state):
         and (re.search(r"\d{3,4}\s*[×xX*]\s*\d{3,4}", message)
              or "מפרט חדש" in message or "קיבלתי מפרט" in message)
     )
-    if pricing_input and plan["intent"] not in {"pricing", "investigate"}:
+    pricing_step = (plan["intent"] == "pricing" or
+                    (plan["intent"] == "investigate"
+                     and any(step.get("intent") == "pricing" for step in plan.get("steps", []))))
+    if pricing_input and not pricing_step:
         return _receipt({"intent": "business_pricing", "pricing_status": "blocked"},
                         "מפרט חדש מחייב חילוץ כל הפתחים ובדיקת מחיר מקור לפני סכום. "
                         "הכלי לא אימת עדיין מחיר לכל הפרטים, לכן לא נוצר תמחור או הצעה.")
@@ -401,7 +404,11 @@ def respond(text, state):
         data = payload["data"]
         if data.get("crm_cell"):
             verified_write = {key: data[key] for key in ("crm_cell", "event_id") if key in data}
-        results.append({"tool": step["intent"], "status": "verified", "detail": data["message"][:1800],
+        # HTTP success is transport success, not a verified price.
+        pricing_status = data.get("pricing_status") if step["intent"] == "pricing" else None
+        evidence_status = ("reference_only" if pricing_status == "reference_only"
+                           else "unverified" if step["intent"] == "pricing" else "verified")
+        results.append({"tool": step["intent"], "status": evidence_status, "detail": data["message"][:1800],
                         "departments": data.get("departments", [])})
         if data.get("event_id"):
             event_ids.append(data["event_id"])
@@ -411,6 +418,16 @@ def respond(text, state):
                 role: {"summary": finding.get("summary"), "status": finding.get("status")}
                 for role, finding in output.get("departments", {}).items()
             }
+    if any(result["tool"] == "pricing" for result in results):
+        # Never ask a model to promote a blocked/reference-only pricing result
+        # to a verified quote. Preserve the actual tool receipts, including
+        # other permitted actions and failures, without another model call.
+        detail = "\n\n".join(result["detail"] for result in results if result.get("detail"))
+        pricing_status = ("reference_only" if all(result["status"] == "reference_only"
+                          for result in results if result["tool"] == "pricing") else "blocked")
+        return _receipt({"intent": "business_investigation", "event_ids": event_ids,
+                         "pricing_status": pricing_status, **verified_write},
+                        detail or "לא התקבלה תוצאת תמחור מאומתת.", item["subject"] if item else None)
     answer = _model_answer(message, state, context, candidates, item, tool_results=results)
     if answer and answer.get("answer"):
         receipts = [result["detail"] for result in results if result["tool"] in {"update", "external_action"}]
