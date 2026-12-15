@@ -16,6 +16,17 @@ from services.business_events.departments import CONTRACTS
 log = logging.getLogger(__name__)
 OWNER_SPECIALIST_TIMEOUT = 20
 OWNER_QA_TIMEOUT = 18
+# Rebalance the existing input/output budget: the full rules are already
+# loaded by the CEO and native gate. Avoid cutting off structured Hebrew.
+OWNER_RULES_CHARS = 2200
+OWNER_SPECIALIST_TOKENS = 480
+OWNER_QA_TOKENS = 220
+
+
+class IncompleteProviderOutput(RuntimeError):
+    def __init__(self, trace):
+        super().__init__("provider_output_incomplete")
+        self.trace = trace
 
 ROLES = ("sales", "engineering", "procurement", "pricing", "operations",
          "finance", "marketing", "strategy", "pmo", "knowledge")
@@ -26,7 +37,7 @@ def enabled():
     return os.getenv("ASHBEL_AI_SPECIALISTS_ENABLED", "false").lower() == "true"
 
 
-def _invoke_model(name, system, prompt, max_tokens=360, timeout=7):
+def _invoke_model(name, system, prompt, max_tokens=360, timeout=7, *, structured=False):
     provider = os.getenv("ASHBEL_SPECIALIST_PROVIDER", "anthropic").strip().lower()
     if provider == "openai":
         from services.business_events.openai_responses import invoke
@@ -39,8 +50,16 @@ def _invoke_model(name, system, prompt, max_tokens=360, timeout=7):
     model = get_model(name)
     if model is None:
         raise RuntimeError("model_not_registered")
+    options = {}
+    if structured:
+        # Reuse the provider-neutral, static result contracts. Never embed
+        # CRM data or customer names in a cached schema.
+        from services.business_events.openai_responses import SPECIALIST_SCHEMA, QA_SCHEMA
+        options["output_schema"] = QA_SCHEMA if name == "claude_sonnet" else SPECIALIST_SCHEMA
     result = model_router.call_model(model, system, prompt, max_tokens,
-                                     use_cache=False, timeout=timeout)
+                                     use_cache=False, timeout=timeout, **options)
+    if getattr(result, "stop_reason", None) in {"max_tokens", "refusal"}:
+        raise IncompleteProviderOutput(_provider_trace(result, name))
     if not isinstance(result, str) or not result.strip() or result.strip() == FALLBACK_RESPONSE:
         raise RuntimeError("model_unavailable")
     # str.strip() discards the provider metadata on a str subclass.
@@ -72,7 +91,8 @@ def _provider_trace(answer, default_model):
     if getattr(answer, "provider", None):
         trace.update(provider=answer.provider,
                      provider_response_id=answer.provider_response_id,
-                     measured_usage=answer.measured_usage)
+                     measured_usage=answer.measured_usage,
+                     stop_reason=getattr(answer, "stop_reason", None))
     return trace
 
 
@@ -105,7 +125,9 @@ def _payload(event, context):
         "source_ref": event.get("source_ref"),
         "source_fingerprint": context.get("snapshot_sha256"),
         "spec_revision": rules.get("revision"),
-        "rules_excerpt": _rules_excerpt(str(rules.get("text") or ""))
+        "rules_excerpt": _rules_excerpt(str(rules.get("text") or ""),
+                                        budget=OWNER_RULES_CHARS if event.get("source_ref") ==
+                                        "ashbelos:owner-console" else 4000)
             if rules.get("health") == "read_ok" else "",
         "scope": (event.get("facts") or {}).get("review_scope"),
         "owner_question": str((event.get("facts") or {}).get("owner_question") or "")[:650],
@@ -161,13 +183,16 @@ def _traced(role, event, context, trace_id, source):
                   "No contact, spending, changing records or binding quotes. "
                   "Reply strict JSON keys role, assessment, next_action, "
                   "missing (up to 3 strings), evidence_refs (copy exact allowed_refs). "
-                  "Use concise Hebrew: assessment and next_action each one short sentence. "
+                  "Output only the JSON object. In Hebrew use at most 55 characters "
+                  "each for assessment and next_action, at most one missing item under "
+                  "30 characters (or []), exactly one relevant allowed_refs entry. "
                   "Do not quote money amounts, URLs or claim that any action occurred.")
         kwargs = {}
         if event.get("source_ref") == "ashbelos:owner-console":
             from routing.model_router import bounded_timeout
-            kwargs["timeout"] = bounded_timeout(
-                OWNER_SPECIALIST_TIMEOUT, context.get("owner_model_deadline"), reserve=OWNER_QA_TIMEOUT)
+            kwargs.update(timeout=bounded_timeout(
+                OWNER_SPECIALIST_TIMEOUT, context.get("owner_model_deadline"), reserve=OWNER_QA_TIMEOUT),
+                          max_tokens=OWNER_SPECIALIST_TOKENS, structured=True)
         answer = _invoke_model("claude_haiku", system,
                                json.dumps(source, ensure_ascii=False), **kwargs)
         output.update(_provider_trace(answer, "claude_haiku"))
@@ -192,7 +217,7 @@ def _traced(role, event, context, trace_id, source):
     return output
 
 
-def _independent_qa(source, answers, *, timeout=6):
+def _independent_qa(source, answers, *, timeout=6, structured=False):
     if not answers:
         return {"passed": False, "reason": "no_verified_specialists"}
     trace = {}
@@ -201,9 +226,10 @@ def _independent_qa(source, answers, *, timeout=6):
             "claude_sonnet",
             "You are independent QA. Reject unsupported specialist evidence, "
             "money, outward action and missing source. Reply strict JSON with "
-            "passed (boolean) and reason (short text). Read-only.",
+            "passed (boolean) and reason (one short Hebrew phrase, up to 45 characters). Read-only.",
             json.dumps({"source": source, "specialists": answers}, ensure_ascii=False),
-            max_tokens=190, timeout=timeout,
+            max_tokens=OWNER_QA_TOKENS if structured else 190, timeout=timeout,
+            **({"structured": True} if structured else {}),
         )
         trace = _provider_trace(raw, "claude_sonnet")
         fence = chr(96) * 3
@@ -237,7 +263,8 @@ def _traced_qa(event, trace_id, source, accepted, *, deadline=None):
     try:
         if event.get("source_ref") == "ashbelos:owner-console":
             from routing.model_router import bounded_timeout
-            qa = _independent_qa(source, accepted, timeout=bounded_timeout(OWNER_QA_TIMEOUT, deadline))
+            qa = _independent_qa(source, accepted, timeout=bounded_timeout(OWNER_QA_TIMEOUT, deadline),
+                                 structured=True)
         else:
             qa = _independent_qa(source, accepted)
     except TimeoutError:
