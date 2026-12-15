@@ -881,8 +881,8 @@ def test_owner_specialist_provider_receipts_and_bounded_latency(monkeypatch):
             if "independent QA" in kwargs["system"]:
                 output, receipt = {"passed": True, "reason": "מקור תקין"}, "fixture-qa-receipt"
             else:
-                output = {"role": "sales", "assessment": "חסר מידע", "next_action": "בדיקה פנימית",
-                          "missing": ["אישור"], "evidence_refs": ["fixture-range"]}
+                output = {"assessment": "חסר מידע", "next_action": "בדיקה פנימית",
+                          "missing": ["אישור"], "evidence_index": 1}
                 receipt = "fixture-specialist-receipt"
             return SimpleNamespace(content=[SimpleNamespace(type="text", text=json.dumps(output))],
                                    id=receipt, model=kwargs["model"], stop_reason="end_turn",
@@ -904,7 +904,8 @@ def test_owner_specialist_provider_receipts_and_bounded_latency(monkeypatch):
     assert calls == [20, 18]
     assert formats[0][0] == 480 and formats[1][0] == 220
     assert formats[0][1]["type"] == formats[1][1]["type"] == "json_schema"
-    assert formats[0][1]["schema"]["required"] == ["role", "assessment", "next_action", "missing", "evidence_refs"]
+    assert formats[0][1]["schema"]["required"] == ["assessment", "next_action", "missing", "evidence_index"]
+    assert finding["evidence_refs"] == ["fixture-range"] and finding["role"] == "sales"
     assert formats[1][1]["schema"]["required"] == ["passed", "reason"]
     assert finding["stop_reason"] == qa["stop_reason"] == "end_turn"
     with get_session() as s:
@@ -961,3 +962,18 @@ def test_truncated_provider_response_never_becomes_verified_advice(monkeypatch):
         specialists._invoke_model("claude_haiku", "system", "prompt", structured=True)
     assert e.value.trace["provider_response_id"] == "fixture-truncated"
     assert e.value.trace["stop_reason"] == "max_tokens"
+
+
+def test_owner_specialist_index_maps_only_to_actual_source():
+    from services.business_events import ai_specialists as specialists
+    data = {"assessment": "חסר מידע", "next_action": "לאמת תכולה", "missing": [],
+            "evidence_index": 2}
+    refs = ["'תור עבודה'!A2:H2", "'תור עבודה'!A5:H5"]
+    accepted = specialists._validated(json.dumps(data), "finance", refs, indexed=True)
+    assert accepted["role"] == "finance" and accepted["evidence_refs"] == [refs[1]]
+    for bad in (0, 3, True, "1", None):
+        with pytest.raises(ValueError, match="invalid_evidence_index"):
+            specialists._validated(json.dumps({**data, "evidence_index": bad}),
+                                   "finance", refs, indexed=True)
+    with pytest.raises(ValueError, match="unsupported_outbound_or_money_claim"):
+        specialists._validated(json.dumps({**data, "next_action": "שלחתי"}), "finance", refs, indexed=True)
