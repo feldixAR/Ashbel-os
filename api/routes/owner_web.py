@@ -145,8 +145,35 @@ def _chat_id(owner, conversation):
 
 
 def _public_turn(text, data):
-    return {"user": text[:1800], "assistant": data["message"][:4096],
+    return {"user": text[:1800], "assistant": data["message"],
             "evidence": data.get("evidence", {})}
+
+
+def _history_turns(state):
+    # Successful replies already live in the durable idempotency receipts.
+    # Display their complete original content, not the bounded model context.
+    turns = []
+    for turn in state["turns"]:
+        if "receipt_id" in turn:
+            receipt = state["receipts"][turn["receipt_id"]]
+            if receipt["status"] != 200 or receipt["hash"] != _digest(turn["user"]):
+                raise ValueError("invalid_history_receipt")
+            turns.append(_public_turn(turn["user"], receipt["data"]))
+        elif len(turn.get("assistant", "")) == 4096:
+            # Pre-upgrade inline history may be truncated. Recover only an
+            # unambiguous exact receipt; never join two different answers.
+            matches = [r["data"] for r in state["receipts"].values()
+                       if r["status"] == 200 and r["hash"] == _digest(turn["user"])
+                       and r["data"]["message"][:4096] == turn["assistant"]
+                       and r["data"].get("evidence", {}) == turn.get("evidence", {})]
+            if matches and all(m == matches[0] for m in matches):
+                turns.append(_public_turn(turn["user"], matches[0]))
+            else:
+                turns.append({**turn, "assistant": turn["assistant"] +
+                              "\n\n[תשובה קודמת עשויה להיות חלקית; לא אומתה השלמתה.]"})
+        else:
+            turns.append(turn)
+    return turns
 
 
 @bp.post("/owner/conversations")
@@ -175,7 +202,7 @@ def read_conversation(identifier):
         if not record or record[0].get("expires", 0) <= _now():
             return _failure("השיחה אינה זמינה; אפשר לפתוח שיחה חדשה.", 404)
         state = record[0]
-        return _response({"conversation_id": identifier, "turns": state["turns"],
+        return _response({"conversation_id": identifier, "turns": _history_turns(state),
                           "pending": bool(state.get("pending"))})
     except Exception:
         return _failure("לא ניתן לקרוא את השיחה כרגע.", 503)
@@ -246,7 +273,7 @@ def send_message(identifier):
             public = {k: data[k] for k in ("message", "intent", "evidence", "subject", "crm_cell")
                       if k in data}
             receipt = {"hash": digest, "status": 200, "data": public}
-            state["turns"] = (state["turns"] + [_public_turn(text, public)])[-12:]
+            state["turns"] = (state["turns"] + [{"user": text, "receipt_id": rid}])[-12:]
         else:
             # An explicit engine error is a recorded outcome, not a success.
             # Source failures are safe to retry with a new request after recovery.

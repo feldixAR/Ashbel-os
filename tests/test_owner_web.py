@@ -114,6 +114,48 @@ def test_context_followup_correction_reset_and_retry(app, monkeypatch):
     assert len(history) == 5 and history[0]["user"].startswith("נושא א")
 
 
+def test_long_report_history_and_replay_preserve_complete_message(app, monkeypatch):
+    client = app.test_client()
+    csrf = login(client)
+    cid = new(client, csrf)
+    question = "בדוק פערי מפרט ועלויות"
+    message = ("שורת מפרט ומידות — נדרשת בדיקה.\n" * 250 +
+               "אין רווח מאומת או הצעה מחייבת ללא עלות ייצור והתקנה.")
+    assert len(message) > 4096
+    engine = Mock(return_value=None)
+    def respond(*args, **kwargs):
+        engine(*args, **kwargs)
+        return ok({"message": message, "intent": "project_spec_audit",
+                   "evidence": {"qa_scope": "not_verified", "spec_revision": "fixture"}})
+    monkeypatch.setattr(owner_chat, "respond", respond)
+    rid = str(uuid.uuid4())
+    result = send(client, csrf, cid, question, rid)
+    assert result.status_code == 200
+    data = result.json["data"]
+    assert data["message"] == message
+    history = client.get(f"/api/owner/conversations/{cid}", base_url=BASE)
+    assert history.status_code == 200
+    assert history.json["data"]["turns"] == [
+        {"user": question, "assistant": message, "evidence": data["evidence"]}]
+    assert send(client, csrf, cid, question, rid).json["data"] == data
+    assert engine.call_count == 1
+
+
+def test_legacy_truncated_history_restored_only_from_matching_receipt():
+    question = "בדוק מפרט"
+    prefix = "א" * 4096
+    message = prefix + "\nאין עלויות מאומתות"
+    evidence = {"qa_scope": "not_verified"}
+    data = {"message": message, "evidence": evidence}
+    turn = {"user": question, "assistant": prefix, "evidence": evidence}
+    receipt = {"status": 200, "hash": owner_web._digest(question), "data": data}
+    state = {"turns": [turn], "receipts": {"old": receipt}}
+    assert owner_web._history_turns(state)[0]["assistant"] == message
+    state["receipts"]["other"] = {**receipt, "data": {**data, "message": prefix + "ב"}}
+    assert owner_web._history_turns(state)[0]["assistant"].endswith(
+        "[תשובה קודמת עשויה להיות חלקית; לא אומתה השלמתה.]")
+
+
 def test_lost_response_holds_claim_and_never_replays(app, monkeypatch):
     client = app.test_client()
     csrf = login(client)
