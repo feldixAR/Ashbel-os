@@ -22,7 +22,10 @@ const API = (() => {
       if (loginKey || legacyKey) headers['X-API-Key'] = loginKey || legacyKey;
       if (csrf) headers['X-Ashbel-CSRF'] = csrf;
       const opts = { method, headers, credentials: 'same-origin', cache: 'no-store' };
-      if (body !== null) opts.body = JSON.stringify(body);
+      if (body instanceof FormData) {
+        delete headers['Content-Type'];
+        opts.body = body;
+      } else if (body !== null) opts.body = JSON.stringify(body);
       const res = await fetch(BASE + path, opts);
       const json = await res.json();
       if (!res.ok) json._status = res.status;
@@ -50,6 +53,12 @@ const API = (() => {
     ownerLogout: () => session('DELETE'),
     newConversation: () => request('POST', '/owner/conversations', {}),
     conversation: id => request('GET', '/owner/conversations/' + encodeURIComponent(id)),
+    ownerDocument: (id, file, requestId) => {
+      const data = new FormData();
+      data.append('document', file);
+      data.append('request_id', requestId);
+      return request('POST', '/owner/conversations/' + encodeURIComponent(id) + '/messages', data);
+    },
     ownerMessage: (id, message, requestId) => request('POST',
       '/owner/conversations/' + encodeURIComponent(id) + '/messages',
       { message, request_id: requestId }),

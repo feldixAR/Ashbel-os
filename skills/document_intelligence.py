@@ -321,3 +321,84 @@ def _missing_from_cell(value: str) -> bool:
     if not v:
         return True
     return v in ("no", "false", "0", "חסר", "אין", "missing")
+
+
+def review_owner_spec(content, extension):
+    """Read-only evidence, separate from lead normalization and model prompts."""
+    import hashlib
+    import re
+    digest = hashlib.sha256(content).hexdigest()
+    evidence = {"document_sha256": digest, "pricing_status": "blocked",
+                "qa_scope": "visual_review_required", "format": extension}
+    if extension in ("jpg", "jpeg", "png"):
+        from PIL import Image
+        with Image.open(io.BytesIO(content), formats=["JPEG", "PNG"]) as image:
+            if image.format != ("PNG" if extension == "png" else "JPEG"):
+                raise ValueError("format")
+            width, height = image.size
+            if width * height > 25000000:
+                raise ValueError("size")
+            image.verify()
+        with Image.open(io.BytesIO(content)) as image:
+            image.load()
+        evidence.update(pages=1, candidates=[], unreadable_pages=[1])
+        lines = [f"תמונה {width}×{height} פיקסלים. אין פענוח חזותי מאומת."]
+    else:
+        if extension != "pdf" or not content.startswith(b"%PDF-"):
+            raise ValueError("format")
+        import pdfplumber
+        candidates, unreadable, unresolved = [], [], []
+        with pdfplumber.open(io.BytesIO(content)) as doc:
+            pages = len(doc.pages)
+            if not 1 <= pages <= 50:
+                raise ValueError("pages")
+            for page in doc.pages:
+                number = page.page_number
+                text = page.extract_text() or ""
+                if not text.strip():
+                    unreadable.append(number)
+                    continue
+                sizes, ids = [], []
+                for line in text.splitlines():
+                    line = line.strip()
+                    size = re.fullmatch(r"(?:מידות\s*:?\s*)?([0-9]{1,5})\s*[/xX×]\s*([0-9]{1,5})(?:\s*:?\s*תודימ)?", line)
+                    if size and (line.startswith("מידות") or line.endswith("תודימ")):
+                        sizes.append(size.groups())
+                    ident = re.fullmatch(r"(?:מספר\s*:?\s*([0-9]{1,4})|([0-9]{1,4})\s*:?\s*רפסמ)", line)
+                    if ident:
+                        ids.append(ident[1] or ident[2])
+                if len(sizes) != 1 or len(ids) != 1 or min(map(int, sizes[0])) <= 0:
+                    unresolved.append(number)
+                    continue
+                # Repeated horizontal dimensions above the schedule are a
+                # review signal only. Never substitute them for stated sizes.
+                from collections import Counter
+                words = page.extract_words()
+                widths = Counter(w["text"] for w in words if w["upright"]
+                                 and w["top"] < page.bbox[1] + page.height / 2
+                                 and re.fullmatch(r"[1-9][0-9]{1,4}", w["text"]))
+                other = [value for value, count in widths.items()
+                         if count >= 2 and value != sizes[0][0]]
+                candidates.append({"page": number, "opening": ids[0], "raw_pair": list(sizes[0]),
+                                   "other_repeated_dimensions": other[:5]})
+        evidence.update(pages=pages, candidates=candidates, unreadable_pages=unreadable,
+                        unresolved_pages=unresolved)
+        lines = [f"נבדקו {pages} עמודים. נמצאו {len(candidates)} צמדי מידות מסומנים."]
+        for row in candidates:
+            if row["other_repeated_dimensions"]:
+                lines.append(f"חשד לסתירה בפתח {row['opening']} בעמוד {row['page']}. "
+                             f"בשדה המידות מופיע {row['raw_pair'][0]} ובחלק העליון חוזר "
+                             + ", ".join(row["other_repeated_dimensions"]) +
+                             ". יש לברר את הרוחב מול המתכנן לפני תמחור.")
+        if unreadable:
+            lines.append("ללא טקסט קריא בעמודים " + ", ".join(map(str, unreadable)))
+        if unresolved:
+            lines.append("זיהוי הפתח או המידות דורש בירור בעמודים " + ", ".join(map(str, unresolved)))
+        if candidates:
+            lines.append("מידות כפי שנקראו, לפני אימות יחידות וכיוון")
+            for row in candidates:
+                lines.append(f"עמוד {row['page']} · פתח {row['opening']} · " + " / ".join(row["raw_pair"]))
+    lines.extend(["נדרשת בדיקה חזותית של הפתחים, הכמויות והתכולה מול המקור לפני תמחור.",
+                  "לא נוצר מחיר או עדכון לקוח. הקובץ עצמו לא נשמר.",
+                  "מזהה מקור " + digest[:12]])
+    return {"intent": "document_review", "message": "\n".join(lines), "evidence": evidence}
