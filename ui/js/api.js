@@ -48,6 +48,7 @@ const API = (() => {
     clearKey() { legacyKey = ''; },
     hasKey() { return !!legacyKey; },
     isRemembered() { return false; },
+    ownerOverview: () => request('GET', '/owner/overview'),
     ownerSession: () => session('GET'),
     ownerLogin: key => session('POST', key),
     ownerLogout: () => session('DELETE'),

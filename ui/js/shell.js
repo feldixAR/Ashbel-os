@@ -93,6 +93,113 @@ const Shell = (() => {
     const status = document.getElementById('chatStatus');
     const fileInput = document.getElementById('chatFile');
     const attach = document.getElementById('chatAttach');
+    const desk = document.getElementById('ownerDesk');
+    const openDesk = document.getElementById('deskOpen');
+    const nav = document.getElementById('deskNav');
+    const body = document.getElementById('deskBody');
+    let generation = 0;
+    function add(parent, tag, text, cls) {
+      const el = document.createElement(tag);
+      if (cls) el.className = cls;
+      if (text != null) el.textContent = text;
+      parent.appendChild(el);
+      return el;
+    }
+    function cards(rows) {
+      const grid = add(body, 'div', null, 'deskGrid');
+      for (const [label, value, note] of rows) {
+        const tile = add(grid, 'div', null, 'deskTile');
+        add(tile, 'span', label);
+        add(tile, 'b', value ?? 'לא ידוע');
+        if (note) add(tile, 'small', note);
+      }
+    }
+    function scenario() {
+      add(body, 'h3', 'בדיקת עסקה · אומדן מקומי בלבד');
+      add(body, 'small', 'שקלים לפני מע״מ. אין שמירה או שינוי מחירון. יש להזין אפס במפורש כשאין עלות. אין להחיל הנחה שנייה על מחיר נטו.');
+      const grid = add(body, 'div', null, 'deskGrid');
+      const fields = ['מכירה','ייצור זכאי לפני הנחה','ייצור אחר נטו','הנחת תרחיש באחוזים','מדידה והתקנה','הובלה, הוצאות ורזרבה','תקבולים עד התשלום הראשון','תשלומים עד אותו מועד'].map(label => {
+        const node = add(add(grid,'label',label,'deskTile'),'input');
+        node.inputMode = 'decimal'; node.dir = 'ltr'; node.autocomplete = 'off';
+        return node;
+      });
+      const result = add(body,'div',null,'deskNote');
+      const money = n => (n/100).toLocaleString('he-IL',{maximumFractionDigits:2}) + ' ₪';
+      function compute() {
+        const values = fields.map(f => /^\d{1,8}(?:\.\d{1,2})?$/.test(f.value.trim()) ? Math.round(Number(f.value)*100) : NaN);
+        const [sale,base,other,rate,install,extra,inflow,outflow] = values;
+        result.replaceChildren();
+        if (!values.slice(0,6).every(Number.isFinite) || !sale || rate>10000 || base+other<=0) {
+          result.textContent = 'נדרשים מחיר מכירה וייצור חיוביים, כל העלויות והנחה בין 0 ל־100. אין תוצאה לפני השלמה.';
+          return;
+        }
+        const cost = base+other+install+extra, saving = Math.round(base*rate/10000);
+        const profit = sale-cost+saving;
+        add(result,'b','רווח ללא הנחה ' + money(sale-cost));
+        add(result,'p','חיסכון מותנה ' + money(saving) + ' · עלות בתרחיש ' + money(cost-saving));
+        add(result,'b',(profit<0?'הפסד':'רווח')+' בתרחיש '+money(Math.abs(profit))+' · '+(100*profit/sale).toFixed(1)+'% מהמכירה');
+        add(result,'p',Number.isFinite(inflow+outflow) && inflow<=sale ?
+          'פער מימון בנקודת התשלום ' + money(Math.max(0,outflow-inflow)) : 'פער מימון לא ידוע. יש להשלים תקבולים ותשלומים תקינים.');
+        add(result,'small','יש לאמת הנחה ותכולה מול הספק. הבדיקה אינה מכסה מועדי תשלום נוספים.');
+      }
+      fields.forEach(f => f.oninput = compute); compute();
+    }
+    function showDesk(data, section) {
+      body.replaceChildren();
+      for (const b of nav.children) b.setAttribute('aria-pressed', String(b.textContent === section));
+      const c=data.counts;
+      const metrics = (...keys) => cards(keys.map(k => {
+        const m=data.metrics[k]; return [m.label,m.value,m.ref];
+      }));
+      add(body,'small','קריאה מה־CRM · '+(data.date || 'תאריך לא ידוע')+' · דיווחי מקור ללא אימות חשבונאי או ייעוץ AI');
+      if (section === 'הנהלה') {
+        add(body,'h3','מה דורש טיפול היום');
+        add(body,'p',data.action,'deskNote');
+        metrics('actual_profit','monthly_profit_target','collected','cashflow');
+      }
+      if (section === 'מכירות' || section === 'הנהלה') {
+        add(body,'h3','מעקב אחר '+c.active_unclosed_records+' רשומות פעילות');
+        for (const [key,label] of [['dated_overdue','עבר המועד'],['dated_due_today','להיום'],['missing_next_action','ללא פעולה'],['missing_followup_date','ללא מועד']]) {
+          const row=add(body,'label',label+' · '+c[key]);
+          const bar=add(row,'progress'); bar.max=Math.max(1,c.active_unclosed_records); bar.value=c[key];
+        }
+        add(body,'small','הקבוצות עשויות לחפוף. מועד פנימי אינו התחייבות ללקוח.');
+      }
+      if (section === 'שיווק ואסטרטגיה') {
+        cards([['יכולת ביצוע',data.capacity],['רשומות פעילות',c.active_unclosed_records]]);
+        add(body,'p',data.marketing,'deskNote');
+        add(body,'h3','ניסוי מוצע'); add(body,'p',data.experiment);
+        add(body,'h3','איך נמדוד'); add(body,'p',data.measure);
+        add(body,'h3','טיוטה לבדיקה בלבד'); add(body,'p',data.draft);
+      }
+      if (section === 'כספים') {
+        metrics('contracts','revenue','collected','expected_collection','actual_profit','target_gap');
+        scenario();
+      }
+      if (section === 'הנדסה ורכש') {
+        add(body,'h3',data.capacity);
+        add(body,'p','יש לוודא כשירות לכל סדרה בנפרד. חזרו לשיחה ובחרו מפרט לבדיקת קובץ, או בקשו בדיקת פערי מפרט לפי שם הפרויקט.');
+        add(body,'h3','טיוטה לבירור מול מפעל חלופי');
+        add(body,'p','האם אתם מייצרים את הסדרה שבמפרט המצורף? נבקש אסמכתה להתאמה ומחיר לכל פתח לפי כמות, מידות, חלוקה, גוון, זיגוג, תריס ורשת. נא לפרט בנפרד מדידה, התקנה, הובלה, חריגים, הנחה ותוקף, מע״מ, אחריות, זמינות ותנאי תשלום.','deskNote');
+      }
+      desk.scrollTop=0;
+    }
+    document.getElementById('deskClose').onclick = () => desk.close();
+    desk.onclose = () => { generation++; nav.replaceChildren(); body.replaceChildren(); };
+    openDesk.onclick = async () => {
+      if (desk.open || !conversation) return;
+      const token=++generation;
+      desk.showModal(); body.textContent='בודק נתונים ומקור מדיניות…';
+      const res=await API.ownerOverview();
+      if (!desk.open || generation!==token) return;
+      if (res._status===401) { desk.close(); needLogin(); return; }
+      if (!res.success || !res.data?.counts) { body.textContent=res.error || 'הנתונים לא אומתו'; return; }
+      for (const name of ['הנהלה','מכירות','שיווק ואסטרטגיה','כספים','הנדסה ורכש']) {
+        const button=add(nav,'button',name); button.type='button';
+        button.onclick=()=>showDesk(res.data,name);
+      }
+      showDesk(res.data,'הנהלה');
+    };
     const storageKey = 'ashbel_owner_conversation';
     let conversation = '', pending = null;
     try { conversation = sessionStorage.getItem(storageKey) || ''; } catch (_) {}
@@ -100,7 +207,7 @@ const Shell = (() => {
       conversation = id;
       try { if (id) sessionStorage.setItem(storageKey, id); else sessionStorage.removeItem(storageKey); } catch (_) {}
     }
-    function busy(value) { attach.disabled = fileInput.disabled = send.disabled = reset.disabled = logout.disabled = input.disabled = value; }
+    function busy(value) { openDesk.disabled = attach.disabled = fileInput.disabled = send.disabled = reset.disabled = logout.disabled = input.disabled = value; }
     function bubble(text, owner = false) {
       const item = document.createElement('p');
       item.className = 'business-chat-message' + (owner ? ' owner' : '');

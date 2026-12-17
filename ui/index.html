@@ -31,7 +31,25 @@
     .business-chat-compose textarea { min-width: 0; flex: 1; resize: vertical; max-height: 35dvh;
       font: inherit; font-size: 16px; padding: 10px; border: 1px solid var(--border); border-radius: 12px;
       background: var(--surface, #fff); color: var(--text); }
-  </style>
+  #deskOpen{border:0;background:#e1f2ef;color:#104e49;padding:10px;font:inherit;font-weight:600;cursor:pointer}
+#ownerDesk{margin:auto;width:min(94vw,690px);max-height:90dvh;border:0;border-radius:18px;padding:0;background:#f5f8fa;color:#152e3b;text-align:right;line-height:1.5;overflow:auto}
+#ownerDesk::backdrop{background:#0b223b99}
+#ownerDesk button{cursor:pointer;font:inherit;padding:7px 11px;border:1px solid #c6d4dc;border-radius:12px;background:white;color:#154852}
+#ownerDesk button[aria-pressed=true]{background:#12665e;color:white}
+.deskHead,#deskNav{display:flex;align-items:center;gap:6px;padding:10px 14px;flex-wrap:wrap}
+.deskHead{justify-content:space-between;background:#13394a;color:white;position:sticky;top:0;z-index:1}
+#deskNav{font-size:14px}
+#deskBody{padding:0 14px 18px;overflow-wrap:anywhere}
+#deskBody h3{font-size:18px;margin:12px 0 6px}
+#deskBody p{margin:6px 0 12px}
+#deskBody small{display:block;color:#486575}
+.deskGrid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:8px;margin:10px 0}
+.deskTile{background:white;border:1px solid #dde6eb;border-radius:12px;padding:10px;display:grid;align-content:start;gap:4px;font-size:14px}
+.deskTile b{font-size:17px;color:#11645c;white-space:pre-line}
+.deskTile input{box-sizing:border-box;width:100%;min-width:0;padding:8px;border:1px solid #b7cad1;border-radius:8px;background:white;color:#142c37;font-size:16px}
+#deskBody progress{width:100%;accent-color:#137c71}
+#deskBody .deskNote{padding:12px;border-radius:12px;background:#e1f2ef;color:#11443f}
+</style>
 </head>
 <body>
 
@@ -90,6 +108,12 @@
       <button type="button" class="btn" id="chatLogout">התנתקות</button>
     </div>
   </header>
+  <button type="button" id="deskOpen" aria-haspopup="dialog">לוח הנהלה ומחלקות · נתוני העסק</button>
+  <dialog id="ownerDesk" dir="rtl" aria-label="לוח הנהלה ומחלקות">
+    <div class="deskHead"><strong>אסיף אלומיניום</strong><button id="deskClose" type="button">חזרה לשיחה</button></div>
+    <nav id="deskNav" aria-label="מחלקות"></nav>
+    <div id="deskBody" aria-live="polite"></div>
+  </dialog>
   <div class="business-chat-thread" id="chatThread" role="log" aria-live="polite">
     <p class="business-chat-message">מה תרצה לקדם היום?</p>
   </div>
@@ -255,12 +279,12 @@
 </div>
 
 <!-- ── Scripts ────────────────────────────────────────────────────── -->
-<script src="/ui/js/api.js?v=spec57"></script>
+<script src="/ui/js/api.js?v=desk58"></script>
 <script src="/ui/js/components/toast.js?v=p29"></script>
 <script src="/ui/js/components/ui.js?v=p29"></script>
 <script src="/ui/js/components/upload_modal.js?v=bir1"></script>
 <script src="/ui/js/components/draft_modal.js?v=p29"></script>
-<script src="/ui/js/shell.js?v=spec57"></script>
+<script src="/ui/js/shell.js?v=desk58"></script>
 <script src="/ui/js/panels/console.js?v=p29"></script>
 
 </body>
