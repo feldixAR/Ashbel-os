@@ -31,8 +31,15 @@ client = app.test_client(use_cookies=False)
 owner_chat.runtime.enabled = lambda: True
 owner_chat.load_business_context = lambda: {
     "health": "read_ok", "snapshot_sha256": "fixture-crm", "actions": [],
-    "decisions": [], "capacity_state": "confirmed"}
-governing_spec.load_governing_spec = lambda: {"health": "read_ok", "revision": "fixture-v1", "text": "fixture"}
+    "decisions": [], "capacity_state": "confirmed", "source_freshness": "verified_same_version",
+    "lead_review": dict(active_unclosed_records=6, dated_due_today=1, dated_overdue=2,
+                        missing_next_action=1, missing_followup_date=0),
+    "pipeline_counts": {"חדש":3, "מעקב":1, "אין מענה":1, "בטיפול":0, "הצעה נשלחה":1, "אחר":0},
+    "marketing_paused": True,
+    "dashboard_metrics": {"status":"source_recorded_only", "metrics": {
+        k: dict(label=k, value="לא ידוע", ref="fixture") for k in
+        "actual_profit monthly_profit_target contracts collected cashflow revenue expected_collection target_gap".split()}}}
+governing_spec.load_governing_spec = lambda: {"health": "read_ok", "revision": "fixture-v1", "text": "10ג. עומק מקצועי ותצוגת מחלקות"}
 def model(text, state, context, candidates, item, **kw):
     return {"intent": "answer", "answer": "תשובת מנכ״ל: " + text, "departments": ["finance"]}
 owner_chat._model_answer = model
@@ -136,6 +143,21 @@ with sync_playwright() as p:
     assert owner_chat._review.call_count == 5, owner_chat._review.call_count
     assert page.evaluate("Object.values(localStorage).every(v => !v.includes('fixture-private-key')) && Object.values(sessionStorage).every(v => !v.includes('fixture-private-key'))")
     assert page.evaluate("document.documentElement.scrollWidth <= innerWidth+1")
+    page.locator("#deskOpen").click()
+    page.locator("#deskBody").get_by_text("לבדוק תחילה 3", exact=False).wait_for()
+    page.get_by_role("button", name="שיווק ואסטרטגיה", exact=True).click()
+    assert "3 חדשות" in page.locator("#deskBody").inner_text()
+    assert "שיווק יזום מושהה" in page.locator("#deskBody").inner_text()
+    page.get_by_role("button", name="כספים", exact=True).click()
+    fields = page.locator("#deskBody input")
+    for i, value in enumerate(["100000", "60000", "0", "15", "14000", "6000", "30000", "35000"]):
+        fields.nth(i).fill(value)
+    result = page.locator("#deskBody .deskNote").inner_text()
+    assert all(t in result for t in ["29,000", "29.0%", "5,000", "20,000"]), result
+    fields.nth(4).fill("")
+    assert "29,000" not in page.locator("#deskBody").inner_text()
+    assert page.evaluate("document.querySelector('#ownerDesk').scrollWidth <= document.querySelector('#ownerDesk').clientWidth+1")
+    page.locator("#deskClose").click()
     from PIL import Image
     from io import BytesIO
     image = BytesIO()
@@ -156,6 +178,10 @@ with sync_playwright() as p:
     page.locator("#apiKeySubmit").click()
     page.locator("#chatInput").wait_for(state="visible")
     message("בדיקה במחשב")
+    page.locator("#deskOpen").click()
+    page.get_by_role("button", name="הנדסה ורכש", exact=True).click()
+    assert "מפעל חלופי" in page.locator("#deskBody").inner_text()
+    page.locator("#deskClose").click()
     assert page.evaluate("document.documentElement.scrollWidth <= innerWidth+1")
     assert not errors, errors
     print("PASS: real mobile and desktop browser UI; auth, free text, follow-up, correction, new context, reload, same-ID transport retry, no stored key, logout. ACTUAL OWNER ROUTES AND SQLITE; CRM/POLICY/MODEL FIXTURES ONLY.")

@@ -93,6 +93,8 @@ def test_drive_fallback_uses_same_private_doc_and_real_content_hash(monkeypatch)
     monkeypatch.setattr(Credentials, "from_service_account_info", classmethod(fake_credentials))
     good_text = ("אסיף אלומיניום — אפיון מחייב מאוחד\n"
                  "9. הרשאות וסיכונים\n11א. מבחן סיום מחייב\n" + "הוראה תקפה, עדכנית ומבוקרת.\n" * 180)
+    good_text += "הנחיה מאומתת\n" * 2400 + "10ג. עומק מקצועי ותצוגת מחלקות"
+    assert 35000 < len(good_text) < 48000
     calls = []
     class Stub:
         def __init__(self, ok): self.ok = ok

@@ -322,3 +322,17 @@ def send_message(identifier):
         # Never clear an uncertain claim. The existing CRM/event ledger is
         # where the owner/QA must verify whether a write actually took place.
         return _failure("תוצאת הפעולה טרם אומתה. אין לשלוח שוב; יש לבדוק את הרשומה הקיימת.", 503)
+
+
+@bp.get("/owner/overview")
+def owner_overview():
+    """No writes, conversation mutation or model invocation on dashboard reads."""
+    try:
+        if not _auth():
+            return _failure("נדרשת התחברות.", 401)
+        from api.routes.owner_chat import load_business_context
+        from services.integrations.governing_spec import load_governing_spec
+        from services.business_events.owner_decisions import overview
+        return _response(overview(load_business_context(), load_governing_spec()))
+    except Exception:
+        return _failure("לא ניתן לאמת את נתוני ההנהלה או את סעיף 10ג. נסה לרענן.", 503)
