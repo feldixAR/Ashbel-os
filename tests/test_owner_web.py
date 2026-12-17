@@ -477,3 +477,63 @@ def test_billing_rejection_does_not_retry_or_log_provider_message(monkeypatch, c
     assert result is None and model.call_count == 1
     assert "provider_credit_or_billing" in caplog.text
     assert "private-fixture-value" not in caplog.text
+
+
+def test_web_spec_real_binary_auth_replay_history_and_isolation(app, monkeypatch):
+    from io import BytesIO
+    from PIL import Image
+    from skills import document_intelligence as docs
+    client = app.test_client()
+    csrf = login(client)
+    cid = new(client, csrf)
+    rid = str(uuid.uuid4())
+    route = f"/api/owner/conversations/{cid}/messages"
+    engine = Mock(side_effect=AssertionError("documents cannot execute chat actions"))
+    monkeypatch.setattr(owner_chat, "respond", engine)
+    review = Mock(wraps=docs.review_owner_spec)
+    monkeypatch.setattr(docs, "review_owner_spec", review)
+    def post(raw, name, headers=csrf, request_id=rid):
+        return client.post(route, base_url=BASE, headers=headers, data={
+            "request_id": request_id, "document": (BytesIO(raw), name)})
+    image = Image.new("RGB", (100, 50), "white")
+    stream = BytesIO()
+    image.save(stream, "PNG")
+    raw = stream.getvalue()
+    assert post(raw, "image.png", {}).status_code == 401
+    first = post(raw, "image.png")
+    assert first.status_code == 200
+    data = first.json["data"]
+    assert data["evidence"]["pricing_status"] == "blocked"
+    assert data["evidence"]["unreadable_pages"] == [1]
+    assert post(raw, "image.png").json["data"] == data
+    assert post(b"bad", "image.png").status_code == 409
+    assert review.call_count == 1
+    assert post(b"bad", "image.pdf", request_id=str(uuid.uuid4())).status_code == 400
+    assert post(raw, "image.exe", request_id=str(uuid.uuid4())).status_code == 400
+    assert post(b"x" * (5242880 + 1), "huge.pdf", request_id=str(uuid.uuid4())).status_code == 400
+    stream = BytesIO()
+    image.save(stream, "PDF", save_all=True, append_images=[image])
+    pdf = post(stream.getvalue(), "plan.pdf", request_id=str(uuid.uuid4()))
+    assert pdf.status_code == 200
+    assert pdf.json["data"]["evidence"]["unreadable_pages"] == [1, 2]
+    history = client.get(route.removesuffix("/messages"), base_url=BASE).json["data"]
+    assert len(history["turns"]) == 2 and not history["pending"]
+    assert history["turns"][0]["assistant"] == data["message"]
+    engine.assert_not_called()
+
+
+def test_mixed_spec_preserves_page_references_and_blocks_partial_cost(monkeypatch):
+    import pdfplumber
+    from contextlib import nullcontext
+    from types import SimpleNamespace
+    from skills.document_intelligence import review_owner_spec
+    pages = [SimpleNamespace(page_number=n, extract_text=lambda t=t: t)
+             for n, t in enumerate(["מספר 7\nמידות 120/90", "", "1 רפסמ\n80/ 50 תודימ",
+                                    "מספר 3\nמידות 100/50\nמידות 50/100"], 1)]
+    monkeypatch.setattr(pdfplumber, "open", lambda *a: nullcontext(SimpleNamespace(pages=pages)))
+    evidence = review_owner_spec(b"%PDF-fixture", "pdf")["evidence"]
+    assert evidence["pages"] == 4
+    assert [r["page"] for r in evidence["candidates"]] == [1, 3]
+    assert evidence["unreadable_pages"] == [2]
+    assert evidence["unresolved_pages"] == [4]
+    assert evidence["pricing_status"] == "blocked"

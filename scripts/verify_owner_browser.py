@@ -53,7 +53,7 @@ def handle(route):
     req = route.request
     path = urlparse(req.url).path
     headers = req.all_headers()
-    if path.startswith("/api/owner/conversations/") and path.endswith("/messages"):
+    if path.startswith("/api/owner/conversations/") and path.endswith("/messages") and "application/json" in headers.get("content-type", ""):
         body = req.post_data_json
         assert not headers.get("x-api-key"), "browser retained key"
         assert headers.get("x-ashbel-csrf")
@@ -64,7 +64,7 @@ def handle(route):
     else:
         lost = False
     res = client.open(path, method=req.method, base_url=BASE,
-                      headers=headers, data=req.post_data or None)
+                      headers=headers, data=req.post_data_buffer or None)
     if lost:
         assert res.status_code == 200
         route.abort()
@@ -109,6 +109,17 @@ with sync_playwright() as p:
     assert calls[-1][1]==calls[-2][1]
     assert owner_chat._review.call_count == 5, owner_chat._review.call_count
     assert page.evaluate("Object.values(localStorage).every(v => !v.includes('fixture-private-key')) && Object.values(sessionStorage).every(v => !v.includes('fixture-private-key'))")
+    assert page.evaluate("document.documentElement.scrollWidth <= innerWidth+1")
+    from PIL import Image
+    from io import BytesIO
+    image = BytesIO()
+    Image.new("RGB", (120, 80), "white").save(image, "PNG")
+    with page.expect_file_chooser() as picker:
+        page.locator("#chatAttach").click()
+    picker.value.set_files({"name": "plan.png", "mimeType": "image/png", "buffer": image.getvalue()})
+    page.get_by_text("אין פענוח חזותי מאומת", exact=False).wait_for()
+    page.reload()
+    page.get_by_text("אין פענוח חזותי מאומת", exact=False).wait_for()
     assert page.evaluate("document.documentElement.scrollWidth <= innerWidth+1")
     page.locator("#chatLogout").click()
     page.locator("#apiKeyInput").wait_for(state="visible")

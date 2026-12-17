@@ -214,10 +214,27 @@ def send_message(identifier):
         auth = _auth(mutate=True)
         if not auth:
             return _failure("נדרשת התחברות.", 401)
-        body = request.get_json(silent=True)
-        if not isinstance(body, dict):
-            return _failure("הודעה חסרה.", 400)
-        text, rid = body.get("message"), body.get("request_id")
+        upload = None
+        if request.mimetype == "multipart/form-data":
+            limit = 5 * 1024 * 1024
+            if not request.content_length or request.content_length > limit + 65536:
+                return _failure("יש לצרף קובץ אחד עד 5MB.", 413)
+            if (list(request.files) != ["document"] or len(request.files.getlist("document")) != 1
+                    or list(request.form) != ["request_id"] or len(request.form.getlist("request_id")) != 1):
+                return _failure("יש לצרף מסמך יחיד לבדיקה.", 400)
+            rid = request.form["request_id"]
+            file = request.files["document"]
+            extension = (file.filename or "").rpartition(".")[2].lower()
+            upload = file.stream.read(limit + 1)
+            if extension not in ("pdf", "png", "jpg", "jpeg") or not 0 < len(upload) <= limit:
+                return _failure("נדרש PDF, PNG או JPEG עד 5MB.", 400)
+            fingerprint = hashlib.sha256(upload).hexdigest()
+            text = f"בדיקת מפרט {extension.upper()} · {fingerprint[:12]}"
+        else:
+            body = request.get_json(silent=True)
+            if not isinstance(body, dict):
+                return _failure("הודעה חסרה.", 400)
+            text, rid = body.get("message"), body.get("request_id")
         if (not isinstance(text, str) or not 1 <= len(text.strip()) <= 1800
                 or not _valid_id(rid) or not _valid_id(identifier)):
             return _failure("הודעה או מזהה לא תקינים.", 400)
@@ -230,7 +247,8 @@ def send_message(identifier):
         digest = _digest(text)
         receipt = state["receipts"].get(rid)
         if receipt:
-            if receipt["hash"] != digest:
+            if (receipt["hash"] != digest or
+                    receipt.get("file_hash") != (fingerprint if upload is not None else None)):
                 return _failure("מזהה ההודעה כבר שויך לתוכן אחר.", 409)
             response, status = _response(receipt["data"]) if receipt["status"] == 200 else _failure(
                 receipt["error"], receipt["status"])
@@ -249,8 +267,16 @@ def send_message(identifier):
         return _failure("לא ניתן לאמת את מצב ההודעה.", 503)
 
     try:
-        from api.routes.owner_chat import respond
-        response, status = respond(text, context, source_ref="ashbelos:owner-console")
+        if upload is not None:
+            from skills.document_intelligence import review_owner_spec
+            try:
+                summary = review_owner_spec(upload, extension)
+                response, status = ok(summary)
+            except Exception:
+                response, status = _error("הקובץ לא פוענח במלואו. נדרש PDF תקין עד 50 עמודים או תמונה עד 25 מגה־פיקסל. אין תמחור.", 400)
+        else:
+            from api.routes.owner_chat import respond
+            response, status = respond(text, context, source_ref="ashbelos:owner-console")
         result = response.get_json()
         if status == 200 and isinstance(result.get("data"), dict):
             data = result["data"]
@@ -260,7 +286,7 @@ def send_message(identifier):
             # remain authoritative; transient user text is never business data.
             update_context = state["context"]
             update_context["last_intent"] = data.get("intent")
-            if data.get("intent") != "business_conversation_fallback":
+            if upload is None and data.get("intent") != "business_conversation_fallback":
                 if "subject" in data:
                     update_context["subject"] = data["subject"]
                 for field in ("last_queue", "task_seen", "task_offset", "call_offset", "call_exclude"):
@@ -283,6 +309,8 @@ def send_message(identifier):
                 recent = state["context"].get("turns", [])[-5:]
                 state["context"]["turns"] = recent + [{"user": text[:1800], "assistant": receipt["error"][:1600]}]
                 state["turns"] = (state["turns"] + [{"user": text[:1800], "assistant": receipt["error"][:1600]}])[-12:]
+        if upload is not None:
+            receipt["file_hash"] = fingerprint
         state["receipts"][rid] = receipt
         state.pop("pending")
         if not MemoryStore.strict_cas(NS_CHAT, key, version + 1, state):

@@ -95,6 +95,8 @@
   </div>
   <p id="chatStatus" class="chat-status" role="status"></p>
   <form class="business-chat-compose" id="chatCompose">
+    <input type="file" id="chatFile" accept=".pdf,.jpg,.jpeg,.png" hidden>
+    <button type="button" class="btn" id="chatAttach" aria-label="בדיקת מפרט PDF או תמונה">מפרט</button>
     <textarea id="chatInput" rows="2" maxlength="1800" aria-label="הודעה למנכ״ל"
       placeholder="כתוב הודעה…" enterkeyhint="send"></textarea>
     <button class="btn btn-primary" type="submit" id="chatSend">שלח</button>
@@ -253,12 +255,12 @@
 </div>
 
 <!-- ── Scripts ────────────────────────────────────────────────────── -->
-<script src="/ui/js/api.js?v=owner1"></script>
+<script src="/ui/js/api.js?v=spec57"></script>
 <script src="/ui/js/components/toast.js?v=p29"></script>
 <script src="/ui/js/components/ui.js?v=p29"></script>
 <script src="/ui/js/components/upload_modal.js?v=bir1"></script>
 <script src="/ui/js/components/draft_modal.js?v=p29"></script>
-<script src="/ui/js/shell.js?v=owner1"></script>
+<script src="/ui/js/shell.js?v=spec57"></script>
 <script src="/ui/js/panels/console.js?v=p29"></script>
 
 </body>

@@ -91,6 +91,8 @@ const Shell = (() => {
     const reset = document.getElementById('chatReset');
     const logout = document.getElementById('chatLogout');
     const status = document.getElementById('chatStatus');
+    const fileInput = document.getElementById('chatFile');
+    const attach = document.getElementById('chatAttach');
     const storageKey = 'ashbel_owner_conversation';
     let conversation = '', pending = null;
     try { conversation = sessionStorage.getItem(storageKey) || ''; } catch (_) {}
@@ -98,7 +100,7 @@ const Shell = (() => {
       conversation = id;
       try { if (id) sessionStorage.setItem(storageKey, id); else sessionStorage.removeItem(storageKey); } catch (_) {}
     }
-    function busy(value) { send.disabled = reset.disabled = logout.disabled = input.disabled = value; }
+    function busy(value) { attach.disabled = fileInput.disabled = send.disabled = reset.disabled = logout.disabled = input.disabled = value; }
     function bubble(text, owner = false) {
       const item = document.createElement('p');
       item.className = 'business-chat-message' + (owner ? ' owner' : '');
@@ -108,7 +110,7 @@ const Shell = (() => {
       return item;
     }
     function showEvidence(evidence) {
-      if (!evidence || !evidence.spec_revision) return;
+      if (!evidence || !(evidence.spec_revision || evidence.document_sha256)) return;
       const details = document.createElement('details');
       details.className = 'chat-evidence';
       const title = document.createElement('summary');
@@ -151,6 +153,39 @@ const Shell = (() => {
       busy(false);
     };
 
+    async function reviewFile() {
+      const active = pending;
+      busy(true);
+      status.textContent = 'בודק את המסמך לקריאה בלבד…';
+      const res = await API.ownerDocument(conversation, active.file, active.id);
+      if (res._status === 401) needLogin();
+      else if (res.network || res._status === 409) {
+        status.textContent = 'התוצאה טרם התקבלה. לחץ שוב על מפרט לבדיקת אותה בקשה.';
+      } else {
+        bubble(res.data?.message || res.error || 'המסמך לא אומת.');
+        showEvidence(res.data?.evidence);
+        pending = null;
+        status.textContent = '';
+      }
+      busy(false);
+    }
+    attach.onclick = () => {
+      if (!conversation || attach.disabled) return;
+      if (pending?.file) return reviewFile();
+      if (!pending) fileInput.click();
+    };
+    fileInput.onchange = () => {
+      const file = fileInput.files[0];
+      fileInput.value = '';
+      if (!file || pending || !conversation) return;
+      if (!file.size || file.size > 5242880) {
+        status.textContent = 'נדרש קובץ עד 5MB.';
+        return;
+      }
+      pending = { file, id: crypto.randomUUID() };
+      bubble('בדיקת מפרט · ' + file.name, true);
+      return reviewFile();
+    };
     composer.onsubmit = async event => {
       event.preventDefault();
       const message = input.value.trim();
