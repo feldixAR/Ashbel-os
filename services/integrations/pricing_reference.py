@@ -89,16 +89,54 @@ def _scenario_number(value, *, allow_zero=False):
     return int(x)
 
 
-def _stated_in_message(message, label, value):
-    """Reject a model-supplied amount not explicitly linked to its role in source."""
-    value = str(value)
-    amount = re.escape(value)
-    # 1000 and 1,000 are the same printed amount. Do not treat a dimension
-    # as proof of a cash-flow cost without its field label.
-    if len(value) > 3:
-        amount = r"(?:%s|%s)" % (re.escape(value), re.escape(f"{int(value):,}"))
-    return bool(re.search(re.escape(label) + r"[^\n\d]{0,35}₪?\s*" + amount
-                          + r"(?!\d)", message))
+_EXPLICIT_AMOUNT = r"(?:0|[1-9][0-9]*|[1-9][0-9]{0,2}(?:,[0-9]{3})+)"
+_VAT_SECTION = re.compile(
+    r"(?:^|[.\n;])\s*(?:עלויות\s+|סכומים\s+|תרחיש(?: עלויות)?\s+)?"
+    r"לפני\s+מע[\"״']?מ\s*:\s*"
+)
+
+
+def _owner_scenario_amounts(message):
+    """Read complete, unambiguous owner-stated amounts, never numeric prefixes.
+
+    This is an evidence gate, not the language model's intent parser. If an
+    informal statement is ambiguous, reject the financial calculation instead
+    of interpreting a negation, range, decimal, monthly amount or VAT basis.
+    """
+    if not isinstance(message, str):
+        return None
+    sections = list(_VAT_SECTION.finditer(message))
+    if len(sections) != 1:
+        return None
+    section = sections[0]
+    prefix, body = message[:section.start()], message[section.end():].strip()
+    labels = {**_SCENARIO_FIELDS, "procurement_discount_pct": "הנחת רכש"}
+    # A second statement about the same field outside the explicit section
+    # could contradict the declared amount. Require an unambiguous restatement.
+    if any(re.search(r"(?<!\w)" + re.escape(label) + r"(?!\w)", prefix)
+           for label in labels.values()):
+        return None
+    body = re.sub(r"\s*\(תרחיש בלבד\)\s*\.?\s*$", "", body).strip()
+    if body.endswith("."):
+        body = body[:-1].rstrip()
+    # Commas inside a grouped number belong to the number, not a clause.
+    clauses = re.split(r",(?=[^0-9])|[;\n]", body)
+    amounts = {}
+    for clause in clauses:
+        clause = clause.strip()
+        match = None
+        for key, label in labels.items():
+            suffix = r"\s*%" if key == "procurement_discount_pct" else r"\s*₪?"
+            money_prefix = "" if key == "procurement_discount_pct" else r"₪?\s*"
+            candidate = re.fullmatch(re.escape(label) + r"(?:\s+|\s*[:=]\s*)"
+                                     + money_prefix + "(" + _EXPLICIT_AMOUNT + ")" + suffix, clause)
+            if candidate:
+                match = (key, int(candidate.group(1).replace(",", "")))
+                break
+        if match is None or match[0] in amounts:
+            return None
+        amounts[match[0]] = match[1]
+    return amounts
 
 
 def evaluate_owner_scenario(message, reference_manufacturing, scenario):
@@ -112,23 +150,21 @@ def evaluate_owner_scenario(message, reference_manufacturing, scenario):
     blocked = {"status": "blocked", "reason": "incomplete_or_unproven_scenario",
                "full_cost_ils_ex_vat": None, "contribution_ils_ex_vat": None}
     if (not isinstance(scenario, dict)
-            or "לפני מע" not in message
-            or not isinstance(reference_manufacturing, int)):
+            or type(reference_manufacturing) is not int
+            or reference_manufacturing <= 0):
+        return blocked
+    stated = _owner_scenario_amounts(message)
+    if stated is None:
         return blocked
     costs = {}
-    for key, label in _SCENARIO_FIELDS.items():
+    for key in _SCENARIO_FIELDS:
         amount = _scenario_number(scenario.get(key), allow_zero=(key != "sale_ils_ex_vat"))
-        if amount is None or not _stated_in_message(message, label, amount):
+        if amount is None or stated.get(key) != amount:
             return blocked
         costs[key] = amount
     discount = _scenario_number(scenario.get("procurement_discount_pct", 0),
                                 allow_zero=True)
-    if discount is None or discount > 20:
-        return blocked
-    if discount and not (
-        re.search(r"הנחת רכש[^\n\d]{0,25}" + str(discount) + r"\s*%", message)
-        or re.search(str(discount) + r"\s*%[^\n]{0,25}הנחת רכש", message)
-    ):
+    if discount is None or discount > 20 or stated.get("procurement_discount_pct", 0) != discount:
         return blocked
     manufacturing_after_discount = round(reference_manufacturing * (100 - discount) / 100)
     full_cost = manufacturing_after_discount + sum(
