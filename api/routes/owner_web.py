@@ -1,0 +1,338 @@
+"""Authenticated browser transport for the existing owner CEO engine.
+
+Use the existing DB memory table for ephemeral sessions, scoped conversations
+and durable claims. No browser-supplied previous event IDs or business facts
+are trusted as context. A lost response never replays an uncertain write.
+"""
+from datetime import datetime, timezone, timedelta
+import hashlib
+import hmac
+import os
+import secrets
+import time
+import uuid
+from flask import Blueprint, request
+from api.middleware import _error, ok, _norm_key
+from memory.memory_store import MemoryStore
+
+bp = Blueprint("owner_web", __name__)
+COOKIE = "__Host-ashbel_owner"
+SESSION_SECONDS = 8 * 3600
+CONVERSATION_SECONDS = 2 * 3600
+MAX_REQUESTS = 200
+NS_SESSION = "ashbel:owner-web:session"
+NS_CHAT = "ashbel:owner-web:conversation"
+
+
+def _now():
+    return int(time.time())
+
+
+def _digest(text):
+    return hashlib.sha256(text.encode()).hexdigest()
+
+
+def _row_id(namespace, key):
+    return str(uuid.uuid5(uuid.NAMESPACE_URL, namespace + ":" + key))
+
+
+def _key():
+    return _norm_key(os.getenv("OS_API_KEY", ""))
+
+
+def _proof(token):
+    return hmac.new(_key().encode(), ("owner-web:" + token).encode(), hashlib.sha256).hexdigest()
+
+
+def _origin_allowed():
+    # SameSite + a non-simple CSRF header. Also reject cross-origin requests
+    # even if a permissive CORS policy exists elsewhere in the legacy API.
+    origin = request.headers.get("Origin")
+    if request.headers.get("Sec-Fetch-Site") == "cross-site":
+        return False
+    return not origin or origin == "https://" + request.host
+
+
+def _response(data, status=200):
+    response, status = ok(data, status)
+    response.headers["Cache-Control"] = "no-store"
+    return response, status
+
+
+def _failure(message, status):
+    response, status = _error(message, status)
+    response.headers["Cache-Control"] = "no-store"
+    return response, status
+
+
+def _auth(mutate=False):
+    token = request.cookies.get(COOKIE, "")
+    if not token or len(token) != 43 or not _key() or not _origin_allowed():
+        return None
+    record = MemoryStore.strict_read(NS_SESSION, _row_id(NS_SESSION, _digest(token)))
+    if not record:
+        return None
+    state, _ = record
+    if state.get("expires", 0) <= _now() or not hmac.compare_digest(
+            state.get("proof", ""), _proof(token)):
+        return None
+    if mutate and not hmac.compare_digest(
+            request.headers.get("X-Ashbel-CSRF", "").encode(), state.get("csrf", "").encode()):
+        return None
+    return _digest(token), state
+
+
+@bp.post("/owner/session")
+def login():
+    key = _key()
+    supplied = _norm_key(request.headers.get("X-API-Key", ""))
+    if not key or not supplied or not hmac.compare_digest(key.encode(), supplied.encode()) or not _origin_allowed():
+        return _failure("ההתחברות לא אומתה.", 401)
+    try:
+        # Opportunistic TTL cleanup on login; no additional timer or queue.
+        now = datetime.now(timezone.utc)
+        MemoryStore.strict_prune(NS_SESSION, now - timedelta(seconds=SESSION_SECONDS))
+        MemoryStore.strict_prune(NS_CHAT, now - timedelta(seconds=CONVERSATION_SECONDS))
+        old = _auth()
+        if old:
+            MemoryStore.strict_delete(NS_SESSION, _row_id(NS_SESSION, old[0]))
+        token = secrets.token_urlsafe(32)
+        state = {"proof": _proof(token), "csrf": secrets.token_urlsafe(32),
+                 "expires": _now() + SESSION_SECONDS}
+        MemoryStore.strict_create(NS_SESSION, _row_id(NS_SESSION, _digest(token)), state)
+        response, status = _response({"csrf": state["csrf"], "expires": state["expires"]})
+        response.set_cookie(COOKIE, token, max_age=SESSION_SECONDS, httponly=True,
+                            secure=True, samesite="Strict", path="/")
+        return response, status
+    except Exception:
+        return _failure("לא ניתן לאמת את החיבור כרגע.", 503)
+
+
+@bp.get("/owner/session")
+def session_status():
+    try:
+        auth = _auth()
+        if not auth:
+            return _failure("נדרשת התחברות.", 401)
+        return _response({"csrf": auth[1]["csrf"], "expires": auth[1]["expires"]})
+    except Exception:
+        return _failure("לא ניתן לאמת את החיבור כרגע.", 503)
+
+
+@bp.delete("/owner/session")
+def logout():
+    try:
+        auth = _auth(mutate=True)
+        if not auth:
+            return _failure("נדרשת התחברות.", 401)
+        MemoryStore.strict_delete(NS_SESSION, _row_id(NS_SESSION, auth[0]))
+        response, status = _response({"logged_out": True})
+        response.delete_cookie(COOKIE, path="/", secure=True, httponly=True, samesite="Strict")
+        return response, status
+    except Exception:
+        return _failure("לא ניתן לאמת התנתקות כרגע.", 503)
+
+
+def _valid_id(value):
+    try:
+        return isinstance(value, str) and str(uuid.UUID(value, version=4)) == value
+    except (ValueError, TypeError, AttributeError):
+        return False
+
+
+def _chat_id(owner, conversation):
+    return _row_id(NS_CHAT, owner + ":" + conversation)
+
+
+def _public_turn(text, data):
+    return {"user": text[:1800], "assistant": data["message"],
+            "evidence": data.get("evidence", {})}
+
+
+def _history_turns(state):
+    # Successful replies already live in the durable idempotency receipts.
+    # Display their complete original content, not the bounded model context.
+    turns = []
+    for turn in state["turns"]:
+        if "receipt_id" in turn:
+            receipt = state["receipts"][turn["receipt_id"]]
+            if receipt["status"] != 200 or receipt["hash"] != _digest(turn["user"]):
+                raise ValueError("invalid_history_receipt")
+            turns.append(_public_turn(turn["user"], receipt["data"]))
+        elif len(turn.get("assistant", "")) == 4096:
+            # Pre-upgrade inline history may be truncated. Recover only an
+            # unambiguous exact receipt; never join two different answers.
+            matches = [r["data"] for r in state["receipts"].values()
+                       if r["status"] == 200 and r["hash"] == _digest(turn["user"])
+                       and r["data"]["message"][:4096] == turn["assistant"]
+                       and r["data"].get("evidence", {}) == turn.get("evidence", {})]
+            if matches and all(m == matches[0] for m in matches):
+                turns.append(_public_turn(turn["user"], matches[0]))
+            else:
+                turns.append({**turn, "assistant": turn["assistant"] +
+                              "\n\n[תשובה קודמת עשויה להיות חלקית; לא אומתה השלמתה.]"})
+        else:
+            turns.append(turn)
+    return turns
+
+
+@bp.post("/owner/conversations")
+def new_conversation():
+    try:
+        auth = _auth(mutate=True)
+        if not auth:
+            return _failure("נדרשת התחברות.", 401)
+        identifier = str(uuid.uuid4())
+        state = {"expires": min(auth[1]["expires"], _now() + CONVERSATION_SECONDS),
+                 "context": {}, "receipts": {}, "turns": []}
+        MemoryStore.strict_create(NS_CHAT, _chat_id(auth[0], identifier), state)
+        return _response({"conversation_id": identifier, "turns": []}, 201)
+    except Exception:
+        return _failure("לא ניתן לפתוח שיחה כרגע.", 503)
+
+
+@bp.get("/owner/conversations/<identifier>")
+def read_conversation(identifier):
+    try:
+        auth = _auth()
+        if not auth:
+            return _failure("נדרשת התחברות.", 401)
+        record = (MemoryStore.strict_read(NS_CHAT, _chat_id(auth[0], identifier))
+                  if _valid_id(identifier) else None)
+        if not record or record[0].get("expires", 0) <= _now():
+            return _failure("השיחה אינה זמינה; אפשר לפתוח שיחה חדשה.", 404)
+        state = record[0]
+        return _response({"conversation_id": identifier, "turns": _history_turns(state),
+                          "pending": bool(state.get("pending"))})
+    except Exception:
+        return _failure("לא ניתן לקרוא את השיחה כרגע.", 503)
+
+
+@bp.post("/owner/conversations/<identifier>/messages")
+def send_message(identifier):
+    try:
+        auth = _auth(mutate=True)
+        if not auth:
+            return _failure("נדרשת התחברות.", 401)
+        upload = None
+        if request.mimetype == "multipart/form-data":
+            limit = 5 * 1024 * 1024
+            if not request.content_length or request.content_length > limit + 65536:
+                return _failure("יש לצרף קובץ אחד עד 5MB.", 413)
+            if (list(request.files) != ["document"] or len(request.files.getlist("document")) != 1
+                    or list(request.form) != ["request_id"] or len(request.form.getlist("request_id")) != 1):
+                return _failure("יש לצרף מסמך יחיד לבדיקה.", 400)
+            rid = request.form["request_id"]
+            file = request.files["document"]
+            extension = (file.filename or "").rpartition(".")[2].lower()
+            upload = file.stream.read(limit + 1)
+            if extension not in ("pdf", "png", "jpg", "jpeg") or not 0 < len(upload) <= limit:
+                return _failure("נדרש PDF, PNG או JPEG עד 5MB.", 400)
+            fingerprint = hashlib.sha256(upload).hexdigest()
+            text = f"בדיקת מפרט {extension.upper()} · {fingerprint[:12]}"
+        else:
+            body = request.get_json(silent=True)
+            if not isinstance(body, dict):
+                return _failure("הודעה חסרה.", 400)
+            text, rid = body.get("message"), body.get("request_id")
+        if (not isinstance(text, str) or not 1 <= len(text.strip()) <= 1800
+                or not _valid_id(rid) or not _valid_id(identifier)):
+            return _failure("הודעה או מזהה לא תקינים.", 400)
+        text = text.strip()
+        key = _chat_id(auth[0], identifier)
+        record = MemoryStore.strict_read(NS_CHAT, key)
+        if not record or record[0].get("expires", 0) <= _now():
+            return _failure("השיחה אינה זמינה; אפשר לפתוח שיחה חדשה.", 404)
+        state, version = record
+        digest = _digest(text)
+        receipt = state["receipts"].get(rid)
+        if receipt:
+            if (receipt["hash"] != digest or
+                    receipt.get("file_hash") != (fingerprint if upload is not None else None)):
+                return _failure("מזהה ההודעה כבר שויך לתוכן אחר.", 409)
+            response, status = _response(receipt["data"]) if receipt["status"] == 200 else _failure(
+                receipt["error"], receipt["status"])
+            return response, status
+        if state.get("pending"):
+            return _failure("הודעה קודמת עדיין בבדיקה, או שתוצאתה טרם אומתה. אין לשלוח אותה שוב בשיחה חדשה.", 409)
+        if len(state["receipts"]) >= MAX_REQUESTS:
+            return _failure("השיחה הגיעה למגבלת ההקשר. פתח שיחה חדשה.", 409)
+        # Claim via DB compare-and-swap before any potentially costly tool call
+        # or write. A crash leaves this scope blocked; never repeat blindly.
+        state["pending"] = {"id": rid, "hash": digest}
+        if not MemoryStore.strict_cas(NS_CHAT, key, version, state):
+            return _failure("השיחה השתנתה. נסה לבדוק את ההודעה הקיימת.", 409)
+        context = {**state["context"], "delivery_id": "owner-web-" + key + "-" + rid}
+    except Exception:
+        return _failure("לא ניתן לאמת את מצב ההודעה.", 503)
+
+    try:
+        if upload is not None:
+            from skills.document_intelligence import review_owner_spec
+            try:
+                summary = review_owner_spec(upload, extension)
+                response, status = ok(summary)
+            except Exception:
+                response, status = _error("הקובץ לא פוענח במלואו. נדרש PDF תקין עד 50 עמודים או תמונה עד 25 מגה־פיקסל. אין תמחור.", 400)
+        else:
+            from api.routes.owner_chat import respond
+            response, status = respond(text, context, source_ref="ashbelos:owner-console")
+        result = response.get_json()
+        if status == 200 and isinstance(result.get("data"), dict):
+            data = result["data"]
+            if not isinstance(data.get("message"), str):
+                raise ValueError("missing_reply")
+            # Context derives only from server responses. Fresh live CRM/spec
+            # remain authoritative; transient user text is never business data.
+            update_context = state["context"]
+            update_context["last_intent"] = data.get("intent")
+            if upload is None and data.get("intent") != "business_conversation_fallback":
+                if "subject" in data:
+                    update_context["subject"] = data["subject"]
+                for field in ("last_queue", "task_seen", "task_offset", "call_offset", "call_exclude"):
+                    if field in data:
+                        update_context[field] = data[field]
+                update_context["last_request"] = text[:1800]
+                update_context["last_answer"] = data["message"][:4096]
+                turns = update_context.get("turns", [])[-5:]
+                update_context["turns"] = turns + [{"user": text[:1800], "assistant": data["message"][:1600]}]
+            public = {k: data[k] for k in ("message", "intent", "evidence", "subject", "crm_cell")
+                      if k in data}
+            receipt = {"hash": digest, "status": 200, "data": public}
+            state["turns"] = (state["turns"] + [{"user": text, "receipt_id": rid}])[-12:]
+        else:
+            # An explicit engine error is a recorded outcome, not a success.
+            # Source failures are safe to retry with a new request after recovery.
+            state["context"]["last_intent"] = None
+            receipt = {"hash": digest, "status": status, "error": result.get("error") or "הפעולה לא אומתה."}
+            if status == 422:
+                recent = state["context"].get("turns", [])[-5:]
+                state["context"]["turns"] = recent + [{"user": text[:1800], "assistant": receipt["error"][:1600]}]
+                state["turns"] = (state["turns"] + [{"user": text[:1800], "assistant": receipt["error"][:1600]}])[-12:]
+        if upload is not None:
+            receipt["file_hash"] = fingerprint
+        state["receipts"][rid] = receipt
+        state.pop("pending")
+        if not MemoryStore.strict_cas(NS_CHAT, key, version + 1, state):
+            raise RuntimeError("receipt_not_stored")
+        if receipt["status"] == 200:
+            return _response(receipt["data"])
+        return _failure(receipt["error"], receipt["status"])
+    except Exception:
+        # Never clear an uncertain claim. The existing CRM/event ledger is
+        # where the owner/QA must verify whether a write actually took place.
+        return _failure("תוצאת הפעולה טרם אומתה. אין לשלוח שוב; יש לבדוק את הרשומה הקיימת.", 503)
+
+
+@bp.get("/owner/overview")
+def owner_overview():
+    """No writes, conversation mutation or model invocation on dashboard reads."""
+    try:
+        if not _auth():
+            return _failure("נדרשת התחברות.", 401)
+        from api.routes.owner_chat import load_business_context
+        from services.integrations.governing_spec import load_governing_spec
+        from services.business_events.owner_decisions import overview
+        return _response(overview(load_business_context(), load_governing_spec()))
+    except Exception:
+        return _failure("לא ניתן לאמת את נתוני ההנהלה או את סעיף 10ג. נסה לרענן.", 503)

@@ -38,7 +38,10 @@ def ingest():
         return _error('event_too_large', 413)
     from services.business_events.runtime import ingest_event
     try:
-        result = ingest_event(request.get_json(silent=True))
+        envelope = request.get_json(silent=True)
+        if isinstance(envelope, dict) and envelope.get("source") == "scheduled_management":
+            return _error("reserved_internal_source", 403)
+        result = ingest_event(envelope)
         return ok(result, 200 if result['duplicate'] else 201)
     except ValueError as exc:
         return _error(str(exc), 409 if str(exc) == 'source_event_conflict' else 400)

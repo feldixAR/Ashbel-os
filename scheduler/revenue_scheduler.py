@@ -1,18 +1,9 @@
-"""
-revenue_scheduler.py — Autonomous Revenue Scheduler (Batch 8/9 + Axis 6)
+"""One project-first backend scheduler, with durable occurrence claims.
 
-Runs five recurring jobs:
-  1. followup_job              — every 4h: send due follow-ups for all active goals
-  2. daily_plan_job            — every morning 07:30 IL time: build & log daily revenue plan
-  3. learning_job              — every night 23:00 IL time: run learning cycle
-  4. telegram_delivery_job     — every morning 08:00 IL time: send top lead via Telegram
-  5. daily_learning_report_job — every evening 20:00 IL time: push learning digest via Telegram
-
-Design principles:
-  - Each job is fully self-contained and wrapped in try/except — one failure never kills others.
-  - Jobs log results to the event_bus so the system has an audit trail.
-  - Scheduler starts in a background thread, non-blocking.
-  - Safe to call start() multiple times (idempotent).
+Only the existing followup inbox poll and morning management preparation run
+automatically. The ChatGPT project task is the single owner-facing meeting.
+Legacy optional routines remain available through their existing authorized
+paths, not as additional automatic jobs or as fallbacks on missing sources.
 """
 
 import logging
@@ -26,11 +17,13 @@ _scheduler = None
 _started   = False
 _lock      = threading.Lock()
 
-_JOB_IDS = [
-    "followup", "daily_plan", "learning_cycle", "telegram_delivery",
-    "daily_learning_report", "maintenance", "gmail_scan",
-    "maps_scan", "lead_followup_proposals",
-]
+_JOB_IDS = ("followup", "daily_plan")
+# Freeze legacy automatic work without deleting implementations, data or
+# historical claims. The canonical CRM and project conversation govern work.
+_PAUSED_JOB_IDS = (
+    "learning_cycle", "telegram_delivery", "daily_learning_report",
+    "maintenance", "gmail_scan", "maps_scan", "lead_followup_proposals",
+)
 
 
 def _record_last_run(job_id: str) -> None:
@@ -49,93 +42,69 @@ def _record_last_run(job_id: str) -> None:
 # ── Job implementations ───────────────────────────────────────────────────────
 
 def _job_followup():
-    """Process governed business events when enabled; otherwise legacy goals."""
-    from services.business_events.runtime import enabled as business_events_enabled
-    if business_events_enabled():
-        from services.business_events.runtime import poll_source_and_process
-        return poll_source_and_process()
+    """Use the existing governed inbox; never fall back to legacy outreach."""
     try:
-        from services.storage.repositories.goal_repo import GoalRepository
-        from engines.outreach_engine import outreach_engine
-        from events.event_bus import event_bus
-        import events.event_types as ET
-
-        goals = GoalRepository().list_active()
-        if not goals:
-            log.debug("[Scheduler] followup_job: no active goals")
-            return
-
-        total_sent = 0
-        for goal in goals:
-            try:
-                results = outreach_engine.run_followup_batch(goal.id)
-                sent    = len(results) if results else 0
-                total_sent += sent
-                if sent:
-                    log.info(f"[Scheduler] followup_job: goal={goal.id} sent={sent}")
-            except Exception as e:
-                log.error(f"[Scheduler] followup_job goal={goal.id} failed: {e}")
-
-        if total_sent:
-            event_bus.publish(
-                ET.SCHEDULER_JOB_RAN,
-                payload={"job": "followup", "sent": total_sent,
-                         "ts": datetime.datetime.now(datetime.timezone.utc).isoformat()},
-            )
-        log.info(f"[Scheduler] followup_job complete — total sent: {total_sent}")
-        _record_last_run("followup")
-    except Exception as e:
-        log.error(f"[Scheduler] followup_job crashed: {e}", exc_info=True)
+        from services.business_events.runtime import enabled, poll_source_and_process
+        if not enabled():
+            return {"status": "blocked", "reason": "business_events_disabled"}
+        from scheduler.job_claim import full_followup_due
+        return poll_source_and_process(request_only=not full_followup_due())
+    except Exception as exc:
+        log.warning("[Scheduler] followup blocked: %s", type(exc).__name__)
+        return {"status": "failed", "reason": "followup_failed"}
+    finally:
         _record_last_run("followup")
 
 
 def _job_daily_plan():
-    """Build and log the daily revenue plan."""
-    if os.getenv('ASHBEL_DISCOVERY_ENABLED', '').lower() == 'true':
-        try:
-            from services.integrations.source_discovery import run_configured_discovery
-            run_configured_discovery()
-        except Exception as exc:
-            log.warning('[Scheduler] source discovery blocked: %s', type(exc).__name__)
+    """Prepare the existing morning management event, not another meeting."""
     try:
-        from engines.outreach_engine import outreach_engine
-        from engines.revenue_engine   import revenue_snapshot
+        from services.integrations.business_source import enabled, load_business_context, context_plan
+        from services.business_events.runtime import enabled as business_events_enabled
+        if not enabled():
+            return {"status": "blocked", "reason": "business_source_disabled"}
+        if not business_events_enabled():
+            return {"status": "blocked", "reason": "business_events_disabled"}
         from events.event_bus import event_bus
         import events.event_types as ET
-
-        from services.integrations.business_source import enabled, load_business_context, context_plan
-        if enabled():
-            source_context = load_business_context()
-            plan = context_plan(source_context)
-            from services.business_events.runtime import enabled as business_events_enabled
-            if business_events_enabled():
-                from services.business_events.runtime import enqueue_source_snapshot, process_pending
-                enqueue_source_snapshot(source_context)
-                process_pending(context=source_context)
-            event_bus.publish(ET.SCHEDULER_JOB_RAN, payload={
-                "job": "daily_plan", "ts": datetime.datetime.now(datetime.timezone.utc).isoformat(),
-                "plan": plan,
-            })
-            log.info("[Scheduler] source_context health=%s", plan["business_context"]["health"])
-            _record_last_run("daily_plan")
-            return
-
-        summary  = outreach_engine.build_daily_summary()
-        snap     = revenue_snapshot()
-
-        payload = {
-            "job":          "daily_plan",
-            "date":         datetime.date.today().isoformat(),
-            "due_today":    getattr(summary, "total_due",  0),
-            "hot_leads":    snap.hot_leads,
-            "pipeline_est": snap.pipeline_value if hasattr(snap, "pipeline_value") else 0,
-            "ts":           datetime.datetime.now(datetime.timezone.utc).isoformat(),
-        }
-        event_bus.publish(ET.SCHEDULER_JOB_RAN, payload=payload)
-        log.info(f"[Scheduler] daily_plan_job: due={payload['due_today']} hot={payload['hot_leads']}")
-        _record_last_run("daily_plan")
-    except Exception as e:
-        log.error(f"[Scheduler] daily_plan_job crashed: {e}", exc_info=True)
+        from services.integrations.governing_spec import load_governing_spec
+        from scheduler.management_review import run_management_review
+        # Policy precedes reading and interpreting CRM, not a stale prompt.
+        spec = load_governing_spec()
+        if spec.get("health") != "read_ok" or not spec.get("revision"):
+            return {"status": "blocked", "reason": "governing_spec_unavailable"}
+        source_context = {**load_business_context(), "governing_spec": spec}
+        result = run_management_review(source_context)
+        if result.get("status") == "blocked":
+            return result
+        plan = context_plan(source_context)
+        # Keep the existing governed management event; no full CRM/policy in
+        # the bus payload and no fallback to legacy discovery or outreach.
+        plan = {**plan, "business_context": {
+            key: source_context.get(key) for key in
+            ("health", "snapshot_sha256", "lead_count", "work_count", "source_freshness")
+        }}
+        event_bus.publish(ET.SCHEDULER_JOB_RAN, payload={
+            "job": "daily_plan", "ts": datetime.datetime.now(datetime.timezone.utc).isoformat(),
+            "plan": plan, "management_outcome": result,
+        })
+        log.info("[Scheduler] management outcome=%s", result["status"])
+        if result.get("background_review_verified") is True and result.get("qa_passed") is True:
+            # Expose only the existing bounded receipt to the project meeting.
+            # No customer data, raw CRM, prompts, credentials or new scheduler.
+            import json
+            allowed = ("event_id", "trace_id", "slot", "source_version", "spec_revision",
+                       "lead_review", "executed_roles", "decision_code", "decision_refs",
+                       "background_review_verified", "qa_passed", "review_scope",
+                       "external_execution", "model_specialists_status", "writeback_status",
+                       "status", "reason", "lifecycle_review")
+            safe = {key: result[key] for key in allowed if key in result}
+            log.info("daily_management_receipt %s", json.dumps(safe, ensure_ascii=True, sort_keys=True))
+        return result
+    except Exception as exc:
+        log.error("[Scheduler] daily_plan_job failed: %s", type(exc).__name__)
+        return {"status": "failed", "reason": "daily_plan_failed"}
+    finally:
         _record_last_run("daily_plan")
 
 
@@ -430,21 +399,22 @@ def start():
 
             il_tz = pytz.timezone("Asia/Jerusalem")
             sched = BackgroundScheduler(timezone=il_tz)
-            from scheduler.job_claim import run_scheduled_once
+            from scheduler.job_claim import FOLLOWUP_MINUTES, run_scheduled_once
 
             def add_claimed_job(callback, **options):
                 job_id = options["id"]
                 sched.add_job(run_scheduled_once, args=[job_id, callback], **options)
 
-            # Follow-up every 4 hours
+            # One existing followup job: request check every two minutes;
+            # full source sweep at the original four-hour boundary.
             add_claimed_job(
                 _job_followup,
                 trigger="interval",
-                hours=4,
+                minutes=FOLLOWUP_MINUTES,
                 start_date=datetime.datetime(2020, 1, 1, tzinfo=datetime.timezone.utc),
                 id="followup",
                 replace_existing=True,
-                misfire_grace_time=600,
+                misfire_grace_time=90,
             )
 
             # Daily plan every morning at 07:30 IL
@@ -457,77 +427,8 @@ def start():
                 misfire_grace_time=1800,
             )
 
-            # Learning cycle every night at 23:00 IL
-            add_claimed_job(
-                _job_learning_cycle,
-                trigger="cron",
-                hour=23, minute=0,
-                id="learning_cycle",
-                replace_existing=True,
-                misfire_grace_time=1800,
-            )
-
-            # Telegram delivery every morning at 08:00 IL (Axis 6)
-            add_claimed_job(
-                _job_telegram_delivery,
-                trigger="cron",
-                hour=8, minute=0,
-                id="telegram_delivery",
-                replace_existing=True,
-                misfire_grace_time=1800,
-            )
-
-            # Daily learning report every evening at 20:00 IL (Batch 10.1)
-            add_claimed_job(
-                _job_daily_learning_report,
-                trigger="cron",
-                hour=20, minute=0,
-                id="daily_learning_report",
-                replace_existing=True,
-                misfire_grace_time=1800,
-            )
-
-            # Maintenance agent: Sunday 07:00 IL
-            add_claimed_job(
-                _job_maintenance,
-                trigger="cron",
-                day_of_week="sun", hour=7, minute=0,
-                id="maintenance",
-                replace_existing=True,
-                misfire_grace_time=3600,
-            )
-
-            # Gmail scan every 30 min
-            add_claimed_job(
-                _job_gmail_scan,
-                trigger="interval",
-                hours=0, minutes=30,
-                start_date=datetime.datetime(2020, 1, 1, tzinfo=datetime.timezone.utc),
-                id="gmail_scan",
-                replace_existing=True,
-                misfire_grace_time=300,
-            )
-
-            # Maps lead scrape daily at 06:00 IL
-            add_claimed_job(
-                _job_maps_scan,
-                trigger="cron",
-                hour=6, minute=0,
-                id="maps_scan",
-                replace_existing=True,
-                misfire_grace_time=1800,
-            )
-
-            # Lead follow-up proposals daily at 09:00 IL (Phase 13)
-            add_claimed_job(
-                _job_lead_followup_proposals,
-                trigger="cron",
-                hour=9, minute=0,
-                id="lead_followup_proposals",
-                replace_existing=True,
-                misfire_grace_time=1800,
-            )
-
+            # Legacy jobs are intentionally not registered. Their functions
+            # and past run records remain intact; ChatGPT is the sole meeting.
             sched.start()
             _scheduler = sched
             _started   = True
@@ -538,6 +439,11 @@ def start():
                 f"{j.id} @ {j.next_run_time.strftime('%H:%M %Z') if j.next_run_time else 'pending'}"
                 for j in jobs
             ]
+            # A bounded startup receipt is visible even with production INFO
+            # logging suppressed. It reports registry only, not business success.
+            log.warning("[Scheduler] project_first_registry active=%s paused=%s",
+                        ",".join(sorted(j.id for j in jobs)),
+                        ",".join(sorted(_PAUSED_JOB_IDS)))
             log.info(f"[Scheduler] Registered Jobs: [{', '.join(lines)}]")
 
         except ImportError:
@@ -572,7 +478,7 @@ def status() -> dict:
     last_runs: dict = {}
     try:
         from memory.memory_store import MemoryStore
-        for job_id in _JOB_IDS:
+        for job_id in (*_JOB_IDS, *_PAUSED_JOB_IDS):
             v = MemoryStore.read("scheduler", f"last_run_{job_id}")
             if v:
                 last_runs[job_id] = v
@@ -587,6 +493,8 @@ def status() -> dict:
 
     return {
         "recent_claims": claims,
+        "profile": "project_first",
+        "paused_jobs": list(_PAUSED_JOB_IDS),
         "running":   _started,
         "jobs":      jobs_info,
         "last_runs": last_runs,

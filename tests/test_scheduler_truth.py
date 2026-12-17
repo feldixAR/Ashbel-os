@@ -135,14 +135,15 @@ class TestSchedulerJobRegistrations(unittest.TestCase):
         _app()
 
     def test_all_expected_job_ids_defined(self):
-        from scheduler.revenue_scheduler import _JOB_IDS
-        expected = {
-            "followup", "daily_plan", "learning_cycle", "telegram_delivery",
-            "daily_learning_report", "maintenance", "gmail_scan",
-            "maps_scan", "lead_followup_proposals",
-        }
-        self.assertEqual(set(_JOB_IDS), expected,
-                         "_JOB_IDS must list all 9 registered job identifiers")
+        from scheduler.revenue_scheduler import _JOB_IDS, _PAUSED_JOB_IDS
+        self.assertEqual(set(_JOB_IDS), {"followup", "daily_plan"})
+        self.assertEqual(set(_PAUSED_JOB_IDS), {
+            "learning_cycle", "telegram_delivery", "daily_learning_report",
+            "maintenance", "gmail_scan", "maps_scan", "lead_followup_proposals",
+        })
+        self.assertFalse(set(_JOB_IDS) & set(_PAUSED_JOB_IDS))
+        # Every original job remains accounted for; no silent new lane.
+        self.assertEqual(len(set(_JOB_IDS) | set(_PAUSED_JOB_IDS)), 9)
 
     def test_start_is_callable(self):
         from scheduler import revenue_scheduler

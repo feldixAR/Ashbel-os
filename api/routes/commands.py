@@ -224,17 +224,38 @@ def _business_review(runtime, source, context, item, review, source_ref, *, area
     key = hashlib.sha256(f"v2\n{day}\n{snapshot}\n{scope}\n{subject}".encode()).hexdigest()
     if source_ref != "ashbelos:owner-console":
         key = hashlib.sha256(f"{source_ref}\n{key}".encode()).hexdigest()
+    # A newly approved live spec invalidates a cached owner review even when
+    # the CRM snapshot and question are unchanged.
+    spec_revision = (context.get("governing_spec") or {}).get("revision")
+    if source_ref == "ashbelos:owner-console" and spec_revision:
+        key = hashlib.sha256(f"{key}\n{spec_revision}".encode()).hexdigest()
+    # A newly submitted owner-console message may recover from a prior
+    # failed consultation even if the same question/source is unchanged.
+    # Replay of the same delivery remains idempotent; distinct chats cannot
+    # share a transient review result. Never include the raw session key.
+    delivery = context.get("owner_review_delivery_id")
+    if source_ref == "ashbelos:owner-console" and isinstance(delivery, str) and delivery:
+        key = hashlib.sha256(f"{key}\n{delivery}".encode()).hexdigest()
     if areas:
         key = hashlib.sha256(f"{key}\n{areas}".encode()).hexdigest()
     if roles is not None:
         key = hashlib.sha256(f"{key}\n{roles}".encode()).hexdigest()
     owner_question = (
-        question.strip()[:650]
+        question.strip()[:1800 if source_ref == "ashbelos:owner-console" else 650]
         if source_ref in {"ashbelos:owner-telegram", "ashbelos:owner-console"}
         and isinstance(question, str) else ""
     )
     if owner_question:
         key = hashlib.sha256((key + "\n" + owner_question).encode()).hexdigest()
+    draft = context.get("owner_ceo_draft")
+    draft_digest = (hashlib.sha256(draft.encode()).hexdigest()
+                    if source_ref == "ashbelos:owner-console" and isinstance(draft, str) and draft else None)
+    refs = context.get("owner_review_refs", []) if draft_digest else []
+    defer_models = source_ref == "ashbelos:owner-console" and context.get("owner_defer_models") is True
+    if draft_digest:
+        key = hashlib.sha256((key + "\n" + draft_digest + "\n" + repr(refs)).encode()).hexdigest()
+    if defer_models:
+        key = hashlib.sha256((key + "\nintermediate-native-only").encode()).hexdigest()
     receipt = runtime.ingest_event({
         "source": source, "source_event_id": f"chat-review-{key}",
         "source_ref": source_ref, "event_type": "source.snapshot",
@@ -243,7 +264,9 @@ def _business_review(runtime, source, context, item, review, source_ref, *, area
                   "snapshot_sha256": snapshot, "external_contact_authorized": False,
                   **({"areas": list(areas)} if areas else {}),
                   **({"review_roles": list(roles)} if roles is not None else {}),
-                  **({"owner_question": owner_question} if owner_question else {})},
+                  **({"owner_question": owner_question} if owner_question else {}),
+                  **({"ceo_draft_sha256": draft_digest, "owner_review_refs": refs, "spec_revision": spec_revision} if draft_digest else {}),
+                  **({"owner_defer_models": True} if defer_models else {})},
     })
     event_id = receipt["id"]
     runtime.process_event(event_id, context=context)

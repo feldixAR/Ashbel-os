@@ -6,8 +6,8 @@ Routing priority:
     2. learning override  (from MemoryStore — set by learning engine)
     3. task_type mapping  (from config/models.py)
 
-All actual API calls go through _call_anthropic().
-Fallback chain is executed by fallback_policy.execute().
+Live legacy model transport is disabled pending approved OpenAI plan access.
+Fallback chain stops on provider access denial.
 
 Usage:
     from routing.model_router import model_router
@@ -22,13 +22,28 @@ Usage:
 """
 
 import logging
+import time
 from typing import Optional
 
 from routing.model_registry import model_for_task, model_for_priority, get_model
 from config.models          import ModelConfig
-from config.settings        import ANTHROPIC_API_KEY
+from routing.provider_access import ProviderAccessBlocked
 
 log = logging.getLogger(__name__)
+
+
+class ProviderText(str):
+    """String-compatible response with actual provider receipt metadata."""
+
+
+def bounded_timeout(preferred, deadline=None, *, reserve=0):
+    """Keep synchronous model work within the owner request's time budget."""
+    if deadline is None:
+        return preferred
+    remaining = deadline - time.monotonic() - reserve
+    if remaining < 3:
+        raise TimeoutError("owner_model_budget_exhausted")
+    return min(preferred, remaining)
 
 
 class ModelRouter:
@@ -61,8 +76,10 @@ class ModelRouter:
             task_type=task_type,
         )
 
-        # Record cost
-        self._record_cost(model, user_prompt, result)
+        # Failed or unverified transport has no measurable provider receipt.
+        from routing.fallback_policy import FALLBACK_RESPONSE
+        if result != FALLBACK_RESPONSE:
+            self._record_cost(model, user_prompt, result)
 
         return result
 
@@ -135,37 +152,16 @@ class ModelRouter:
     @staticmethod
     def call_model(model: ModelConfig, system_prompt: str,
                    user_prompt: str, max_tokens: int = 800,
-                   use_cache: bool = False, *, timeout: float | None = None) -> str:
+                   use_cache: bool = False, *, timeout: float | None = None,
+                   output_schema: dict | None = None) -> str:
         """
         Direct call to a specific model. No routing, no fallback.
         Raises on failure — caller (fallback_policy) handles exceptions.
         use_cache=True adds cache_control to system prompt (prompt caching).
         """
-        if not ANTHROPIC_API_KEY:
-            raise RuntimeError("ANTHROPIC_API_KEY not set")
-
-        import anthropic
-        options = {"timeout": timeout, "max_retries": 0} if timeout is not None else {}
-        client = anthropic.Anthropic(api_key=ANTHROPIC_API_KEY, **options)
-
-        if use_cache:
-            system_block = [
-                {
-                    "type": "text",
-                    "text": system_prompt,
-                    "cache_control": {"type": "ephemeral"},
-                }
-            ]
-        else:
-            system_block = system_prompt
-
-        response = client.messages.create(
-            model=model.model_id,
-            max_tokens=max_tokens,
-            system=system_block,
-            messages=[{"role": "user", "content": user_prompt}],
-        )
-        return response.content[0].text
+        # No subscription entitlement or approved server transport is configured.
+        # Do not use the legacy Anthropic credential, even as fallback.
+        raise ProviderAccessBlocked("openai_plan_access_pending")
 
 
 # ── Singleton ─────────────────────────────────────────────────────────────────

@@ -9,12 +9,14 @@ from __future__ import annotations
 import datetime as dt
 import hashlib
 import json
+import logging
 import os
 import re
 from urllib.parse import quote
 from zoneinfo import ZoneInfo
 
 SCOPE = "https://www.googleapis.com/auth/spreadsheets.readonly"
+METADATA_SCOPE = "https://www.googleapis.com/auth/drive.metadata.readonly"
 LEAD_HEADERS = ("שם הלקוח", "מזהה ליד", "סטטוס", "פעולה הבאה", "סיכום ומעקב")
 WORK_HEADERS = ("נושא / לקוח", "פעולה נדרשת", "מועד", "סטטוס מאומת",
                 "אחראי", "הקשר ומידע חשוב", "מקור", "קבוצה אחראית")
@@ -45,6 +47,9 @@ def _task_kind(row: dict) -> str:
     scope = row["נושא / לקוח"] + " " + row["קבוצה אחראית"]
     if re.search(r"ספק|רכש", scope):
         return "supplier"
+    if re.search(r"שיתוף פעולה|תגמול (?:שותפ|קבלנ)", row["נושא / לקוח"]):
+        # Partner compensation is an internal work item, not a customer follow-up.
+        return "internal"
     if re.search(r"מסמכ|דרייב|תיעוד|ידע|תשתית", scope):
         return "internal"
     if re.search(r"לקוח|מכירות|הצעות|משפח|פרויקט", scope):
@@ -60,34 +65,101 @@ def _now() -> str:
     return dt.datetime.now(dt.timezone.utc).isoformat()
 
 
-def _read_values(spreadsheet_id: str) -> dict:
-    """Only values.batchGet, fixed ranges, readonly OAuth scope and bounded IO."""
+class SourceReadError(RuntimeError):
+    def __init__(self, stage, code):
+        self.stage, self.code = stage, code
+        super().__init__("source_read_failed")
+
+
+def _read_values(spreadsheet_id: str, *, project_probe=False) -> dict:
+    """Complete version check, with an independently repeated Sheets-only fallback.
+
+    The canonical spreadsheet and permissions are unchanged. No fallback to a
+    partial range, stale data or an unverified modification timestamp.
+    """
     from google.oauth2.service_account import Credentials
     from google.auth.transport.requests import Request
     import requests
+    from services.integrations.sheet_snapshot import (
+        read_plan, assemble_snapshot, assemble_content_verified_snapshot)
 
-    raw = os.environ["ASHBEL_SHEETS_SERVICE_ACCOUNT_JSON"]
-    info = json.loads(raw)
-    # Do not trust credential-supplied endpoints or use domain-wide delegation.
+    info = json.loads(os.environ["ASHBEL_SHEETS_SERVICE_ACCOUNT_JSON"])
     if info.get("type") != "service_account" or info.get("token_uri") != "https://oauth2.googleapis.com/token":
         raise ValueError("invalid_credentials")
-    credentials = Credentials.from_service_account_info(info, scopes=[SCOPE])
-    auth_request = Request(session=requests.Session())
-    credentials.refresh(lambda **kwargs: auth_request(**{**kwargs, "timeout": 15}))
-    url = f"https://sheets.googleapis.com/v4/spreadsheets/{quote(spreadsheet_id, safe='')}/values:batchGet"
-    with requests.get(url, headers={"Authorization": f"Bearer {credentials.token}"},
-                      params=[("ranges", LEADS_RANGE), ("ranges", WORK_RANGE),
-                              ("ranges", PILOT_RANGE),
-                              ("valueRenderOption", "FORMATTED_VALUE")],
-                      timeout=(5, 15), stream=True, allow_redirects=False) as response:
-        response.raise_for_status()
-        chunks, size = [], 0
-        for chunk in response.iter_content(65536):
-            size += len(chunk)
-            if size > 4_000_000:
-                raise ValueError("response_too_large")
-            chunks.append(chunk)
-        return json.loads(b"".join(chunks))
+
+    def authorize(scope, stage):
+        try:
+            credentials = Credentials.from_service_account_info(info, scopes=[scope])
+            auth_request = Request(session=requests.Session())
+            credentials.refresh(lambda **kwargs: auth_request(**{**kwargs, "timeout": 15}))
+            return credentials.token
+        except Exception as exc:
+            raise SourceReadError(stage, type(exc).__name__) from None
+
+    token = authorize(SCOPE, "sheets_auth")
+    identifier = quote(spreadsheet_id, safe="")
+    sheet_url = f"https://sheets.googleapis.com/v4/spreadsheets/{identifier}"
+    drive_url = f"https://www.googleapis.com/drive/v3/files/{identifier}"
+
+    def get(url, params, stage, bearer):
+        try:
+            with requests.get(url, headers={"Authorization": f"Bearer {bearer}"},
+                              params=params, timeout=(5, 15), stream=True,
+                              allow_redirects=False) as response:
+                response.raise_for_status()
+                chunks, size = [], 0
+                for chunk in response.iter_content(65536):
+                    size += len(chunk)
+                    if size > 4_000_000:
+                        raise ValueError("response_too_large")
+                    chunks.append(chunk)
+                return json.loads(b"".join(chunks))
+        except requests.HTTPError as exc:
+            code = getattr(getattr(exc, "response", None), "status_code", None)
+            raise SourceReadError(stage, f"HTTP_{code}" if isinstance(code, int) else "HTTP_error") from None
+        except Exception as exc:
+            raise SourceReadError(stage, type(exc).__name__) from None
+
+    if project_probe:
+        # This small range is a routing hint only, not a verified business snapshot.
+        # A real request still requires the existing complete version-checked read.
+        probe_range = quote("'תור עבודה'!A1:D50", safe="")
+        return get(sheet_url + "/values/" + probe_range,
+                   {"valueRenderOption": "FORMATTED_VALUE"}, "project_request_probe", token)
+
+    def scan():
+        metadata = get(sheet_url, {"fields":
+            "spreadsheetId,sheets(properties(sheetId,title,gridProperties(rowCount,columnCount)))"},
+            "sheets_grid_metadata", token)
+        if metadata.get("spreadsheetId") != spreadsheet_id:
+            raise ValueError("source_spreadsheet_mismatch")
+        _, ranges = read_plan(metadata)
+        params = [("ranges", entry["range"]) for entry in ranges]
+        params.append(("valueRenderOption", "FORMATTED_VALUE"))
+        result = get(sheet_url + "/values:batchGet", params, "sheets_grid_values", token)
+        return metadata, result.get("valueRanges", [])
+
+    # Do not give a Drive token to Sheets or broaden the original Sheets scope.
+    # Drive version can be inaccessible even when the exact Sheet is readable.
+    try:
+        drive_token = authorize(METADATA_SCOPE, "drive_metadata_auth")
+        before = get(drive_url, {"fields": "version,modifiedTime", "supportsAllDrives": "true"},
+                     "drive_version_before", drive_token)
+    except SourceReadError as exc:
+        if exc.stage == "drive_metadata_auth" or exc.code in {"HTTP_401", "HTTP_403", "HTTP_404"}:
+            before = None
+            logging.getLogger(__name__).warning("CRM version metadata unavailable stage=%s code=%s; "
+                                               "verify two complete content reads", exc.stage, exc.code)
+        else:
+            raise
+
+    metadata, values = scan()
+    if before is None or not before.get("version") or not before.get("modifiedTime"):
+        second_metadata, second_values = scan()
+        return assemble_content_verified_snapshot(metadata, values, second_metadata, second_values)
+    after = get(drive_url, {"fields": "version,modifiedTime", "supportsAllDrives": "true"},
+                "drive_version_after", drive_token)
+    return assemble_snapshot(metadata, values, before, after)
 
 
 def _records(values: list, required: tuple, max_rows: int, max_cols: int,
@@ -130,6 +202,17 @@ def _pilot_gate(values: list, fingerprint: str) -> dict:
     return {"state": state, "evidence": {"range": PILOT_RANGE, "snapshot_sha256": fingerprint}}
 
 
+def _closed_status(status):
+    return bool(re.match(r"^(הושלם|סגור|בוטל|לא רלוונטי|נגנז)(?:$|[\s—–:.-])",
+                         str(status).strip()))
+
+
+def _waiting_status(status, action):
+    return bool(re.match(r"^(להמתין|המתנה|בהמתנה|ממתין|ממתינים|בהשהיה|בהקפאה|לא לפנות)(?:$|[\s—–:.-])",
+                         str(status).strip())
+                or re.match(r"^(להמתין|המתנה|לא לפנות)(?:$|[\s—–:.-])", str(action).strip()))
+
+
 def _scheduled_lead_followups(leads, work, today, fingerprint):
     """Project dated CRM activities once. The lower queue section is a formula view."""
     # A work item explicitly linked to a lead row for the same date supersedes
@@ -142,13 +225,13 @@ def _scheduled_lead_followups(leads, work, today, fingerprint):
         due = row.get("תאריך פעולה", "")
         subject = row["שם הלקוח"].splitlines()
         action, status = row["פעולה הבאה"], row["סטטוס"]
-        if not due or not subject or status in {"הושלם", "סגור", "בוטל", "לא רלוונטי"}:
+        if not due or not subject or _closed_status(status):
             continue
         date = _due_date(due, today)
         if date and (row["_row"], date) in linked:
             continue
         disposition = "needs_review"
-        if action.startswith("להמתין") or status in {"בהקפאה", "בהשהיה"}:
+        if _waiting_status(status, action):
             disposition = "waiting"
         elif date and date > today:
             disposition = "future"
@@ -159,10 +242,60 @@ def _scheduled_lead_followups(leads, work, today, fingerprint):
                           "owner": "", "status": status, "source_type": "lead_followup",
                           "lead_id": row["מזהה ליד"], "phone": row.get("טלפון", ""), "kind": "customer",
                           "history": row["סיכום ומעקב"], "disposition": disposition,
+                          "contact_permission": row.get("הרשאת פנייה", ""),
+                          "verification_status": row.get("סטטוס אימות מקור", ""),
                           "blocked_reasons": [], "evidence": {
                               "range": f"'לידים'!A{row['_row']}:AE{row['_row']}",
                               "snapshot_sha256": fingerprint}})
     return followups
+
+
+# Only the existing canonical dashboard's labelled cells. The values are
+# recorded dashboard claims, NOT accounting recognition or collection proof.
+_DASHBOARD_METRICS = {
+    "רשומות ייחודיות ב־CRM": "records",
+    "הצעות שנמסרו — היסטורית": "delivered_historical",
+    "שווי הצעות שנמסרו עם סכום מתועד": "historical_proposals_value",
+    "עסקאות חתומות ושוויין": "contracts",
+    "הכנסות העסק": "revenue",
+    "רווח גולמי צפוי": "gross_profit",
+    "רווח תפעולי בפועל": "actual_profit",
+    "גבייה שהתקבלה": "collected",
+    "גבייה צפויה": "expected_collection",
+    "תזרים וחשיפה": "cashflow",
+    "יעד רווח חודשי": "monthly_profit_target",
+    "פער מספרי מהיעד": "target_gap",
+}
+
+
+def _dashboard_metrics(rows, fingerprint):
+    if not isinstance(rows, list) or len(rows) < 3 or rows[2][:3] != ["מדד", "ערך", "משמעות / בסיס אימות"]:
+        return {"status": "not_verified", "metrics": {}}
+    result = {}
+    for n, r in enumerate(rows[3:], 4):
+        if not r or r[0] not in _DASHBOARD_METRICS:
+            continue
+        key = _DASHBOARD_METRICS[r[0]]
+        if key in result or len(r) < 3 or not r[1] or not r[2]:
+            return {"status": "not_verified", "metrics": {}}
+        result[key] = {"label": r[0], "value": str(r[1]), "basis": str(r[2]),
+                       "ref": f"לוח בקרה!A{n}:C{n}"}
+    if set(result) != set(_DASHBOARD_METRICS.values()):
+        return {"status": "not_verified", "metrics": {}}
+    # A fresh fetch does not make historical accounting figures current.
+    stamp = re.search(r"נכון ל[־-]?(\d{2}\.\d{2}\.\d{4})", str(rows[1][0])) if rows[1] else None
+    channels = {}
+    for row in rows[3:]:
+        if len(row) >= 2 and row[0] in ("מקור בונים בישראל", "מקור חיצוני") and str(row[1]).isdigit():
+            if row[0] in channels:
+                channels = {}
+                break
+            channels[row[0]] = int(row[1])
+    if len(channels) != 2 or str(sum(channels.values())) != result["records"]["value"]:
+        channels = {}
+    return {"status": "source_recorded_only", "metrics": result,
+            "reported_date": stamp[1] if stamp else None, "channels": channels,
+            "snapshot_sha256": fingerprint}
 
 
 def interpret_snapshot(payload: dict, spreadsheet_id: str, fetched_at: str) -> dict:
@@ -174,26 +307,45 @@ def interpret_snapshot(payload: dict, spreadsheet_id: str, fetched_at: str) -> d
     if len(ranges) not in (2, 3):
         raise ValueError("missing_ranges")
     lead_values = ranges[0].get("values", [])
-    if len(lead_values) == 1000 and any(str(v).strip() for v in lead_values[-1]):
-        raise ValueError("lead_range_exhausted")
-    leads = _records(lead_values, LEAD_HEADERS, 1000, 31)
-    work = _records(ranges[1].get("values", []), WORK_HEADERS, 50, 8, WORK_SECTION_END)
+    coverage = payload.get("verified_coverage")
+    if coverage:
+        if set(coverage) != {"לידים", "תור עבודה", "לוח בקרה"}:
+            raise ValueError("source_coverage_incomplete")
+        lead_grid, work_grid = coverage["לידים"], coverage["תור עבודה"]
+        lead_rows, lead_cols = lead_grid["rows"], lead_grid["cols"]
+        work_rows, work_cols = work_grid["rows"], work_grid["cols"]
+    else:
+        lead_rows, lead_cols, work_rows, work_cols = 1000, 31, 50, 8
+        if len(lead_values) == 1000 and any(str(v).strip() for v in lead_values[-1]):
+            raise ValueError("lead_range_exhausted")
+    leads = _records(lead_values, LEAD_HEADERS, lead_rows, lead_cols)
+    work = _records(ranges[1].get("values", []), WORK_HEADERS, work_rows, work_cols, WORK_SECTION_END)
     ids = [row["מזהה ליד"] for row in leads if row["מזהה ליד"]]
     if len(ids) != len(set(ids)):
         raise ValueError("duplicate_lead_ids")
-    fingerprint = hashlib.sha256(json.dumps(ranges, ensure_ascii=False,
-                                          sort_keys=True).encode()).hexdigest()
+    fingerprint = (payload["snapshot_sha256"] if coverage else
+                   hashlib.sha256(json.dumps(ranges, ensure_ascii=False,
+                                             sort_keys=True).encode()).hexdigest())
+    from services.business_events.lifecycle import canonical_lifecycle
+    lifecycle_by_lead = {}
+    if coverage:
+        for row in leads:
+            gate = canonical_lifecycle(row, spreadsheet_id, fingerprint, fetched_at, snapshot_complete=True)
+            if gate.get("lead_id"):
+                lifecycle_by_lead[gate["lead_id"]] = gate
     pilot = _pilot_gate(ranges[2].get("values", []) if len(ranges) == 3 else [], fingerprint)
     decisions, actions = [], []
     capacity_blocked = False
     capacity_confirmed = False
     for row in work:
         status = row["סטטוס מאומת"]
-        completed = status in {"הושלם", "סגור", "בוטל"}
+        completed = (_closed_status(status)
+                     or _closed_status(row["פעולה נדרשת"]))
         kind = _task_kind(row)
         text = " ".join(row[key] for key in WORK_HEADERS[:6])
         evidence = {"range": f"'תור עבודה'!A{row['_row']}:H{row['_row']}",
-                    "source_reference": row["מקור"], "snapshot_sha256": fingerprint}
+                    "source_reference": row["מקור"], "snapshot_sha256": fingerprint,
+                    "note_sha256": hashlib.sha256(row["הקשר ומידע חשוב"].encode()).hexdigest()}
         if not completed and status in {"ספק כשיר", "קיבולת מאומתת", "קיבולת ספק מאומתת"}:
             capacity_confirmed = True
         if not completed and re.search(r"ספק.{0,25}(חסום|לא זמין)|אין יכולת תמחור|לא להעביר.{0,35}(הצעות|תמחור)|תלות בספק יחיד", text):
@@ -211,7 +363,7 @@ def interpret_snapshot(payload: dict, spreadsheet_id: str, fetched_at: str) -> d
         if not completed:
             if due_date and due_date > today:
                 disposition = "future"
-            elif re.search(r"בהשהיה|בהקפאה", status):
+            elif _waiting_status(status, row["פעולה נדרשת"]) or re.search(r"בהשהיה|בהקפאה", status):
                 disposition = "waiting"
             elif pending_spec and not re.search(r"לתאם ביקור|להפנות לאולם|לשלוח.{0,15}לאולם", row["פעולה נדרשת"]):
                 disposition = "waiting"
@@ -236,6 +388,14 @@ def interpret_snapshot(payload: dict, spreadsheet_id: str, fetched_at: str) -> d
                                 "snapshot_sha256": fingerprint}}
                   for row in proposal_rows[:25]]
     capacity_state = "blocked" if capacity_blocked else "confirmed" if capacity_confirmed else "unknown"
+    marketing_paused = any(
+        not _closed_status(row["סטטוס מאומת"]) and re.search(
+            r"שיווק יזום מושהה|להשהות שיווק יזום|שיווק יזום נשאר מושהה",
+            row["פעולה נדרשת"] + " " + row["סטטוס מאומת"])
+        for row in work)
+    if marketing_paused:
+        decisions.append({"code": "marketing_paused", "instruction":
+                          "שיווק יזום מושהה לפי תור העבודה; לא לחדש ללא ראיה עדכנית."})
     if capacity_state == "unknown":
         decisions.append({"code": "supplier_capacity_unknown", "subject": "קיבולת ספקים",
                           "instruction": "לאמת קיבולת ספק לפני הרחבת לידים; היעדר חסימה אינו כשירות.",
@@ -243,8 +403,9 @@ def interpret_snapshot(payload: dict, spreadsheet_id: str, fetched_at: str) -> d
     # Preserve every task, but do not promote a conflicting action for execution.
     for action in actions:
         action["blocked_reasons"] = []
-        if capacity_state != "confirmed" and re.search(r"(הרחב|הרחבת|גיוס|איתור|רכישת).{0,15}לידים|ליד חדש|לידים חדשים|יצירת ביקוש|lead acquisition", action["action"], re.I):
-            action["blocked_reasons"].append(f"supplier_capacity_{capacity_state}")
+        if (capacity_state != "confirmed" or marketing_paused) and re.search(r"(הרחב|הרחבת|גיוס|איתור|רכישת).{0,15}לידים|ליד חדש|לידים חדשים|יצירת ביקוש|lead acquisition", action["action"], re.I):
+            action["blocked_reasons"].append("marketing_paused" if marketing_paused
+                                             else f"supplier_capacity_{capacity_state}")
         if any(d["code"] == "specification_pending" and d["subject"] == action["subject"] for d in decisions) and re.search(r"תמחור|לתמחר", action["action"]):
             action["blocked_reasons"].append("specification_pending")
         if action["blocked_reasons"] and action["disposition"] == "actionable":
@@ -268,24 +429,88 @@ def interpret_snapshot(payload: dict, spreadsheet_id: str, fetched_at: str) -> d
          "range": f"'לידים'!A{row['_row']}:AE{row['_row']}"}
         for row in leads if row["מזהה ליד"] and row["שם הלקוח"]
     ]
-    return {"health": "read_ok", "fetched_at": fetched_at, "source_updated_at": None,
-            "source_freshness": "not_verified", "spreadsheet_id": spreadsheet_id,
+    active_leads = [row for row in leads if row["מזהה ליד"] and row["שם הלקוח"]
+                    and not _closed_status(row["סטטוס"])]
+    # Do not confuse an imported prospect with a deal. Preserve raw review
+    # counts separately, including due dates attached to newly imported rows.
+    pipeline_counts = {name: sum(row["סטטוס"] == name for row in active_leads)
+                       for name in ("חדש", "מעקב", "אין מענה", "בטיפול", "הצעה נשלחה")}
+    pipeline_counts["אחר"] = len(active_leads) - sum(pipeline_counts.values())
+    lead_review = {
+        "identified_records": len(ids),
+        "active_unclosed_records": len(active_leads),
+        "missing_next_action": sum(not row["פעולה הבאה"] for row in active_leads),
+        "missing_followup_date": sum(not row.get("תאריך פעולה") for row in active_leads),
+        "dated_due_today": sum(_due_date(row.get("תאריך פעולה", ""), today) == today
+                               for row in active_leads),
+        "dated_overdue": sum(bool(date and date < today) for date in
+                             (_due_date(row.get("תאריך פעולה", ""), today) for row in active_leads)),
+    }
+    return {"health": "read_ok", "fetched_at": fetched_at,
+            "source_updated_at": payload.get("source_updated_at"),
+            "source_version": payload.get("source_version"),
+            "source_version_kind": payload.get("source_version_kind"),
+            "source_freshness": "verified_same_version" if coverage else "not_verified",
+            "source_coverage": coverage,
+            "spreadsheet_id": spreadsheet_id,
             "snapshot_sha256": fingerprint, "lead_count": len(leads), "work_count": len(work),
             "lead_followups": _scheduled_lead_followups(leads, work, today, fingerprint),
             "prospect_records": prospect_records,
+            "lifecycle_by_lead": lifecycle_by_lead,
             "proposal_lead_facts": lead_facts, "proposal_lead_facts_limit": 25,
             "proposal_lead_facts_total": len(proposal_rows),
             "proposal_lead_facts_truncated": max(0, len(proposal_rows) - len(lead_facts)),
             "capacity_state": capacity_state,
-            "lead_acquisition_allowed": capacity_state == "confirmed", "decisions": decisions,
+            "lead_acquisition_allowed": capacity_state == "confirmed" and not marketing_paused,
+            "marketing_paused": marketing_paused, "lead_review": lead_review, "pipeline_counts": pipeline_counts, "decisions": decisions,
             "actions": actions, "pilot_gate": pilot,
-            "source_ranges": [LEADS_RANGE, WORK_RANGE] + ([PILOT_RANGE] if len(ranges) == 3 else []),
+            "source_ranges": payload.get("source_ranges") if coverage else (
+                [LEADS_RANGE, WORK_RANGE] + ([PILOT_RANGE] if len(ranges) == 3 else [])),
+            "dashboard_metrics": (_dashboard_metrics(payload.get("dashboard_metrics_rows"), fingerprint)
+                                  if coverage else {"status": "not_verified", "metrics": {}}),
             "financial_truth": {"collected_commission_ils": None,
                                 "recognition": "requires_collection_evidence"},
             "delivery_truth": "approved_draft_is_not_sent",
             "permissions": "read_only_no_external_actions",
             "as_of_date_il": today.isoformat(),
             "coverage": "bounded_sheet_snapshot_not_all_project_history"}
+
+
+def project_request_probe() -> dict:
+    """Read only the existing queue header/subject/action/status to route one request."""
+    from scheduler.management_review import PROJECT_SUBJECT, PROJECT_REQUEST, parse_project_marker
+    if not enabled():
+        return {"status": "blocked", "reason": "business_source_disabled"}
+    spreadsheet_id = os.getenv("ASHBEL_SOURCE_SPREADSHEET_ID", "").strip()
+    if not re.fullmatch(r"[A-Za-z0-9_-]{20,150}", spreadsheet_id) or not os.getenv("ASHBEL_SHEETS_SERVICE_ACCOUNT_JSON"):
+        return {"status": "blocked", "reason": "source_not_configured"}
+    try:
+        data = _read_values(spreadsheet_id, project_probe=True)
+        rows = data.get("values") or []
+        if not rows or rows[0][:4] != list(WORK_HEADERS[:4]) or len(rows) > 50:
+            raise ValueError("invalid_probe")
+        matches = []
+        for row in rows[1:]:
+            if row and str(row[0]).startswith(WORK_SECTION_END):
+                break
+            if row and row[0] == PROJECT_SUBJECT:
+                matches.append(row)
+        else:
+            raise ValueError("probe_boundary_missing")
+        if len(matches) != 1 or len(matches[0]) < 4:
+            raise ValueError("probe_subject_not_unique")
+        row = matches[0]
+        if _closed_status(row[3]):
+            return {"status": "idle"}
+        lines = [line.strip() for line in str(row[1]).splitlines()
+                 if "[ashbel-project-review:" in line.lower()]
+        if not lines:
+            return {"status": "idle"}
+        if len(lines) != 1 or not PROJECT_REQUEST.fullmatch(lines[0]):
+            return {"status": "blocked", "reason": "project_request_invalid_or_ambiguous"}
+        return {"status": "request", **parse_project_marker(lines[0])}
+    except Exception:
+        return {"status": "blocked", "reason": "project_request_probe_unverified"}
 
 
 def load_business_context() -> dict:
@@ -297,8 +522,18 @@ def load_business_context() -> dict:
                 "lead_acquisition_allowed": False, "actions": []}
     try:
         return interpret_snapshot(_read_values(spreadsheet_id), spreadsheet_id, _now())
-    except Exception:
-        # Never log provider bodies, credential JSON, tokens or exception strings.
+    except Exception as exc:
+        # Only whitelisted local validation codes and safe HTTP stage/class.
+        stage = exc.stage if isinstance(exc, SourceReadError) else "interpret_or_validate"
+        code = exc.code if isinstance(exc, SourceReadError) else type(exc).__name__
+        if isinstance(exc, ValueError) and str(exc) in {
+                "missing_ranges", "invalid_shape", "schema_mismatch", "work_section_boundary_missing",
+                "duplicate_lead_ids", "source_spreadsheet_mismatch", "invalid_source_grid",
+                "required_source_tab_missing", "source_grid_exceeds_budget", "incomplete_source_ranges",
+                "source_range_mismatch", "source_range_shape_invalid", "source_version_unverified_or_changed",
+                "source_content_changed_between_reads", "source_coverage_incomplete"}:
+            code = str(exc)
+        logging.getLogger(__name__).warning("CRM source read blocked stage=%s code=%s", stage, code)
         return {"health": "unavailable", "checked_at": _now(),
                 "source_freshness": "not_verified", "lead_acquisition_allowed": False,
                 "actions": [], "error_code": "source_read_or_validation_failed"}
@@ -313,10 +548,16 @@ def context_plan(context: dict, *, limit: int | None = 10) -> dict:
     decisions = context["decisions"]
     top = next((d["instruction"] for d in decisions if d["code"] in {"supplier_capacity_blocked", "supplier_capacity_unknown"}),
                "לאמת את המשימות הפתוחות במקור לפני ביצוע.")
-    available = [a for a in context["actions"] if a["disposition"] == "actionable" and not a["blocked_reasons"]]
+    available = [a for a in [*context["actions"], *context.get("lead_followups", [])]
+                 if a.get("disposition") == "actionable" and not a.get("blocked_reasons")
+                 and a.get("kind") in {"customer", "supplier", "internal"}]
     available.sort(key=lambda a: (
-        0 if context["capacity_state"] != "confirmed" and a["kind"] == "supplier" else 1,
-        a["due_date"] or "9999-12-31"))
+        0 if a["kind"] == "customer" and a.get("due_date") else
+        1 if context["capacity_state"] != "confirmed" and a["kind"] == "supplier" else 2,
+        a.get("due_date") or "9999-12-31"))
+    if available and available[0]["kind"] == "customer" and available[0].get("due_date"):
+        top = "לבחון תחילה חזרת לקוח מתוארכת לפי ההרשאה והתנאי הרשומים; ללא פנייה אוטומטית."
     return {"business_context": context, "top_action": top,
             "priority_items": available[:limit],
             "recommendations_only": True}
+

@@ -7,6 +7,7 @@ repeat processing, but the same event marker cannot be appended twice.
 import datetime as dt
 import hashlib
 import json
+import logging
 import os
 import re
 from sqlalchemy import and_, or_, select, update
@@ -82,6 +83,47 @@ def get_event(event_id):
     with get_session() as s:
         row = s.query(BusinessEventModel).filter_by(id=event_id, business_id=tenant()).one_or_none()
         return _serialize(row) if row else None
+
+
+def get_source_event(source, source_event_id):
+    """Look up the existing durable occurrence in this tenant only."""
+    with get_session() as s:
+        row = s.query(BusinessEventModel).filter_by(
+            business_id=tenant(), source=source, source_event_id=source_event_id).one_or_none()
+        return _serialize(row) if row else None
+
+
+def previous_management_snapshot(slot):
+    """Read the prior persisted source receipt, never extrapolate from chat."""
+    with get_session() as s:
+        row = (s.query(BusinessEventModel)
+               .filter(BusinessEventModel.business_id == tenant(),
+                       BusinessEventModel.source == "scheduled_management",
+                       BusinessEventModel.source_event_id < f"daily-plan:{slot}")
+               .order_by(BusinessEventModel.source_event_id.desc()).first())
+        if row is None:
+            return None
+        facts = row.facts or {}
+        return {"event_id": row.id, "source_event_id": row.source_event_id,
+                "source_version": facts.get("source_version"),
+                "snapshot_sha256": facts.get("snapshot_sha256"),
+                "tab_digests": facts.get("tab_digests"),
+                "lead_review": facts.get("lead_review")}
+
+
+def previous_verified_reconciliation(slot):
+    """Bounded lookback for an actual verified internal write, not a report."""
+    with get_session() as s:
+        rows = (s.query(BusinessEventModel)
+                .filter(BusinessEventModel.business_id == tenant(),
+                        BusinessEventModel.source == "scheduled_management",
+                        BusinessEventModel.source_event_id < f"daily-plan:{slot}",
+                        BusinessEventModel.status == "analyzed")
+                .order_by(BusinessEventModel.source_event_id.desc()).limit(45).all())
+        for row in rows:
+            if ((row.output or {}).get("source_writeback") or {}).get("status") == "verified":
+                return (row.facts or {}).get("lead_review")
+        return None
 
 
 def recent_events(limit=30):
@@ -166,12 +208,50 @@ def process_event(event_id, context=None, clock=None):
             _finish(event_id, token, status='blocked', last_error_code='business_source_unavailable',
                     attempts=max(0, event['attempts'] - 1), next_attempt_at=(clock + dt.timedelta(minutes=15)).isoformat())
             return {'id': event_id, 'status': 'blocked', 'reason': 'business_source_unavailable'}
-        from services.business_events.departments import ROLES, register_department_experts, review_roles, roles_for
+        if event["source"] == "scheduled_management":
+            spec = context.get("governing_spec") or {}
+            facts = event.get("facts") or {}
+            request_id = facts.get("project_request_id")
+            if request_id is not None or event["source_event_id"].startswith("project-review:"):
+                from scheduler.management_review import project_request_details
+                try:
+                    request = project_request_details(context)
+                    valid_request = (isinstance(request_id, str)
+                                     and request and request["request_id"] == request_id
+                                     and request["review_scope"] == facts.get("review_scope", "portfolio")
+                                     and event["source_event_id"] == f"project-review:{request_id}")
+                except ValueError:
+                    valid_request = False
+                if not valid_request:
+                    _finish(event_id, token, status="review_required",
+                            last_error_code="project_request_not_verified", next_attempt_at=None)
+                    return {"id": event_id, "status": "review_required",
+                            "reason": "project_request_not_verified"}
+            if (event["event_type"] != "source.snapshot"
+                    or event["source_ref"] != context.get("spreadsheet_id")
+                    or spec.get("health") != "read_ok"
+                    or not spec.get("revision")
+                    or facts.get("spec_revision") != spec["revision"]
+                    or facts.get("snapshot_sha256") != context["snapshot_sha256"]
+                    or context.get("source_freshness") != "verified_same_version"
+                    or facts.get("source_version") != context.get("source_version")
+                    or facts.get("tab_digests") != {
+                        name: value.get("sha256")
+                        for name, value in (context.get("source_coverage") or {}).items()}):
+                _finish(event_id, token, status="review_required",
+                        last_error_code="management_source_version_mismatch",
+                        next_attempt_at=None)
+                return {"id": event_id, "status": "review_required",
+                        "reason": "management_source_version_mismatch"}
+        from services.business_events.departments import (
+            ROLES, register_department_experts, review_roles, roles_for, management_roles)
         register_department_experts()
         trace_id = new_uuid()
         event_scope = event['facts'].get('review_scope')
         selected_roles = roles_for(event['event_type'], event_scope)
-        if (event['event_type'] == 'source.snapshot'
+        if event["source"] == "scheduled_management":
+            selected_roles = management_roles(context)
+        elif (event['event_type'] == 'source.snapshot'
                 and event_scope in {'portfolio', 'deal', 'deal_priorities'}
                 and 'review_roles' in event['facts']):
             selected_roles = review_roles(event_scope, event['facts']['review_roles'])
@@ -242,7 +322,29 @@ def process_event(event_id, context=None, clock=None):
             decision.update(code='reconcile_provider_status', summary=departments['sales']['summary'],
                             next_action={'event_id': event_id, 'code': 'reconcile_provider_status',
                                          'execution': 'reconcile_persisted_evidence_only'})
-        auditor = _run_role('auditor', event, context, trace_id, {'departments': departments, 'ceo_decision': decision})
+        scenario_gate = departments.get("finance", {}).get("cashflow_scenario_gate")
+        if scenario_gate:
+            decision["cashflow_scenario_gate"] = scenario_gate
+            decision["cashflow_commitment"] = "hold_until_verified_cashflow"
+        if event["source"] == "scheduled_management":
+            from services.integrations.crm_writeback import MANAGEMENT_SUBJECT
+            quality = context.get("lead_review")
+            target = [item for item in context["actions"]
+                      if item["subject"] == MANAGEMENT_SUBJECT and item["kind"] == "internal"
+                      and item["disposition"] != "completed"]
+            request_id = event["facts"].get("project_request_id")
+            prior = (None if request_id else
+                     previous_verified_reconciliation(event["source_event_id"].split(":", 1)[1]))
+            if (event["facts"].get("review_scope") == "portfolio"
+                    and quality and quality == event["facts"].get("lead_review") and len(target) == 1
+                    and (request_id or prior != quality)):
+                decision["management_reconciliation"] = {
+                    "work_item": target[0], "lead_review": quality,
+                    "source_version": context["source_version"],
+                    **({"project_request_id": request_id, "trace_id": trace_id,
+                        "executed_roles": sorted(departments)} if request_id else {}),
+                }
+        auditor = _run_role('auditor', event, context, trace_id, {'departments': departments, 'ceo_decision': decision, 'trace_id': trace_id})
         # Genuine specialists are supplementary and can never override native
         # permission/cost QA or mutate the source of truth. Each completed
         # provider invocation (including separate QA) has a durable task trace.
@@ -265,6 +367,8 @@ def process_event(event_id, context=None, clock=None):
                 decision['review_message'] += (
                     "\nמומחים עצמאיים (ייעוץ פנימי, ללא ביצוע): "
                     + " | ".join(advice)[:320])
+        if event["facts"].get("project_request_id") and decision.get("management_reconciliation"):
+            decision["management_reconciliation"]["ai_specialists_status"] = ai_specialists.get("status")
         from services.integrations.crm_writeback import write_review_note
         writeback = (write_review_note(event, context, decision) if auditor['passed']
                      else {'status': 'not_attempted', 'reason': 'audit_rejected'})
@@ -315,11 +419,24 @@ def _owner_review(event, context, plan):
                  f"הצעד הבא: {item['action']}"]
         if item.get("owner") or item.get("due"):
             lines.append(f"אחראי: {item.get('owner') or 'לא תועד'} | מועד: {item.get('due') or 'לא תועד'}")
+        from services.business_events.lifecycle import lifecycle_for_item
+        lifecycle = lifecycle_for_item(context, item)
+        if lifecycle.get("status") == "qa_attested_chain_complete":
+            lines.append("שער ביצוע וגבייה: שרשרת הושלמה לפי רישומי QA קנוניים; לא אימות עצמאי של מסמכים בשרת, לא הכרה חשבונאית או היתר להתחייבות.")
+        else:
+            lines.append("שער ביצוע וגבייה: HOLD — שלב מקור: "
+                         + str(lifecycle.get("stage") or "לא זוהה") + " | שער הבא: "
+                         + str(lifecycle.get("next_gate") or "לא אומת")
+                         + (" | מועמד לפי עדות QA ברשומה בלבד: " + str(lifecycle["attested_candidate_stage"])
+                            if lifecycle.get("attested_candidate_stage") else "")
+                         + ". דיווח/עדות QA ברשומה אינם קריאה עצמאית של מסמכים; אין שחרור ייצור או הכרה בכסף.")
         lines.append("החלטה פנימית בלבד. לא נשלחה פנייה.")
         return {"code": "owner_deal_review", "summary": gate, "review_message": "\n".join(lines),
-                "review_scope": "deal", "next_action": {"work_item": item, "execution": "internal_review_only"}}
+                "review_scope": "deal", "lifecycle_gate": lifecycle,
+                "next_action": {"work_item": item, "execution": "internal_review_only"}}
 
-    items = [a for a in context["actions"] if a["disposition"] != "completed"]
+    items = [a for a in [*context["actions"], *context.get("lead_followups", [])]
+             if a["disposition"] != "completed"]
     counts = {key: sum(a["disposition"] == key for a in items) for key in
               ("actionable", "waiting", "future", "blocked", "needs_review")}
     deals_only = facts.get("review_scope") == "deal_priorities"
@@ -328,9 +445,16 @@ def _owner_review(event, context, plan):
              f"{counts['waiting']} בהמתנה, {counts['future']} עתידיים, "
              f"{counts['blocked'] + counts['needs_review']} חסומים או טעוני בדיקה.",
              "גבייה ורווח בפועל טרם אומתו. סכומי הצעה אינם משמשים כגבייה."]
+    from services.business_events.lifecycle import lifecycle_summary
+    lifecycle = lifecycle_summary(context.get("lifecycle_by_lead"), context["snapshot_sha256"])
+    if lifecycle["rows_scanned"]:
+        lines.append(f"בקרת מחזור עסקאות: {lifecycle['rows_scanned']} רשומות נסרקו; "
+                     f"{lifecycle['interesting_rows']} דיווחי הצעות/ראיות דורשים בדיקת שער. לא שוחררה התחייבות.")
     if deals_only:
+        lines.append("שער ביצוע וגבייה: הצעדים לפי הראיות הקנוניות; שרשרת QA שלמה מסומנת ככזו, לא אימות מסמכים עצמאי או הכרה בכספים.")
         from services.integrations.business_source import context_plan
-        deal_context = {**context, "actions": [item for item in items if item["kind"] == "customer"]}
+        deal_context = {**context, "actions": [item for item in items if item["kind"] == "customer"],
+                        "lead_followups": []}
         plan = context_plan(deal_context)
     priorities = plan["priority_items"][:3]
     lines.extend(f"{i}. {item['subject']} — {item['action']}" for i, item in enumerate(priorities, 1))
@@ -340,8 +464,9 @@ def _owner_review(event, context, plan):
     if context["capacity_state"] != "confirmed":
         lines.append("יש לאמת קיבולת ספקים לפני הרחבת לידים.")
     return {"code": "owner_portfolio_review", "summary": plan["top_action"],
-            "review_scope": "portfolio", "review_message": "\n".join(lines),
-            "work_counts": counts, "priority_items": priorities}
+            "review_scope": "deal_priorities" if deals_only else "portfolio", "review_message": "\n".join(lines),
+            "work_counts": counts, "priority_items": priorities,
+            "lifecycle_summary": lifecycle}
 
 
 def process_pending(limit=20, context=None):
@@ -353,6 +478,7 @@ def process_pending(limit=20, context=None):
         ).values(status='dead_letter', lease_token=None, lease_until=None, last_error_code='lease_exhausted'))
         rows = s.query(BusinessEventModel.id).filter(
             BusinessEventModel.business_id == tenant(),
+            BusinessEventModel.source != "scheduled_management",
             or_(BusinessEventModel.status.in_(['pending', 'retry', 'blocked']),
                 and_(BusinessEventModel.status == 'processing', BusinessEventModel.lease_until < stamp)),
             or_(BusinessEventModel.next_attempt_at.is_(None), BusinessEventModel.next_attempt_at <= stamp),
@@ -371,11 +497,102 @@ def enqueue_source_snapshot(context):
                                    'work_count': context['work_count']}})
 
 
-def poll_source_and_process():
-    """Existing scheduled job entry: read sources and drain persisted events."""
+def _poll_source_verified(context):
+    """The existing bounded CRM snapshot must be complete and stable."""
+    coverage = context.get("source_coverage") or {}
+    return (context.get("health") == "read_ok"
+            and bool(context.get("snapshot_sha256"))
+            and context.get("source_freshness") == "verified_same_version"
+            and bool(context.get("source_version"))
+            and set(coverage) == {"לידים", "תור עבודה", "לוח בקרה"}
+            and all(item.get("sha256") and item.get("range_count")
+                    for item in coverage.values()))
+
+
+def poll_source_and_process(*, request_only=False):
+    """Existing scheduled job: fail closed before reading or draining the inbox."""
     if not enabled():
         return {'status': 'disabled'}
+    from services.integrations.governing_spec import load_governing_spec
     from services.integrations.business_source import load_business_context
+    # On a scheduled run, policy must be live before any CRM work. Reuse one
+    # verified policy read for the management review, rather than a second load.
+    spec = load_governing_spec()
+    if spec.get("health") != "read_ok" or not spec.get("revision"):
+        return {"status": "blocked", "reason": "governing_spec_unavailable", "results": []}
+    probe_id = None
+    probe_scope = "portfolio"
+    if request_only:
+        from services.integrations.business_source import project_request_probe
+        probe = project_request_probe()
+        if probe.get("status") == "idle":
+            return {"status": "skipped", "reason": "no_project_request", "results": []}
+        if probe.get("status") != "request":
+            return {"status": "blocked", "reason": probe.get("reason", "probe_unverified"), "results": []}
+        probe_id = probe.get("request_id")
+        probe_scope = probe.get("review_scope", "portfolio")
     context = load_business_context()
+    if not _poll_source_verified(context):
+        return {"status": "blocked", "reason": "business_source_unverified",
+                "source_health": context.get("health"), "results": []}
+    project_receipt = None
+    # The existing CRM row is the sole request channel; this is the existing
+    # followup poll, not another schedule or another queue.
+    from scheduler.management_review import project_request_id, project_request_details, run_management_review
+    try:
+        request_id = project_request_id(context)
+    except ValueError:
+        request_id = None
+        project_receipt = {"status": "blocked", "reason": "project_request_invalid_or_ambiguous"}
+    if request_only:
+        try:
+            details = project_request_details(context)
+        except ValueError:
+            details = None
+        if (not probe_id or request_id != probe_id or not details
+                or details["review_scope"] != probe_scope):
+            return {"status": "blocked", "reason": "project_request_changed", "results": []}
+    if request_id:
+        try:
+            project_receipt = run_management_review(
+                {**context, "governing_spec": spec}, project_request=request_id)
+        except Exception as exc:
+            project_receipt = {"status": "blocked", "reason": type(exc).__name__}
+        # Log a bounded receipt, never CRM names, raw policy, prompts, or credentials.
+        # Readback and audit are checked in run_management_review; the separate
+        # claim receipt confirms that this scheduled occurrence finished.
+        allowed = ("status", "reason", "event_id", "event_status", "trace_id",
+                   "project_request_id", "writeback_status", "background_review_verified",
+                   "qa_passed", "source_version", "spec_revision", "lead_review",
+                   "executed_roles", "review_scope", "decision_code", "decision_refs",
+                   "model_specialists_status", "external_execution",
+                   "business_acceptance", "lifecycle_review")
+        safe = {k: project_receipt[k] for k in allowed if k in project_receipt}
+        safe["project_request_id"] = request_id
+        logging.getLogger(__name__).warning("project_background_receipt %s",
+                                             json.dumps(safe, ensure_ascii=True, sort_keys=True))
+        if request_only:
+            status = project_receipt.get("status")
+            if status == "already_recorded":
+                status = "skipped"
+            elif status not in {"internal_verified", "review_required", "blocked"}:
+                status = "review_required"
+            return {"status": status, "source_health": "read_ok", "results": [],
+                    "project_review": project_receipt}
+        if project_receipt.get("status") != "already_recorded":
+            # A completed or ambiguous F-note write could change the source;
+            # never use the pre-attempt snapshot for the existing event poll.
+            context = load_business_context()
+            if not _poll_source_verified(context):
+                return {"status": "blocked", "reason": "business_source_unverified_after_review",
+                        "source_health": context.get("health"), "results": [],
+                        "project_review": project_receipt}
     enqueue_source_snapshot(context)
-    return {'source_health': context.get('health'), 'results': process_pending(context=context)}
+    # Keep the existing generic event context/provider permissions unchanged.
+    # Policy access here is a prerequisite, not new authorization for paid
+    # owner-model calls or CRM writes on unrelated events.
+    result = {'source_health': context.get('health'), 'results': process_pending(context=context)}
+    if project_receipt is not None:
+        result['project_review'] = project_receipt
+    return result
+

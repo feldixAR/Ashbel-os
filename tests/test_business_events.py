@@ -432,3 +432,561 @@ def test_owner_discovers_crm_candidates_without_using_call_queue_or_writing(monk
     assert output["source_writeback"]["status"] == "not_attempted"
     assert sorted(output["departments"]) == ["knowledge", "marketing", "sales"]
     assert model.call_count == 2
+
+
+def test_daily_management_review_uses_durable_event_and_no_owner_spoof(monkeypatch):
+    from scheduler.management_review import run_management_review
+    monkeypatch.setenv("ASHBEL_AI_SPECIALISTS_ENABLED", "false")
+    source = context()
+    source.update(spreadsheet_id="synthetic", fetched_at="2026-12-15T07:30:00+02:00",
+                  governing_spec={"health": "read_ok", "revision": "v1"},
+                  source_freshness="verified_same_version", source_version="10",
+                  source_coverage={name: {"sha256": "digest", "range_count": 2}
+                                   for name in ("לידים", "תור עבודה", "לוח בקרה")})
+    result = run_management_review(source)
+    assert result["status"] == "review_required"
+    assert result["writeback_status"] == "not_attempted"
+    stored = rt.get_event(result["event_id"])
+    assert stored["source"] == "scheduled_management"
+    assert stored["source_ref"] == "synthetic"
+    assert stored["output"]["independent_auditor"]["passed"]
+    assert stored["output"]["ai_specialists"]["status"] == "disabled"
+    assert set(stored["output"]["departments"]) == {
+        "sales", "finance", "pmo", "knowledge", "engineering",
+        "procurement", "pricing", "operations", "strategy"}
+    with get_session() as session:
+        count = session.query(TaskModel).filter_by(trace_id=result["trace_id"]).count()
+    replay = run_management_review(source)
+    assert replay["duplicate"]
+    assert replay["event_id"] == result["event_id"]
+    assert replay["trace_id"] == result["trace_id"]
+    with get_session() as session:
+        assert session.query(TaskModel).filter_by(trace_id=result["trace_id"]).count() == count
+    source["fetched_at"] = "2026-12-16T07:30:00+02:00"
+    following = run_management_review(source)
+    assert following["event_id"] != result["event_id"]
+    assert following["source_comparison"]["previous_event_id"] == result["event_id"]
+    assert following["source_comparison"]["changed_tabs"] == []
+
+
+def test_quote_event_runs_full_commercial_chain_and_no_fake_margin(monkeypatch):
+    monkeypatch.setenv("ASHBEL_AI_SPECIALISTS_ENABLED", "false")
+    event = envelope("quote-chain")
+    event.update(event_type="quote.received", facts={"work_item_subject": "synthetic deal"})
+    eid = rt.ingest_event(event)["id"]
+    receipt = rt.process_event(eid, context=context())
+    out = rt.get_event(eid)["output"]
+    assert receipt["status"] == "analyzed"
+    assert set(out["departments"]) == {"sales", "engineering", "procurement", "pricing",
+                                         "operations", "finance", "strategy", "pmo", "knowledge"}
+    assert out["departments"]["pricing"]["status"] == "missing_data"
+    assert out["departments"]["finance"]["financial_truth"] == {
+        "collected_ils": None, "verified_contractor_profit_ils": None}
+    assert out["independent_auditor"]["passed"] and not out["external_execution"]
+    assert out["source_writeback"]["status"] == "not_attempted"
+    with get_session() as s:
+        tasks = s.query(TaskModel).filter_by(trace_id=receipt["trace_id"]).all()
+        assert {t.action for t in tasks} == {*out["departments"], "auditor"}
+    assert rt.process_event(eid, context=context())["status"] == "not_claimed"
+
+
+def test_13_week_cashflow_preserves_intraweek_shortfall_and_never_claims_actual_profit(monkeypatch):
+    monkeypatch.setenv("ASHBEL_AI_SPECIALISTS_ENABLED", "false")
+    flows = [("2026-12-16", 20000), ("2026-12-17", -16000),
+             ("2026-12-23", 16000), ("2026-12-24", -11140),
+             ("2026-12-30", -5900), ("2027-01-06", 11200),
+             ("2027-01-07", -2360), ("2027-01-20", -1800)]
+    results = []
+    for label, date_of_advance in [("covered", "2026-12-16"), ("delayed", "2026-12-18")]:
+        event = envelope(label)
+        event.update(event_type="supplier.updated", facts={"cashflow_scenario": {
+            "start_date": "2026-12-15", "opening_balance_agorot": 0,
+            "reserve_agorot": 200000,
+            "flows": [{"date": date_of_advance if i == 0 else day, "amount_agorot": amount * 100}
+                      for i, (day, amount) in enumerate(flows)]}})
+        eid = rt.ingest_event(event)["id"]
+        assert rt.process_event(eid, context=context())["status"] == "analyzed"
+        out = rt.get_event(eid)["output"]
+        result = out["departments"]["finance"]["cashflow_scenario_gate"]
+        results.append(result)
+        assert out["ceo_decision"]["cashflow_scenario_gate"] == result
+        assert out["ceo_decision"]["cashflow_commitment"] == "hold_until_verified_cashflow"
+        assert out["departments"]["finance"]["financial_truth"]["collected_ils"] is None
+        assert out["independent_auditor"]["passed"] and not out["external_execution"]
+    good, bad = results
+    assert good["status"] == "covered_in_scenario"
+    assert bad["status"] == "blocked_funding_gap"
+    assert bad["first_shortfall_date"] == "2026-12-17"
+    assert bad["minimum_balance_agorot"] == -1600000
+    assert good["weekly_closing_agorot"] == bad["weekly_closing_agorot"]
+    assert len(good["weekly_closing_agorot"]) == 13
+    assert good["closing_balance_agorot"] == 1000000
+    assert not good["verified_forecast"] and not bad["verified_forecast"]
+
+
+def test_cashflow_requires_complete_bounded_data_and_does_not_assume_same_day_receipt():
+    from services.business_events.departments import cashflow_scenario
+    assert cashflow_scenario({})["status"] == "invalid_or_incomplete"
+    same_day = {"start_date": "2026-12-15", "opening_balance_agorot": 0,
+                "reserve_agorot": 0, "flows": [
+                    {"date": "2026-12-16", "amount_agorot": 100},
+                    {"date": "2026-12-16", "amount_agorot": -100}]}
+    assert cashflow_scenario(same_day)["status"] == "blocked_funding_gap"
+
+
+def test_management_full_role_coverage_with_hot_return_supplier_and_marketing_hold(monkeypatch):
+    from scheduler.management_review import run_management_review
+    from services.business_events.departments import ROLES
+    monkeypatch.setenv("ASHBEL_AI_SPECIALISTS_ENABLED", "false")
+    source = context()
+    source.update(spreadsheet_id="synthetic", fetched_at="2026-12-15T07:30:00+02:00",
+                  governing_spec={"health": "read_ok", "revision": "v1"},
+                  source_freshness="verified_same_version", source_version="10",
+                  marketing_paused=True,
+                  source_coverage={name: {"sha256": "digest", "range_count": 2}
+                                   for name in ("לידים", "תור עבודה", "לוח בקרה")})
+    source["actions"].append({"subject": "synthetic hot return", "kind": "customer",
+        "action": "internal return review", "disposition": "actionable",
+        "blocked_reasons": [], "due_date": "2026-12-14",
+        "evidence": {"range": "'תור עבודה'!A3:H3"}})
+    result = run_management_review(source)
+    out = rt.get_event(result["event_id"])["output"]
+    assert result["status"] == "review_required"  # no verified business execution
+    assert set(out["departments"]) == set(ROLES) - {"auditor"}
+    assert out["not_run_roles"] == []
+    assert out["departments"]["marketing"]["missing"] == ["marketing_release"]
+    assert out["ceo_decision"]["priority_items"][0]["subject"] == "synthetic hot return"
+    assert out["independent_auditor"]["passed"]
+    assert out["ai_specialists"]["status"] == "disabled" and not out["external_execution"]
+    with get_session() as s:
+        tasks = s.query(TaskModel).filter_by(trace_id=result["trace_id"]).all()
+        assert {t.action for t in tasks} == set(ROLES)
+        assert all(t.model_used == "native_deterministic" for t in tasks)
+    from services.business_events.departments import DepartmentExpert
+    stored = rt.get_event(result["event_id"])
+    incomplete = {r: v for r, v in out["departments"].items() if r != "procurement"}
+    audit = DepartmentExpert("auditor").analyze(stored, source, {
+        "departments": incomplete, "ceo_decision": out["ceo_decision"]})
+    assert not audit["passed"]
+    assert "management_role_coverage_mismatch" in audit["violations"]
+
+
+def test_scheduled_management_event_rejects_stale_policy():
+    source = context()
+    source.update(spreadsheet_id="synthetic", governing_spec={"health": "read_ok", "revision": "v2"})
+    event = rt.ingest_event({
+        "source": "scheduled_management", "source_event_id": "daily-plan:2026-12-15",
+        "source_ref": "synthetic", "event_type": "source.snapshot",
+        "occurred_at": "2026-12-15T07:30:00+02:00",
+        "facts": {"snapshot_sha256": source["snapshot_sha256"], "spec_revision": "v1"},
+    })
+    result = rt.process_event(event["id"], context=source)
+    assert result["status"] == "review_required"
+    stored = rt.get_event(event["id"])
+    assert stored["last_error_code"] == "management_source_version_mismatch"
+    assert not stored["trace_id"]
+
+def test_existing_poll_consumes_explicit_project_review_once_with_persisted_roles(monkeypatch):
+    """Use the real durable inbox, role executor and audit; no live Sheets/model calls."""
+    from scheduler.management_review import PROJECT_SUBJECT
+    from services.integrations import business_source, governing_spec, crm_writeback
+    rid = "a" * 32
+    monkeypatch.delenv("ASHBEL_PROJECT_REVIEW_AI_REQUEST_ID", raising=False)
+    monkeypatch.setenv("ASHBEL_AI_SPECIALISTS_ENABLED", "true")
+    monkeypatch.setenv("ASHBEL_MANAGEMENT_AI_ENABLED", "true")
+    source = context()
+    source.update(spreadsheet_id="synthetic", fetched_at="2026-12-15T07:30:00+02:00",
+                  source_freshness="verified_same_version", source_version="10",
+                  source_coverage={name: {"sha256": "digest", "range_count": 2}
+                                   for name in ("לידים", "תור עבודה", "לוח בקרה")},
+                  lead_review={"identified_records": 1, "active_unclosed_records": 1,
+                               "missing_next_action": 0, "missing_followup_date": 0,
+                               "dated_due_today": 0, "dated_overdue": 0})
+    source["actions"].append({"subject": PROJECT_SUBJECT, "kind": "internal",
+        "action": f"review\n[ashbel-project-review:{rid}]", "disposition": "actionable",
+        "blocked_reasons": [], "due_date": None, "evidence": {"range": "'תור עבודה'!A13:H13",
+        "note_sha256": "b" * 64}})
+    monkeypatch.setattr(business_source, "load_business_context", lambda: source)
+    monkeypatch.setattr(governing_spec, "load_governing_spec", lambda: {"health": "read_ok", "revision": "v1"})
+    writes = []
+    def fake_managed_write(event, ctx, decision):
+        if event["facts"].get("project_request_id") != rid:
+            return {"status": "not_attempted"}
+        writes.append(decision["management_reconciliation"])
+        return {"status": "verified", "cell": "'תור עבודה'!F13"}
+    monkeypatch.setattr(crm_writeback, "write_review_note", fake_managed_write)
+    outcome = rt.poll_source_and_process()["project_review"]
+    assert outcome["status"] == "internal_verified"
+    assert outcome["business_acceptance"] is False
+    stored = rt.get_event(outcome["event_id"])
+    out = stored["output"]
+    assert stored["source_event_id"] == f"project-review:{rid}"
+    assert out["independent_auditor"]["passed"] and not out["external_execution"]
+    assert out["ai_specialists"]["reason"] == "project_review_model_budget_not_authorized"
+    assert writes[0]["project_request_id"] == rid
+    assert writes[0]["trace_id"] == outcome["trace_id"]
+    with get_session() as session:
+        tasks = session.query(TaskModel).filter_by(trace_id=outcome["trace_id"]).all()
+        assert {t.action for t in tasks} == set(writes[0]["executed_roles"]) | {"auditor"}
+        assert all(t.status == "done" and t.model_used == "native_deterministic" for t in tasks)
+    source["source_version"] = "changed-after-write"
+    replay = rt.poll_source_and_process()["project_review"]
+    assert replay["status"] == "already_recorded"
+    assert replay["event_id"] == outcome["event_id"]
+    assert len(writes) == 1
+    with get_session() as session:
+        assert session.query(TaskModel).filter_by(trace_id=outcome["trace_id"]).count() == len(tasks)
+
+
+def test_scheduled_poll_blocks_without_live_policy_before_crm_read(monkeypatch):
+    from unittest.mock import Mock
+    from services.integrations import business_source, governing_spec
+    read = Mock(side_effect=AssertionError("CRM must not be read without policy"))
+    enqueue = Mock()
+    drain = Mock()
+    monkeypatch.setattr(governing_spec, "load_governing_spec", lambda: {"health": "unavailable"})
+    monkeypatch.setattr(business_source, "load_business_context", read)
+    monkeypatch.setattr(rt, "enqueue_source_snapshot", enqueue)
+    monkeypatch.setattr(rt, "process_pending", drain)
+    assert rt.poll_source_and_process() == {
+        "status": "blocked", "reason": "governing_spec_unavailable", "results": []}
+    read.assert_not_called()
+    enqueue.assert_not_called()
+    drain.assert_not_called()
+
+
+@pytest.mark.parametrize("patch", [
+    {"source_freshness": "unverified"},
+    {"source_version": ""},
+    {"source_coverage": {"לידים": {"sha256": "digest", "range_count": 1}}},
+    {"health": "unavailable"},
+])
+def test_scheduled_poll_blocks_unverified_source(monkeypatch, patch):
+    from unittest.mock import Mock
+    from services.integrations import business_source, governing_spec
+    source = context()
+    source.update(source_freshness="verified_same_version", source_version="10",
+                  source_coverage={name: {"sha256": "digest", "range_count": 2}
+                                   for name in ("לידים", "תור עבודה", "לוח בקרה")})
+    source.update(patch)
+    monkeypatch.setattr(governing_spec, "load_governing_spec",
+                        lambda: {"health": "read_ok", "revision": "v1"})
+    monkeypatch.setattr(business_source, "load_business_context", lambda: source)
+    enqueue = Mock()
+    drain = Mock()
+    monkeypatch.setattr(rt, "enqueue_source_snapshot", enqueue)
+    monkeypatch.setattr(rt, "process_pending", drain)
+    result = rt.poll_source_and_process()
+    assert result["status"] == "blocked"
+    assert result["reason"] == "business_source_unverified"
+    enqueue.assert_not_called()
+    drain.assert_not_called()
+
+
+def test_scheduled_poll_reads_live_policy_then_complete_source_once(monkeypatch):
+    from unittest.mock import Mock
+    from services.integrations import business_source, governing_spec
+    source = context()
+    source.update(source_freshness="verified_same_version", source_version="10",
+                  source_coverage={name: {"sha256": "digest", "range_count": 2}
+                                   for name in ("לידים", "תור עבודה", "לוח בקרה")})
+    order = []
+    def policy():
+        order.append("policy")
+        return {"health": "read_ok", "revision": "v1"}
+    def crm():
+        order.append("crm")
+        return source
+    monkeypatch.setattr(governing_spec, "load_governing_spec", policy)
+    monkeypatch.setattr(business_source, "load_business_context", crm)
+    enqueue = Mock()
+    drain = Mock(return_value=[])
+    monkeypatch.setattr(rt, "enqueue_source_snapshot", enqueue)
+    monkeypatch.setattr(rt, "process_pending", drain)
+    assert rt.poll_source_and_process() == {"source_health": "read_ok", "results": []}
+    assert order == ["policy", "crm"]
+    enqueue.assert_called_once_with(source)
+    drain.assert_called_once_with(context=source)
+
+
+def test_scheduled_poll_stops_if_source_unverified_after_review(monkeypatch):
+    from unittest.mock import Mock
+    from scheduler import management_review
+    from services.integrations import business_source, governing_spec
+    source = context()
+    source.update(source_freshness="verified_same_version", source_version="10",
+                  source_coverage={name: {"sha256": "digest", "range_count": 2}
+                                   for name in ("לידים", "תור עבודה", "לוח בקרה")})
+    monkeypatch.setattr(governing_spec, "load_governing_spec",
+                        lambda: {"health": "read_ok", "revision": "v1"})
+    monkeypatch.setattr(business_source, "load_business_context",
+                        Mock(side_effect=[source, {"health": "unavailable"}]))
+    monkeypatch.setattr(management_review, "project_request_id", lambda ctx: "a" * 32)
+    monkeypatch.setattr(management_review, "run_management_review",
+                        Mock(return_value={"status": "internal_verified"}))
+    enqueue = Mock()
+    drain = Mock()
+    monkeypatch.setattr(rt, "enqueue_source_snapshot", enqueue)
+    monkeypatch.setattr(rt, "process_pending", drain)
+    result = rt.poll_source_and_process()
+    assert result["reason"] == "business_source_unverified_after_review"
+    assert result["project_review"]["status"] == "internal_verified"
+    enqueue.assert_not_called()
+    drain.assert_not_called()
+
+
+
+def test_request_only_tick_without_marker_does_not_scan_or_drain(monkeypatch):
+    from services.integrations import business_source, governing_spec
+    monkeypatch.setattr(governing_spec, "load_governing_spec", lambda: {"health": "read_ok", "revision": "v1"})
+    monkeypatch.setattr(business_source, "project_request_probe", lambda: {"status": "idle"})
+    read = Mock()
+    drain = Mock()
+    monkeypatch.setattr(business_source, "load_business_context", read)
+    monkeypatch.setattr(rt, "process_pending", drain)
+    assert rt.poll_source_and_process(request_only=True) == {
+        "status": "skipped", "reason": "no_project_request", "results": []}
+    read.assert_not_called()
+    drain.assert_not_called()
+
+
+def test_request_tick_readonly_receipt_and_replay_with_real_persistence(monkeypatch, caplog):
+    from scheduler.management_review import PROJECT_SUBJECT
+    from services.integrations import business_source, governing_spec
+    rid = "b" * 32
+    monkeypatch.delenv("ASHBEL_PROJECT_REVIEW_WRITE_REQUEST_ID", raising=False)
+    monkeypatch.delenv("ASHBEL_PROJECT_REVIEW_AI_REQUEST_ID", raising=False)
+    monkeypatch.setenv("ASHBEL_AI_SPECIALISTS_ENABLED", "true")
+    monkeypatch.setenv("ASHBEL_MANAGEMENT_AI_ENABLED", "true")
+    source = context()
+    source.update(spreadsheet_id="synthetic", fetched_at="2026-12-15T12:00:00+00:00",
+                  source_freshness="verified_same_version", source_version="10",
+                  source_coverage={name: {"sha256": "digest", "range_count": 2}
+                                   for name in ("לידים", "תור עבודה", "לוח בקרה")},
+                  lead_review={"identified_records": 1, "active_unclosed_records": 1,
+                               "missing_next_action": 0, "missing_followup_date": 0,
+                               "dated_due_today": 0, "dated_overdue": 0})
+    source["actions"].append({"subject": PROJECT_SUBJECT, "kind": "internal",
+        "action": f"review\n[ashbel-project-review:{rid}]", "disposition": "actionable",
+        "blocked_reasons": [], "due_date": None, "evidence": {"range": "'תור עבודה'!A13:H13",
+        "note_sha256": "b" * 64}})
+    monkeypatch.setattr(business_source, "project_request_probe", lambda: {"status": "request", "request_id": rid})
+    monkeypatch.setattr(business_source, "load_business_context", lambda: source)
+    monkeypatch.setattr(governing_spec, "load_governing_spec", lambda: {"health": "read_ok", "revision": "v1"})
+    drain = Mock()
+    monkeypatch.setattr(rt, "process_pending", drain)
+    first = rt.poll_source_and_process(request_only=True)
+    receipt = first["project_review"]
+    assert first["status"] == "review_required" and receipt["background_review_verified"]
+    assert receipt["qa_passed"] and receipt["writeback_status"] == "not_attempted"
+    assert receipt["lead_review"] == source["lead_review"]
+    assert receipt["external_execution"] is False
+    assert receipt["model_specialists_status"] != "qa_verified_advice_only"
+    assert "project_background_receipt" in caplog.text and rid in caplog.text
+    with get_session() as session:
+        tasks = session.query(TaskModel).filter_by(trace_id=receipt["trace_id"]).all()
+        assert {t.action for t in tasks} == set(receipt["executed_roles"]) | {"auditor"}
+        assert all(t.status == "done" and t.model_used == "native_deterministic" for t in tasks)
+    second = rt.poll_source_and_process(request_only=True)
+    replay = second["project_review"]
+    assert second["status"] == "skipped" and replay["status"] == "already_recorded"
+    assert replay["trace_id"] == receipt["trace_id"] and replay["event_id"] == receipt["event_id"]
+    assert replay["background_review_verified"] is True
+    with get_session() as session:
+        assert session.query(TaskModel).filter_by(trace_id=receipt["trace_id"]).count() == len(tasks)
+    drain.assert_not_called()
+
+
+def test_scoped_project_deal_priorities_has_persisted_decision_and_audit(monkeypatch, caplog):
+    from scheduler.management_review import PROJECT_SUBJECT
+    from services.integrations import business_source, governing_spec
+    rid = "c" * 32
+    monkeypatch.setenv("ASHBEL_PROJECT_REVIEW_WRITE_REQUEST_ID", rid)
+    monkeypatch.setenv("ASHBEL_PROJECT_REVIEW_AI_REQUEST_ID", rid)
+    monkeypatch.setenv("ASHBEL_AI_SPECIALISTS_ENABLED", "true")
+    monkeypatch.setenv("ASHBEL_MANAGEMENT_AI_ENABLED", "true")
+    source = context()
+    source.update(spreadsheet_id="synthetic", fetched_at="2026-12-15T12:00:00+00:00",
+                  source_freshness="verified_same_version", source_version="10",
+                  source_coverage={name: {"sha256": "digest", "range_count": 2}
+                                   for name in ("לידים", "תור עבודה", "לוח בקרה")},
+                  lead_review={"identified_records": 1, "active_unclosed_records": 1,
+                               "missing_next_action": 0, "missing_followup_date": 0,
+                               "dated_due_today": 0, "dated_overdue": 0})
+    source["actions"].append({"subject": PROJECT_SUBJECT, "kind": "internal",
+        "action": f"review\n[ashbel-project-review:{rid}:deal-priorities]", "disposition": "actionable",
+        "blocked_reasons": [], "due_date": None, "evidence": {"range": "'תור עבודה'!A13:H13",
+        "note_sha256": "b" * 64}})
+    source["actions"].append({"subject": "synthetic deal", "kind": "customer",
+        "action": "review follow-up", "disposition": "actionable", "blocked_reasons": [],
+        "due_date": "2026-12-15", "evidence": {"range": "'תור עבודה'!A5:H5"}})
+    monkeypatch.setattr(business_source, "project_request_probe", lambda: {
+        "status": "request", "request_id": rid, "review_scope": "deal_priorities"})
+    monkeypatch.setattr(business_source, "load_business_context", lambda: source)
+    monkeypatch.setattr(governing_spec, "load_governing_spec", lambda: {"health": "read_ok", "revision": "v1"})
+    drain = Mock()
+    monkeypatch.setattr(rt, "process_pending", drain)
+    first = rt.poll_source_and_process(request_only=True)
+    receipt = first["project_review"]
+    assert first["status"] == "review_required" and receipt["background_review_verified"]
+    assert receipt["qa_passed"] and receipt["writeback_status"] == "not_attempted"
+    assert receipt["lead_review"] == source["lead_review"]
+    assert receipt["external_execution"] is False
+    assert receipt["model_specialists_status"] == "not_applicable"
+    assert receipt["review_scope"] == "deal_priorities"
+    assert receipt["lifecycle_review"]["financial_recognition"] is False
+    assert '"lifecycle_review"' in caplog.text
+    assert receipt["decision_refs"] == [{"range": "'תור עבודה'!A5:H5", "disposition": "actionable", "kind": "customer"}]
+    stored = rt.get_event(receipt["event_id"])
+    assert stored["output"]["ceo_decision"]["review_scope"] == "deal_priorities"
+    assert not stored["output"]["ceo_decision"].get("management_reconciliation")
+    assert "project_background_receipt" in caplog.text and rid in caplog.text
+    with get_session() as session:
+        tasks = session.query(TaskModel).filter_by(trace_id=receipt["trace_id"]).all()
+        assert {t.action for t in tasks} == set(receipt["executed_roles"]) | {"auditor"}
+        assert all(t.status == "done" and t.model_used == "native_deterministic" for t in tasks)
+    second = rt.poll_source_and_process(request_only=True)
+    replay = second["project_review"]
+    assert second["status"] == "skipped" and replay["status"] == "already_recorded"
+    assert replay["trace_id"] == receipt["trace_id"] and replay["event_id"] == receipt["event_id"]
+    assert replay["background_review_verified"] is True
+    with get_session() as session:
+        assert session.query(TaskModel).filter_by(trace_id=receipt["trace_id"]).count() == len(tasks)
+    drain.assert_not_called()
+
+
+
+def test_owner_specialist_provider_receipts_and_bounded_latency(monkeypatch):
+    """Exercise provider-neutral receipts, schema and persisted QA without an SDK."""
+    import time
+    import importlib
+    routing_module = importlib.import_module("routing.model_router")
+    from services.business_events import ai_specialists as specialists
+    from services.storage.models.base import new_uuid
+
+    # The historical alias routes through the tested call boundary; the actual
+    # live legacy transport is denied separately by the access regression.
+    monkeypatch.setenv("ASHBEL_SPECIALIST_PROVIDER", "anthropic")
+    calls = []
+    formats = []
+
+    def fake_receipt(model, system, prompt, max_tokens, **options):
+        calls.append(options["timeout"])
+        formats.append((max_tokens, {"type": "json_schema",
+                                     "schema": options["output_schema"]}))
+        if "independent QA" in system:
+            output, receipt = {"passed": True, "reason": "מקור תקין"}, "fixture-qa-receipt"
+        else:
+            output = {"assessment": "חסר מידע", "next_action": "בדיקה פנימית",
+                      "missing": ["אישור"], "evidence_index": 1}
+            receipt = "fixture-specialist-receipt"
+        answer = routing_module.ProviderText(json.dumps(output))
+        answer.actual_model = model.model_id
+        answer.provider = "fixture"
+        answer.provider_response_id = receipt
+        answer.stop_reason = "end_turn"
+        answer.measured_usage = {"input_tokens": 10, "output_tokens": 6}
+        return answer
+
+    monkeypatch.setattr(routing_module.model_router, "call_model", fake_receipt)
+    event = {"id": new_uuid(), "source_ref": "ashbelos:owner-console"}
+    trace_id = new_uuid()
+    deadline = time.monotonic() + 90
+    source = {"source_fingerprint": "fixture", "allowed_refs": ["fixture-range"]}
+    finding = specialists._traced("sales", event, {"owner_model_deadline": deadline}, trace_id, source)
+    assert finding["status"] == "completed_advice_only"
+    assert finding["provider_response_id"] == "fixture-specialist-receipt"
+    assert finding["measured_usage"] == {"input_tokens": 10, "output_tokens": 6}
+    qa = specialists._traced_qa(event, trace_id, source, {"sales": finding}, deadline=deadline)
+    assert qa["passed"] is True and qa["status"] == "provider_checked"
+    assert qa["provider_response_id"] == "fixture-qa-receipt"
+    assert qa["measured_usage"]["output_tokens"] == 6
+    assert calls == [20, 18]
+    assert formats[0][0] == 480 and formats[1][0] == 220
+    assert formats[0][1]["type"] == formats[1][1]["type"] == "json_schema"
+    assert formats[0][1]["schema"]["required"] == ["assessment", "next_action", "missing", "evidence_index"]
+    assert finding["evidence_refs"] == ["fixture-range"] and finding["role"] == "sales"
+    assert formats[1][1]["schema"]["required"] == ["passed", "reason"]
+    assert finding["stop_reason"] == qa["stop_reason"] == "end_turn"
+    with get_session() as s:
+        for receipt in (finding, qa):
+            task = s.get(TaskModel, receipt["task_id"])
+            assert task.status == "done" and task.trace_id == trace_id
+            assert task.output_data["provider_response_id"] == receipt["provider_response_id"]
+    with pytest.raises(TimeoutError, match="owner_model_budget_exhausted"):
+        routing_module.bounded_timeout(20, time.monotonic() + 2)
+    elapsed = specialists._traced("sales", event, {"owner_model_deadline": time.monotonic()},
+                                  trace_id, source)
+    assert elapsed["status"] == "failed" and elapsed["error_code"] == "TimeoutError"
+    assert calls == [20, 18]
+
+
+def test_owner_review_new_delivery_retries_without_repeating_same_delivery():
+    from flask import Flask
+    from api.routes.commands import _business_review
+    source = context()
+    source["governing_spec"] = {"revision": "fixture-revision"}
+    runtime = Mock()
+    runtime.now.return_value = dt.datetime(2026, 12, 15, tzinfo=dt.timezone.utc)
+    runtime.ingest_event.return_value = {"id": "fixture-event", "duplicate": False}
+    runtime.get_event.return_value = {
+        "status": "analyzed", "trace_id": "fixture-trace",
+        "output": {"ceo_decision": {"review_message": "fixture"}, "external_execution": False,
+                   "independent_auditor": {"passed": True}, "source_writeback": {"status": "not_attempted"}}}
+    keys = []
+    with Flask(__name__).app_context():
+        for delivery in ("session-one/turn-a", "session-one/turn-a", "session-two/turn-a"):
+            source["owner_review_delivery_id"] = delivery
+            _, status = _business_review(runtime, "fixture", source, None, "portfolio",
+                                         "ashbelos:owner-console", question="same text")
+            assert status == 200
+            keys.append(runtime.ingest_event.call_args.args[0]["source_event_id"])
+    assert keys[0] == keys[1] and keys[0] != keys[2]
+    assert "session" not in keys[0]
+
+
+def test_truncated_provider_response_never_becomes_verified_advice(monkeypatch):
+    import importlib
+    from types import SimpleNamespace
+    from services.business_events import ai_specialists as specialists
+    routing_module = importlib.import_module("routing.model_router")
+    monkeypatch.setenv("ASHBEL_SPECIALIST_PROVIDER", "anthropic")
+    result = routing_module.ProviderText('{"role":"sales"}')
+    result.actual_model = "fixture-model"
+    result.provider = "anthropic"
+    result.provider_response_id = "fixture-truncated"
+    result.measured_usage = {"output_tokens": 480}
+    result.stop_reason = "max_tokens"
+    monkeypatch.setattr(routing_module.model_router, "call_model", Mock(return_value=result))
+    with pytest.raises(specialists.IncompleteProviderOutput) as e:
+        specialists._invoke_model("claude_haiku", "system", "prompt", structured=True)
+    assert e.value.trace["provider_response_id"] == "fixture-truncated"
+    assert e.value.trace["stop_reason"] == "max_tokens"
+
+
+def test_owner_specialist_index_maps_only_to_actual_source():
+    from services.business_events import ai_specialists as specialists
+    data = {"assessment": "חסר מידע", "next_action": "לאמת תכולה", "missing": [],
+            "evidence_index": 2}
+    refs = ["'תור עבודה'!A2:H2", "'תור עבודה'!A5:H5"]
+    accepted = specialists._validated(json.dumps(data), "finance", refs, indexed=True)
+    assert accepted["role"] == "finance" and accepted["evidence_refs"] == [refs[1]]
+    for bad in (0, 3, True, "1", None):
+        with pytest.raises(ValueError, match="invalid_evidence_index"):
+            specialists._validated(json.dumps({**data, "evidence_index": bad}),
+                                   "finance", refs, indexed=True)
+    with pytest.raises(ValueError, match="unsupported_outbound_or_money_claim"):
+        specialists._validated(json.dumps({**data, "next_action": "שלחתי"}), "finance", refs, indexed=True)
+
+
+def test_qa_separately_rejects_false_ceo_dependency_without_rejecting_good_advice(monkeypatch):
+    from services.business_events import ai_specialists as specialists
+    qa_model = Mock(return_value=json.dumps({"passed": True, "reason": "מקור נתמך",
+                        "ceo_passed": False, "ceo_reason": "תלות לא הוכחה"}))
+    monkeypatch.setattr(specialists, "_invoke_model", qa_model)
+    result = specialists._independent_qa({"ceo_draft": "א תלוי בב",
+                    "ceo_draft_sha256": "digest"}, {"sales": {"evidence_refs": ["A1"]}},
+                    structured=True)
+    assert result["passed"] is True and result["ceo_passed"] is False
+    assert result["ceo_draft_sha256"] == "digest"
+    assert qa_model.call_args.kwargs["draft_review"] is True

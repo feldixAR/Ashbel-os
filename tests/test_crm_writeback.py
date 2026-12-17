@@ -58,8 +58,7 @@ def test_lost_response_after_write_is_reconciled_without_second_write(workbook):
         replace(request)
         raise TimeoutError
 
-    with pytest.raises(TimeoutError):
-        run(rows, commit_then_lose)
+    assert run(rows, commit_then_lose)["status"] == "verified"
     assert run(rows, replace)['replayed'] is True
     replace.assert_called_once()
 
@@ -84,3 +83,23 @@ def test_supplier_event_rejects_unapproved_source_before_network(monkeypatch):
     monkeypatch.setenv('ASHBEL_CRM_WRITEBACK_SOURCE', 'approved_owner_event')
     assert write_review_note({'event_type': 'supplier.updated', 'source': 'unapproved'}, {}, {}) == {
         'status': 'blocked', 'reason': 'event_source_not_allowed'}
+
+
+def test_management_note_requires_expected_snapshot(workbook):
+    import hashlib
+    rows, replace = workbook
+    bad = _append_once(lambda: rows, replace, 12, "customer", "'תור עבודה'!A2:H2",
+                       "[event:actual]", "new", expected_note_sha256="wrong")
+    assert bad["reason"] == "source_note_changed"
+    replace.assert_not_called()
+    result = _append_once(lambda: rows, replace, 12, "customer", "'תור עבודה'!A2:H2",
+                          "[event:actual]", "new",
+                          expected_note_sha256=hashlib.sha256(b"old note").hexdigest())
+    assert result["status"] == "verified"
+
+
+def test_management_source_has_separate_opt_in(monkeypatch):
+    monkeypatch.setenv("ASHBEL_CRM_WRITEBACK_ENABLED", "true")
+    monkeypatch.delenv("ASHBEL_MANAGEMENT_WRITEBACK_ENABLED", raising=False)
+    assert write_review_note({"event_type": "source.snapshot", "source": "scheduled_management"},
+                             {}, {})["reason"] == "management_writeback_disabled"

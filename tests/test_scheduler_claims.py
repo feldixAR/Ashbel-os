@@ -106,12 +106,16 @@ def test_missing_coordination_table_blocks_side_effect(tmp_path):
 
 
 def test_slots_are_stable_across_timezone_and_interval_restart():
-    from scheduler.job_claim import occurrence_slot
+    from scheduler.job_claim import occurrence_slot, full_followup_due
     start = datetime.datetime.fromisoformat(AT)
     same = start.astimezone(datetime.timezone(datetime.timedelta(hours=2)))
     for job in ('daily_plan', 'followup', 'gmail_scan'):
         assert occurrence_slot(job, start) == occurrence_slot(job, same)
-    assert occurrence_slot('followup', start) == occurrence_slot('followup', start + datetime.timedelta(minutes=30))
+    assert occurrence_slot('followup', start) == occurrence_slot('followup', start + datetime.timedelta(minutes=1))
+    assert occurrence_slot('followup', start) != occurrence_slot('followup', start + datetime.timedelta(minutes=2))
+    assert full_followup_due(start)
+    assert not full_followup_due(start + datetime.timedelta(minutes=2))
+    assert full_followup_due(start + datetime.timedelta(hours=4))
     assert occurrence_slot('gmail_scan', start) != occurrence_slot('gmail_scan', start + datetime.timedelta(minutes=30))
     with pytest.raises(ValueError):
         occurrence_slot('daily_plan', datetime.datetime(2026, 11, 16))
@@ -139,3 +143,20 @@ def test_claim_outcome_is_visible_without_claiming_business_success():
     claim = next(row for row in status()['recent_claims'] if row['job_id'] == job_id)
     assert claim['status'] == 'returned'
     assert claim['finished_at']
+
+
+@pytest.mark.parametrize("outcome", ["blocked", "review_required", "failed", "skipped"])
+def test_explicit_unsuccessful_outcome_is_persisted(outcome):
+    import uuid
+    from scheduler.job_claim import run_scheduled_once
+    from services.storage.db import get_session, create_all_tables
+    create_all_tables()
+    job_id = "management-status-" + uuid.uuid4().hex
+    now = datetime.datetime.fromisoformat(AT)
+    result = {"status": outcome, "reason": "synthetic"}
+    assert run_scheduled_once(job_id, lambda: result, now) == result
+    with get_session() as session:
+        row = session.get(SchedulerRunModel, (job_id, "2026-11-16"))
+        assert row.status == outcome
+        assert row.finished_at
+    assert run_scheduled_once(job_id, lambda: pytest.fail("duplicate"), now)["reason"] == "already_claimed"

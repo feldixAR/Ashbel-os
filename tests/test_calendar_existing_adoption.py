@@ -80,7 +80,7 @@ def setup(monkeypatch, matches=None):
         if method == "GET" and "/events/asif" in path:
             raise urllib.error.HTTPError(url, 404, "not found", None, None)
         if method == "PATCH" and path.endswith("/events/" + EXISTING_ID):
-            current.update(candidate())
+            current.update(next((x for x in matches if x.get("id") == EXISTING_ID), candidate()))
             current.update(json.loads(request.data.decode()))
             return Reply(current)
         if method == "POST":
@@ -138,3 +138,32 @@ def test_multiple_private_identity_matches_block_adoption():
     )
     assert found is None and reason == "calendar_existing_identity_ambiguous"
     assert len(calls) == 1
+
+
+def test_existing_self_attendee_is_not_external_and_never_replaced(monkeypatch):
+    original = candidate()
+    original["attendees"] = [{"self": True, "responseStatus": "accepted"}]
+    calls, current = setup(monkeypatch, [original])
+    result = calendar.calendar_service.create_event(item())
+    assert result.success and result.event_id == EXISTING_ID
+    assert current["attendees"] == original["attendees"]
+    assert not [c for c in calls if c[0] == "POST"]
+    patch = next(c for c in calls if c[0] == "PATCH")
+    assert "attendees" not in json.loads(patch[2])
+
+
+def test_legacy_match_with_external_guest_blocks_instead_of_duplicate(monkeypatch):
+    original = candidate()
+    original["attendees"] = [{"self": True}, {"email": "guest@example.test"}]
+    calls, _ = setup(monkeypatch, [original])
+    result = calendar.calendar_service.create_event(item())
+    assert not result.success and result.error == "calendar_existing_external_attendees"
+    assert not [c for c in calls if c[0] in {"PATCH", "POST"}]
+
+
+def test_incomplete_calendar_search_blocks_without_creating():
+    found, reason = calendar._find_existing_owner_calendar_event(
+        lambda _: {"items": [candidate()], "nextPageToken": "unread"},
+        "https://www.googleapis.com/calendar/v3/calendars/test/events", item())
+    assert found is None and reason == "calendar_existing_identity_ambiguous"
+

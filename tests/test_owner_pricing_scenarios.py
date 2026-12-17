@@ -1,4 +1,6 @@
 """No-provider-spend tests: explicit project cash cost can never be a binding quote."""
+import pytest
+
 from services.integrations.pricing_reference import (
     evaluate_openings, evaluate_owner_scenario
 )
@@ -69,3 +71,37 @@ def test_pricing_refuses_to_hide_unmatched_opening_in_aggregate():
     assert result["status"] == "blocked"
     assert result["amount_ils"] is None
     assert "scenario" not in result
+
+
+@pytest.mark.parametrize("old,new", [
+    ("יתר עלויות 100", "יתר עלויות 100,000"),
+    ("התקנה 900", "התקנה 900.50"),
+    ("התקנה 900", "התקנה אינה 900"),
+    ("התקנה 900", "לא התקנה 900"),
+    ("התקנה 900", "התקנה 900–1200"),
+    ("התקנה 900", "התקנה 900 אלף"),
+    ("התקנה 900", "התקנה 900, התקנה 1200"),
+    ("התקנה 900", "התקנה 900 לחודש"),
+    ("הנחת רכש 15%", "הנחת רכש אינה 15%"),
+    ("הנחת רכש 15%", "הנחת רכש 115%"),
+    ("הנחת רכש 15%", "הנחת רכש 15.5%"),
+    ("עלויות לפני מע״מ:", "עלויות לא לפני מע״מ:"),
+    ("עלויות לפני מע״מ:", "עלויות כולל מע״מ. לא לפני מע״מ:"),
+])
+def test_ambiguous_or_contradictory_money_never_yields_contribution(old, new):
+    result = evaluate_owner_scenario(MESSAGE.replace(old, new), 3201, SCENARIO)
+    assert result["status"] == "blocked"
+    assert result["contribution_ils_ex_vat"] is None
+
+
+def test_exact_grouped_amounts_and_explicit_discount():
+    message = MESSAGE.replace("התקנה 900", "התקנה: ₪1,200").replace("מחיר מכירה 6000", "מחיר מכירה 6,000 ₪")
+    result = evaluate_owner_scenario(message, 3201, {**SCENARIO, "installation_ils_ex_vat": 1200})
+    assert result["status"] == "illustrative_only"
+    assert result["full_cost_ils_ex_vat"] == 4521
+    assert result["contribution_ils_ex_vat"] == 1479
+    assert evaluate_owner_scenario(message, 3201, {**SCENARIO, "installation_ils_ex_vat": 1200, "procurement_discount_pct": 0})["status"] == "blocked"
+
+
+def test_conflicting_statement_before_scenario_blocks():
+    assert evaluate_owner_scenario("התקנה אינה 900. " + MESSAGE, 3201, SCENARIO)["status"] == "blocked"

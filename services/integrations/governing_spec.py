@@ -21,7 +21,7 @@ DOCUMENT_ID = "1jb3OHxdSBFy5iQWste3L9qfcPW3hODoC7QZbropkydo"
 DOCS_SCOPE = "https://www.googleapis.com/auth/documents.readonly"
 DRIVE_SCOPE = "https://www.googleapis.com/auth/drive.readonly"
 _MAX_RESPONSE_BYTES = 750_000
-_MAX_TEXT_CHARS = 35_000
+_MAX_TEXT_CHARS = 48_000  # full policy including 10ג; never truncate
 _EXPECTED_TITLE = "אסיף אלומיניום"
 
 

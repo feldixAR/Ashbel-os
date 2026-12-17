@@ -199,14 +199,59 @@ def test_command_daily_plan_uses_read_only_context(monkeypatch):
 
 def test_scheduler_uses_same_context_and_no_outreach(monkeypatch):
     monkeypatch.setenv("ASHBEL_SOURCE_CONTEXT_ENABLED", "true")
+    monkeypatch.setenv("ASHBEL_BUSINESS_EVENTS_ENABLED", "true")
     from scheduler.revenue_scheduler import _job_daily_plan
-    with patch("services.integrations.business_source.load_business_context", return_value=snapshot()), \
-         patch("engines.outreach_engine.outreach_engine.build_daily_summary", side_effect=AssertionError("old CRM")), \
+    source = snapshot()
+    source.update(source_freshness="verified_same_version", source_version="10",
+                  source_coverage={name: {"sha256": "digest", "range_count": 2}
+                                   for name in ("לידים", "תור עבודה", "לוח בקרה")})
+    spec = {"health": "read_ok", "revision": "v1"}
+    # Test scheduler wiring separately from the real management gate/persistence
+    # (covered by test_management_review_gate and test_business_events).
+    with patch("services.integrations.business_source.load_business_context", return_value=source) as read, \
+         patch("services.integrations.governing_spec.load_governing_spec", return_value=spec) as policy, \
+         patch("scheduler.management_review.run_management_review", return_value={"status": "review_required"}) as review, \
+         patch("engines.outreach_engine.outreach_engine.build_daily_summary", side_effect=AssertionError("old CRM")) as legacy, \
          patch("events.event_bus.event_bus.publish") as publish, \
          patch("scheduler.revenue_scheduler._record_last_run") as record:
-        _job_daily_plan()
+        assert _job_daily_plan() == {"status": "review_required"}
+    policy.assert_called_once_with()
+    read.assert_called_once_with()
+    review.assert_called_once_with({**source, "governing_spec": spec})
+    legacy.assert_not_called()
+    publish.assert_called_once()
     assert publish.call_args.kwargs["payload"]["plan"]["business_context"]["health"] == "read_ok"
     record.assert_called_once_with("daily_plan")
+
+
+def test_scheduler_does_not_publish_when_management_gate_blocks(monkeypatch):
+    monkeypatch.setenv("ASHBEL_SOURCE_CONTEXT_ENABLED", "true")
+    monkeypatch.setenv("ASHBEL_BUSINESS_EVENTS_ENABLED", "true")
+    from scheduler.revenue_scheduler import _job_daily_plan
+    denied = {"status": "blocked", "reason": "source_unverified"}
+    with patch("services.integrations.business_source.load_business_context", return_value=snapshot()), \
+         patch("services.integrations.governing_spec.load_governing_spec", return_value={"health": "read_ok", "revision": "v1"}), \
+         patch("scheduler.management_review.run_management_review", return_value=denied), \
+         patch("events.event_bus.event_bus.publish") as publish, \
+         patch("scheduler.revenue_scheduler._record_last_run"):
+        assert _job_daily_plan() == denied
+    publish.assert_not_called()
+
+
+def test_scheduler_blocks_before_crm_if_live_policy_unavailable(monkeypatch):
+    monkeypatch.setenv("ASHBEL_SOURCE_CONTEXT_ENABLED", "true")
+    monkeypatch.setenv("ASHBEL_BUSINESS_EVENTS_ENABLED", "true")
+    from scheduler.revenue_scheduler import _job_daily_plan
+    with patch("services.integrations.business_source.load_business_context", side_effect=AssertionError("unverified policy")) as read, \
+         patch("services.integrations.governing_spec.load_governing_spec", return_value={"health": "unavailable"}) as policy, \
+         patch("scheduler.management_review.run_management_review") as review, \
+         patch("events.event_bus.event_bus.publish") as publish, \
+         patch("scheduler.revenue_scheduler._record_last_run"):
+        assert _job_daily_plan() == {"status": "blocked", "reason": "governing_spec_unavailable"}
+    policy.assert_called_once_with()
+    read.assert_not_called()
+    review.assert_not_called()
+    publish.assert_not_called()
 
 
 def test_supplier_remediation_is_not_customer_spec_and_ranks_first():
@@ -327,3 +372,65 @@ def test_ceo_disabled_keeps_existing_revenue_and_report_paths(monkeypatch):
     summary.assert_called_once()
     assert result.success is True
     assert report.output["report"] == "legacy report"
+
+
+def test_scheduled_review_reads_policy_before_crm_and_blocks_if_unavailable(monkeypatch):
+    monkeypatch.setenv("ASHBEL_SOURCE_CONTEXT_ENABLED", "true")
+    monkeypatch.setenv("ASHBEL_BUSINESS_EVENTS_ENABLED", "true")
+    from scheduler.revenue_scheduler import _job_daily_plan
+    with patch("services.integrations.governing_spec.load_governing_spec", return_value={"health": "unavailable"}), \
+         patch("services.integrations.business_source.load_business_context") as load, \
+         patch("scheduler.revenue_scheduler._record_last_run"):
+        result = _job_daily_plan()
+    assert result == {"status": "blocked", "reason": "governing_spec_unavailable"}
+    load.assert_not_called()
+
+
+def test_dated_customer_followup_precedes_supplier_and_waiting_is_not_promoted():
+    data = fixture()
+    headers = data["valueRanges"][0]["values"][0]
+    # Explicit headers for the two fields referenced below.
+    if "תאריך פעולה" not in headers:
+        headers.append("תאריך פעולה")
+    for name, identifier, status, action in [
+            ("חזרה אמיתית", "due-id", "פתוח", "חזרה מוסכמת"),
+            ("בהמתנה", "wait-id", "בהמתנה", "להמתין"),
+            ("סגור", "closed-id", "לא רלוונטי — סגור", "לא לפנות")]:
+        values = {"שם הלקוח": name, "מזהה ליד": identifier, "סטטוס": status,
+                  "פעולה הבאה": action, "תאריך פעולה": "2026-11-16"}
+        data["valueRanges"][0]["values"].append([values.get(header, "") for header in headers])
+    context = interpret_snapshot(data, "synthetic", "2026-11-16T12:00:00+00:00")
+    priorities = context_plan(context)["priority_items"]
+    assert priorities[0]["subject"] == "חזרה אמיתית"
+    assert not any(item["subject"] in ("בהמתנה", "סגור") for item in priorities)
+
+
+def test_explicit_marketing_pause_overrides_confirmed_capacity():
+    data = fixture()
+    rows = data["valueRanges"][1]["values"]
+    rows[1][3], rows[1][5] = "קיבולת מאומתת", ""
+    rows[3][3] = "שיווק יזום מושהה"
+    context = interpret_snapshot(data, "synthetic", "2026-11-16T12:00:00+00:00")
+    assert context["capacity_state"] == "confirmed"
+    assert not context["lead_acquisition_allowed"]
+
+
+@pytest.mark.parametrize("action,expected", [
+    ("existing task", "idle"),
+    ("existing task\n[ashbel-project-review:" + "a" * 32 + "]", "request"),
+    ("[ashbel-project-review:" + "a" * 32 + "]\n[ashbel-project-review:" + "b" * 32 + "]", "blocked"),
+])
+def test_project_probe_is_only_a_small_routing_hint(monkeypatch, action, expected):
+    from scheduler.management_review import PROJECT_SUBJECT
+    from services.integrations import business_source as bs
+    monkeypatch.setenv("ASHBEL_SOURCE_CONTEXT_ENABLED", "true")
+    monkeypatch.setenv("ASHBEL_SOURCE_SPREADSHEET_ID", "synthetic-spreadsheet-id")
+    monkeypatch.setenv("ASHBEL_SHEETS_SERVICE_ACCOUNT_JSON", "synthetic")
+    rows = [list(bs.WORK_HEADERS[:4]), [PROJECT_SUBJECT, action, "", "פתוח"],
+            [bs.WORK_SECTION_END]]
+    with patch.object(bs, "_read_values", return_value={"values": rows}) as read:
+        result = bs.project_request_probe()
+    assert result["status"] == expected
+    if expected == "request":
+        assert result["request_id"] == "a" * 32
+    read.assert_called_once_with("synthetic-spreadsheet-id", project_probe=True)

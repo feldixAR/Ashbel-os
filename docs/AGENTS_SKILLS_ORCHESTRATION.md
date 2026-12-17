@@ -1,7 +1,6 @@
 # AshbelOS — Agents, Skills & Orchestration
 
-> Source of truth for capability architecture, agent registry, skill contracts, and orchestration flow.
-> **Updated: 2026-04-18 — Scope Reset v2.0**
+> Technical reference, not business authority. The live governing specification and current CRM/pricing records control business decisions. Updated inventory and business acceptance matrix: 2026-12-15. Sections describing legacy dispatch are not production proof.
 
 ---
 
@@ -28,9 +27,9 @@ Storage (PostgreSQL) + Memory (MemoryStore) + Events (EventBus)
 ## Agent Registry
 
 Location: `agents/base/agent_registry.py`
-Bootstrap: `agent_registry.bootstrap()` registers all builtin agents on app startup.
+Bootstrap: `agent_registry.bootstrap()` registers 14 named built-ins plus 11 native deterministic department experts, a separate generic fallback, and attempts DB-backed dynamic loading. Count is static source inventory, not a live runtime count.
 
-### Registered Agents (v7.0+)
+### Built-in registry inventory (legacy task labels are illustrative; exact routes use can_handle)
 
 | Agent | Department | Task Types / Actions | File |
 |-------|-----------|---------------------|------|
@@ -48,9 +47,11 @@ Bootstrap: `agent_registry.bootstrap()` registers all builtin agents on app star
 | CodeBuilderAgent | executive | code_build/* | `agents/departments/executive/code_builder_agent.py` |
 | ExecutiveAssistantAgent | executive | assistant/* | `agents/departments/executive/executive_assistant_agent.py` |
 | GitHubWriterAgent | executive | github/* | `agents/departments/executive/github_writer_agent.py` |
-| MaintenanceAgent | executive | maintenance/* | `agents/departments/executive/maintenance_agent.py` |
-| SalesAssistantAgent | executive | sales_assist/* | `agents/departments/executive/sales_assistant_agent.py` |
 | GenericTaskAgent | generic | fallback | `agents/departments/generic/task_agent.py` |
+
+**Not built-in registrations:** `MaintenanceAgent` and `SalesAssistantAgent` files exist. The former appends to legacy CLAUDE.md and attempts Telegram send; the latter returns received only, not completed work. Do not enable either merely to inflate counts. Use verified maintenance/health and actual sales workflows, with explicit approval boundaries. GenericTaskAgent is a fallback, not an accepted domain result.
+
+**Native business event roles:** sales, engineering, procurement, pricing, operations, finance, marketing, strategy, pmo, knowledge, auditor. These run real deterministic functions, not LLM agents. Model specialists use the existing opt-in route (sales/engineering/procurement/pricing/operations/finance/marketing/strategy/pmo/knowledge), at most two relevant roles plus independent model QA per eligible event. Selection follows live priority item or explicitly requested role, not a fixed first-two list. No new provider spend, no outreach, no permission changes by default. A quote event invokes sales, engineering, procurement, pricing, operations, finance, strategy, pmo and knowledge; daily portfolio starts with sales/finance/pmo/knowledge and adds relevant supplier-chain/delivery and marketing-hold checks. Independent native audit must reject incomplete required coverage. Not-run and blocked roles must be explicit.
 
 ### Agent Contract (mandatory fields)
 Every agent must:
@@ -192,3 +193,29 @@ Draft outreach
       manual_send.generate_instructions() → operator sends manually
   → approval gate → audit log
 ```
+
+
+## Business acceptance matrix — existing Issue #10
+
+Purpose: prove the business moves from opportunity to profitable, cash-safe completion within the owner's half-day and without startup capital. Target 100,000 ILS monthly business profit before personal tax around 10 May 2027; interim proven mechanism by 15 February 2027. Targets are not forecasts. No new CRM, price list, lead queue or scheduler. Use the live owner rules and verify current restrictions at execution; use isolated fixtures or existing authorized internal changes. No real test customers, sends, purchases, permissions or paid calls.
+
+| ID | Workflow and roles | Required observable outcome |
+|---|---|---|
+| B01 | CEO/knowledge/PMO: owner free-language update inside the existing Asif ChatGPT project, time/date/version | Read authoritative docs and all populated CRM/queue/dashboard ranges; compare prior persisted source; one event, owner intent, actual role selection and trace, no duplicate. |
+| B02 | Acquisition, qualifier, market/channel/SEO, strategy | Existing candidates deduplicated, permissions and active hold checked; new sourcing only if allowed; distinct building/contractor opportunities incl. 30–200 units without arbitrary size cap; no outreach or synthetic live leads. Return zero verified when appropriate with evidence. |
+| B03 | Sales, follow-up, messaging, PMO, customer success | Hot/owed call before cold outreach; preserve refusal/wait/closed states; prepare relevant draft internally; simulated response updates same record once; reevaluate priority and calendar without silently changing agreed or past dates. |
+| B04 | Documents, engineering, pricing, procurement, operations, QA | Extract every real opening, compare source images/measurements/spec, compute full price and existing quote template; include all quantities, exclusions and VAT; missing cost not zero. Verify three independent comparable supplier quotes and visual QA; no release with contradictory measures. |
+| B05 | Supplier procurement, installer qualification, strategy, operations | Compare all three delivery routes on equivalent scope/verified costs; documentary capacity, measurement responsibility, transport, installation, warranty, availability; no commitment if missing. |
+| B06 | Finance, receivables/cashflow, CEO | Proposal, signed contract, earned revenue, paid money and actual profit separated; full pre-VAT costs, VAT timing, obligations & dates, 13-week cash flow, including intra-week payment ordering and reserve at each debit, no negative financing gap; compute 100k target gap only on verified financial inputs, scenarios clearly labelled. |
+| B07 | Contracts, delivery, measurement, warranty/customer success, QA | Internal draft scope, exclusions, milestones, warranty; no production before measured signed dimensions and approved spec; payment checkpoints before supplier obligation; completion/defect handling and actual final collection evidence. |
+| B08 | Full management, reporting, independent performance review | Bounded source snapshot, hot return before supplier prep before marketing; selected real role outputs with evidence, independent audit, max 3 owner actions, internal business action with exact readback and stable replay ID; existing active morning task in the original ChatGPT project conversation only; deprecated tasks stay disabled, no second schedule (time alone does not identify the task). If project attachment cannot be verified, B08 is BLOCKED even when a manual or scheduled report succeeds. |
+| B09 | Calendar/PMO + knowledge | Find existing event by lead ID/link/name, reconcile instead of duplicating, color 2, one popup, no invitees, readback; no silent rescheduling, old dates preserved. |
+| B10 | Development/maintenance/security | Build/lint/affected regression then final CI incl. PostgreSQL; runtime failure/restart/replay, source unavailable/stale, role missing, write/readback mismatch, denied external/financial action, bounded provider usage; block completion on failure. |
+| B11 | Project-chat integration and independent backend | Primary acceptance is free-language owner conversation and follow-up in the existing ChatGPT project, using verified direct tools and relevant department action/readback/QA. Separately prove an authenticated project-to-AshbelOS invocation, live backend role/QA trace and real authorized result; do not infer it from direct ChatGPT tool use. Legacy dashboard/Telegram are optional secondary channels, not owner acceptance prerequisites. Budget remains default off until authorized. |
+
+**Release evidence:** For each case record source revision, commit, event ID/trace ID, role/capability, actual output, measured usage if available, result (PASS/FAIL/BLOCKED/not run), readback, independent QA, and remaining gap in Issue #10. No list of names, fixture test, local PDF, CI or HTTP 200 establishes production business acceptance. Existing deterministic primitives are tested before adding any independent agent. Cases involving real provider calls, authenticated live standalone calendar, and scheduled project attachment remain blocked until independently verified. Staging tests never write synthetic customer records to live CRM. Keep PR draft until existing release gates pass.
+
+**Implementation coverage of this patch (not production acceptance):** regression for quote routing, management supplier-chain/marketing pause/owed return, auditor rejection of omitted role, model-role eligibility and two-call budget, plus synthetic 13-week finance-gate scenarios (same weekly closes; delayed advance creates intra-week 16,000 ILS deficit). Scenario coverage never establishes real cash availability or authority to commit. Detailed business cases B01–B11 remain test obligations, not claims of completed end-to-end work.
+
+
+**Project-first acceptance clarification (15 Dec 2026):** Keep the same B01–B11 obligations and existing source of truth. User-style cases in the project: "what now?", "who should I call?", "what about Hiba?", closed lead and explicit override, report a call result (only a real authorized report or isolated fixture), receive a changed specification, missing source, cashflow timing, and replay. Verify current records, business decisions and actual readbacks; never create fake leads or imply actual customer contact. Direct ChatGPT connector/department/QA execution can pass the project work-path case without proving hosted orchestration. A scheduled success requires an observed run AND verified original project binding; a manual inline run is not scheduled acceptance. Record both boundaries in Issue #10; do not require API key entry by the owner for normal project use or develop another dashboard. Backend invocation and scheduled integration remain separate open gates until demonstrated.

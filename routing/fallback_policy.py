@@ -19,6 +19,7 @@ import time
 from typing import Optional
 
 from config.models import ModelConfig
+from routing.provider_access import ProviderAccessBlocked
 
 log = logging.getLogger(__name__)
 
@@ -61,6 +62,9 @@ def execute_with_fallback(
 
         except Exception as e:
             error_type = type(e).__name__
+            if isinstance(e, ProviderAccessBlocked):
+                log.warning("[Fallback] authorized model transport unavailable; no retry")
+                return FALLBACK_RESPONSE
 
             # Non-retryable — abort immediately
             if any(nr in error_type for nr in _NON_RETRYABLE):

@@ -89,16 +89,54 @@ def _scenario_number(value, *, allow_zero=False):
     return int(x)
 
 
-def _stated_in_message(message, label, value):
-    """Reject a model-supplied amount not explicitly linked to its role in source."""
-    value = str(value)
-    amount = re.escape(value)
-    # 1000 and 1,000 are the same printed amount. Do not treat a dimension
-    # as proof of a cash-flow cost without its field label.
-    if len(value) > 3:
-        amount = r"(?:%s|%s)" % (re.escape(value), re.escape(f"{int(value):,}"))
-    return bool(re.search(re.escape(label) + r"[^\n\d]{0,35}₪?\s*" + amount
-                          + r"(?!\d)", message))
+_EXPLICIT_AMOUNT = r"(?:0|[1-9][0-9]*|[1-9][0-9]{0,2}(?:,[0-9]{3})+)"
+_VAT_SECTION = re.compile(
+    r"(?:^|[.\n;])\s*(?:עלויות\s+|סכומים\s+|תרחיש(?: עלויות)?\s+)?"
+    r"לפני\s+מע[\"״']?מ\s*:\s*"
+)
+
+
+def _owner_scenario_amounts(message):
+    """Read complete, unambiguous owner-stated amounts, never numeric prefixes.
+
+    This is an evidence gate, not the language model's intent parser. If an
+    informal statement is ambiguous, reject the financial calculation instead
+    of interpreting a negation, range, decimal, monthly amount or VAT basis.
+    """
+    if not isinstance(message, str):
+        return None
+    sections = list(_VAT_SECTION.finditer(message))
+    if len(sections) != 1:
+        return None
+    section = sections[0]
+    prefix, body = message[:section.start()], message[section.end():].strip()
+    labels = {**_SCENARIO_FIELDS, "procurement_discount_pct": "הנחת רכש"}
+    # A second statement about the same field outside the explicit section
+    # could contradict the declared amount. Require an unambiguous restatement.
+    if any(re.search(r"(?<!\w)" + re.escape(label) + r"(?!\w)", prefix)
+           for label in labels.values()):
+        return None
+    body = re.sub(r"\s*\(תרחיש בלבד\)\s*\.?\s*$", "", body).strip()
+    if body.endswith("."):
+        body = body[:-1].rstrip()
+    # Commas inside a grouped number belong to the number, not a clause.
+    clauses = re.split(r",(?=[^0-9])|[;\n]", body)
+    amounts = {}
+    for clause in clauses:
+        clause = clause.strip()
+        match = None
+        for key, label in labels.items():
+            suffix = r"\s*%" if key == "procurement_discount_pct" else r"\s*₪?"
+            money_prefix = "" if key == "procurement_discount_pct" else r"₪?\s*"
+            candidate = re.fullmatch(re.escape(label) + r"(?:\s+|\s*[:=]\s*)"
+                                     + money_prefix + "(" + _EXPLICIT_AMOUNT + ")" + suffix, clause)
+            if candidate:
+                match = (key, int(candidate.group(1).replace(",", "")))
+                break
+        if match is None or match[0] in amounts:
+            return None
+        amounts[match[0]] = match[1]
+    return amounts
 
 
 def evaluate_owner_scenario(message, reference_manufacturing, scenario):
@@ -112,23 +150,21 @@ def evaluate_owner_scenario(message, reference_manufacturing, scenario):
     blocked = {"status": "blocked", "reason": "incomplete_or_unproven_scenario",
                "full_cost_ils_ex_vat": None, "contribution_ils_ex_vat": None}
     if (not isinstance(scenario, dict)
-            or "לפני מע" not in message
-            or not isinstance(reference_manufacturing, int)):
+            or type(reference_manufacturing) is not int
+            or reference_manufacturing <= 0):
+        return blocked
+    stated = _owner_scenario_amounts(message)
+    if stated is None:
         return blocked
     costs = {}
-    for key, label in _SCENARIO_FIELDS.items():
+    for key in _SCENARIO_FIELDS:
         amount = _scenario_number(scenario.get(key), allow_zero=(key != "sale_ils_ex_vat"))
-        if amount is None or not _stated_in_message(message, label, amount):
+        if amount is None or stated.get(key) != amount:
             return blocked
         costs[key] = amount
     discount = _scenario_number(scenario.get("procurement_discount_pct", 0),
                                 allow_zero=True)
-    if discount is None or discount > 20:
-        return blocked
-    if discount and not (
-        re.search(r"הנחת רכש[^\n\d]{0,25}" + str(discount) + r"\s*%", message)
-        or re.search(str(discount) + r"\s*%[^\n]{0,25}הנחת רכש", message)
-    ):
+    if discount is None or discount > 20 or stated.get("procurement_discount_pct", 0) != discount:
         return blocked
     manufacturing_after_discount = round(reference_manufacturing * (100 - discount) / 100)
     full_cost = manufacturing_after_discount + sum(
@@ -252,3 +288,208 @@ def evaluate_openings(message, openings, *, rows=None, scenario=None):
         "source": WORKBOOK_URL,
         "note": "התאמה מדויקת לצילום מקור OZ2075 בלבד, לא מחיר ספק חדש או הצעת מחיר מחייבת.",
     }
+
+
+# Existing workbook tables, read together. These are source records, not a
+# second catalog or an approval record.
+_AUDIT_SHEETS = {
+    "plans": ("פתחים בתכנון", ["פרויקט", "פרט", "רוחב תכנון מ״מ", "גובה תכנון מ״מ", "כמות", "סדרה בתכנון", "פתיחה", "זיגוג", "תריס", "ארגז מ״מ", "שורת הצעה מקושרת", "עמוד PDF", "הערה", "מקור"]),
+    "quotes": ("מחירי מקור", ["מזהה", "הצעה", "פרויקט", "תאריך מקור", "פרט", "רוחב מ״מ", "גובה מ״מ", "ארגז מ״מ", "כמות", "סדרה", "פתיחה", "זיגוג", "תריס", "מחיר יח׳ לפני מע״מ", "סכום מקור", "כלול בסיכום 1/0", "סוג מחיר", "עמוד PDF", "הערה", "מקור"]),
+    "gaps": ("פערי מפרט", ["פרויקט", "פרט", "שורת מקור", "הפער", "פעולה", "מקור תכנון", "מקור הצעה"]),
+    "controls": ("בקרת הצעות", ["הצעה", "פרויקט", "שורות כלולות", "יחידות כלולות", "סכום מקור", "סכום מחושב", "הפרש", "מע״מ מודפס", "סה״כ מודפס", "עיגול מס במקור", "מקור"]),
+}
+_AUDIT_MAX_ROWS = 1000
+
+
+def _load_audit_tables():
+    raw = json.loads(os.environ["ASHBEL_SHEETS_SERVICE_ACCOUNT_JSON"])
+    if raw.get("type") != "service_account" or raw.get("token_uri") != "https://oauth2.googleapis.com/token":
+        raise ValueError("pricing_credentials_invalid")
+    from google.oauth2.service_account import Credentials
+    from google.auth.transport.requests import AuthorizedSession
+    credentials = Credentials.from_service_account_info(raw, scopes=[SCOPE])
+    url = "https://sheets.googleapis.com/v4/spreadsheets/" + WORKBOOK_ID + "/values:batchGet"
+    ranges = ["'" + sheet + "'!A1:T" + str(_AUDIT_MAX_ROWS)
+              for sheet, _ in _AUDIT_SHEETS.values()]
+    with AuthorizedSession(credentials) as session:
+        resp = session.get(url, params={"ranges": ranges, "valueRenderOption": "FORMATTED_VALUE"},
+                           timeout=(5, 20), allow_redirects=False)
+        resp.raise_for_status()
+        if len(resp.content) > 1_000_000:
+            raise ValueError("pricing_response_oversized")
+        values = resp.json()["valueRanges"]
+    if len(values) != len(ranges):
+        raise ValueError("pricing_snapshot_incomplete")
+    tables = {}
+    for (key, (sheet, _)), returned in zip(_AUDIT_SHEETS.items(), values):
+        if returned.get("range", "").split("!")[0].strip("'") != sheet:
+            raise ValueError("pricing_snapshot_wrong_range")
+        tables[key] = returned["values"]
+    return tables
+
+
+def _normal_project(value):
+    return " ".join(re.sub(r"[—–]", " ", str(value or "")).split())
+
+
+def _audit_rows(tables, key):
+    _, header = _AUDIT_SHEETS[key]
+    rows = tables[key]
+    if len(rows) >= _AUDIT_MAX_ROWS or len(rows) < 4 or rows[3][:len(header)] != header:
+        raise ValueError("pricing_source_unrecognized_or_truncated")
+    # The source tabs contain other historical tables below the primary table.
+    # Never interpret those analysis sections as quote/plan rows.
+    result = []
+    for n, row in enumerate(rows[4:], 5):
+        if not row or not str(row[0] or "").strip():
+            # Reject an interrupted primary table instead of silently dropping
+            # a later source row. The quote/control tabs have documented
+            # analysis tables after a blank separator.
+            tail = rows[n:]
+            if key in {"plans", "gaps"} and any(r and any(r) for r in tail):
+                raise ValueError("pricing_table_interrupted")
+            if key == "quotes" and any(r and re.fullmatch(r"[A-Z]+\d+-\d+", str(r[0] or ""))
+                                       for r in tail):
+                raise ValueError("pricing_table_interrupted")
+            if key == "controls" and any(r and re.fullmatch(r"[A-Z]+\d+", str(r[0] or ""))
+                                         for r in tail):
+                raise ValueError("pricing_table_interrupted")
+            break
+        result.append((n, [str(v if v is not None else "").strip() for v in row]
+                       + [""] * max(0, len(header) - len(row))))
+    return result
+
+
+def _agorot(value):
+    from decimal import Decimal, InvalidOperation
+    try:
+        d = Decimal(str(value).replace(",", "").strip()) * 100
+        if not d.is_finite() or d < 0 or d > 10_000_000_000 or d != d.to_integral_value():
+            return None
+        return int(d)
+    except (InvalidOperation, ValueError, TypeError, OverflowError):
+        return None
+
+
+def _quote_control(quote_id, quotes, controls):
+    selected = [(n, row) for n, row in quotes if row[1] == quote_id]
+    matched = [(n, row) for n, row in controls if row[0] == quote_id]
+    total = units = count = 0
+    seen = set()
+    for n, row in selected:
+        if row[0] in seen or row[15] not in {"0", "1"} or not row[19] or not row[16]:
+            return {"quote": quote_id, "arithmetic": "blocked"}
+        seen.add(row[0])
+        if row[15] == "0":
+            continue
+        price, subtotal, qty = _agorot(row[13]), _agorot(row[14]), _num(row[8])
+        if price is None or price <= 0 or qty is None or subtotal != price * qty:
+            return {"quote": quote_id, "arithmetic": "blocked"}
+        total += subtotal
+        units += qty
+        count += 1
+    if len(matched) != 1 or not count:
+        return {"quote": quote_id, "arithmetic": "blocked"}
+    n, control = matched[0]
+    if (_num(control[2]) != count or _num(control[3]) != units
+            or _agorot(control[4]) != total or _agorot(control[5]) != total
+            or _agorot(control[6]) != 0):
+        return {"quote": quote_id, "arithmetic": "blocked"}
+    return {"quote": quote_id, "arithmetic": "source_total_reconciled",
+            "source_total_agorot_ex_vat": total, "units": units, "lines": count,
+            "price_types": sorted({row[16] for _, row in selected if row[15] == "1"}),
+            "control_ref": f"בקרת הצעות!A{n}:K{n}",
+            "not_current_cost": True}
+
+
+def audit_project_spec(project, *, tables=None):
+    """Diagnose the existing project, without certifying source PDF or supplier cost.
+
+    Exact project identity from the planning tab; quote-level candidates are
+    not automatically matched to openings. Compare linked rows only, retain
+    all unknowns, and always block binding price until independent acceptance.
+    """
+    import hashlib
+    try:
+        if tables is None:
+            tables = _load_audit_tables()
+        data = {key: _audit_rows(tables, key) for key in _AUDIT_SHEETS}
+        key = _normal_project(project)
+        plans = [(n, r) for n, r in data["plans"] if _normal_project(r[0]) == key]
+        if not key or not plans:
+            return _error("project_not_in_live_planning")
+        if (len({r[0] for _, r in plans}) != 1 or len(plans) > 100
+                or len({r[1] for _, r in plans}) != len(plans)):
+            return _error("project_scope_ambiguous")
+        gap_rows = [(n, r) for n, r in data["gaps"] if _normal_project(r[0]) == key]
+        quotes = [(n, r) for n, r in data["quotes"]
+                  if _normal_project(r[2]) == key
+                  or _normal_project(r[2].split("—")[0]) == key]
+        # Same project name is only a candidate source. Link is authoritative
+        # only for a unique row within that project's candidates.
+        links = {}
+        for n, r in quotes:
+            links.setdefault(r[0], []).append((n, r))
+        used = set()
+        results = []
+        labels = {2: "רוחב", 3: "גובה", 4: "כמות", 5: "סדרה", 6: "פתיחה",
+                  7: "זיגוג", 8: "תריס", 9: "ארגז"}
+        mapping = {2: 5, 3: 6, 4: 8, 5: 9, 6: 10, 7: 11, 8: 12, 9: 7}
+        for n, row in plans:
+            excluded = any(re.fullmatch(r'ממ?[״"\']?ד', row[i]) for i in (5, 6))
+            reasons = []
+            if not row[1] or not row[13] or not all(_num(row[i]) for i in (2, 3, 4)):
+                reasons.append("נתוני מקור או מידות/כמות חסרים")
+            # Comma-separated source identifiers are not interchangeable
+            # with quantity. Keep any discrepancy even for excluded openings.
+            distinct = [part.strip() for part in row[1].split(",") if part.strip()]
+            if len(distinct) > 1 and _num(row[4]) != len(set(distinct)):
+                reasons.append("כמות אינה תואמת למספר סימוני פתח")
+            linked = links.get(row[10], [])
+            quote_ref = None
+            if excluded:
+                status = "excluded_mamad"
+            elif len(linked) != 1 or row[10] in used:
+                status = "unmapped"
+                reasons.append("אין קישור ייחודי לשורת הצעת מקור")
+            else:
+                qn, q = linked[0]
+                used.add(row[10])
+                quote_ref = f"מחירי מקור!A{qn}:T{qn}"
+                status = "linked_unapproved"
+                part_ids = lambda s: {re.sub(r"^א(?=\d)", "", p.strip())
+                                      for p in s.split(",") if p.strip()}
+                if part_ids(row[1]) != part_ids(q[4]):
+                    reasons.append("סימוני פתחים שונים במקורות")
+                if not q[19]:
+                    reasons.append("אסמכתת הצעת מקור חסרה")
+                if q[15] != "1":
+                    reasons.append("שורת ההצעה אינה כלולה בסכום המקור")
+                for i, j in mapping.items():
+                    if not row[i] or not q[j]:
+                        reasons.append(labels[i] + " חסר באחד המקורות")
+                    elif row[i] != q[j]:
+                        reasons.append(labels[i] + " שונה או אינו בר השוואה")
+                # Even matching text/dimensions is not a production measurement
+                # or proof of hardware, color, fit, loads and installation scope.
+            results.append({"part": row[1], "status": status, "issues": reasons,
+                            "plan_ref": f"פתחים בתכנון!A{n}:N{n}", "quote_ref": quote_ref})
+        controls = [_quote_control(qid, quotes, data["controls"])
+                    for qid in sorted({r[1] for _, r in quotes if r[1]})]
+        snapshot = hashlib.sha256(json.dumps(tables, ensure_ascii=False, sort_keys=True,
+                                               separators=(",", ":")).encode()).hexdigest()
+        return {"status": "review_required", "project": plans[0][1][0],
+                "source": WORKBOOK_URL, "pricing_source_version": "sha256:" + snapshot,
+                "openings": results, "quote_candidates": controls,
+                "recorded_gaps": [{"part": r[1], "gap": r[3], "action": r[4],
+                                   "ref": f"פערי מפרט!A{n}:G{n}"} for n, r in gap_rows],
+                "supplier_price_verified": False, "full_cost_ils": None, "profit_ils": None,
+                "binding_quote": False,
+                "missing": ["מפרט ומידות ייצור מאושרים", "הצעת ספק על מפרט שקול",
+                            "התקנה ומדידה, הובלה, יתר עלויות ורזרבה", "תנאי תשלום ומכירה מאומתים"]}
+    except (KeyError, TypeError, IndexError, ValueError, OSError) as exc:
+        log.warning("Project pricing source audit blocked: %s", type(exc).__name__)
+        return _error("pricing_source_audit_unavailable")
+    except Exception as exc:
+        log.warning("Project pricing source audit unavailable: %s", type(exc).__name__)
+        return _error("pricing_source_audit_unavailable")

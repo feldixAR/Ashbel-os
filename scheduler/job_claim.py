@@ -9,7 +9,16 @@ import datetime
 import logging
 
 log = logging.getLogger(__name__)
-_INTERVAL_SECONDS = {'followup': 4 * 3600, 'gmail_scan': 30 * 60}
+FOLLOWUP_MINUTES = 2
+_INTERVAL_SECONDS = {'followup': FOLLOWUP_MINUTES * 60, 'gmail_scan': 30 * 60}
+
+
+def full_followup_due(now=None):
+    """Retain the original four-hour sweep; intervening ticks check requests only."""
+    now = now or datetime.datetime.now(datetime.timezone.utc)
+    if now.tzinfo is None:
+        raise ValueError('scheduled time must include a timezone')
+    return int(now.timestamp()) % (4 * 3600) < FOLLOWUP_MINUTES * 60
 
 
 def occurrence_slot(job_id, now=None):
@@ -18,7 +27,7 @@ def occurrence_slot(job_id, now=None):
         raise ValueError('scheduled time must include a timezone')
     if job_id in _INTERVAL_SECONDS:
         seconds = _INTERVAL_SECONDS[job_id]
-        return str(int(now.timestamp()) // seconds)
+        return ('2m:' if job_id == 'followup' else '') + str(int(now.timestamp()) // seconds)
     from zoneinfo import ZoneInfo
     # Daily/weekly cron jobs run once on their local scheduled calendar date.
     return now.astimezone(ZoneInfo('Asia/Jerusalem')).date().isoformat()
@@ -44,7 +53,14 @@ def run_scheduled_once(job_id, callback, now=None):
 
     status, error = 'returned', None
     try:
-        return callback()
+        result = callback()
+        # Explicit negative outcomes from a job are not successful returns.
+        # Keep "returned" for legacy callbacks; never infer business success.
+        if isinstance(result, dict):
+            outcome = result.get("status")
+            if outcome in ("blocked", "review_required", "failed", "error", "skipped", "internal_verified"):
+                status = "failed" if outcome == "error" else outcome
+        return result
     except Exception as exc:
         status, error = 'failed', type(exc).__name__
         raise
@@ -55,6 +71,9 @@ def run_scheduled_once(job_id, callback, now=None):
                 row.status = status
                 row.error = error
                 row.finished_at = datetime.datetime.now(datetime.timezone.utc).isoformat()
+            if job_id in ('followup', 'daily_plan'):
+                # Bounded receipt only, after the durable claim transaction commits.
+                log.warning('[Scheduler] occurrence_receipt job=%s slot=%s status=%s', job_id, slot, status)
         except Exception:
             log.exception('[Scheduler] claim result unavailable job=%s slot=%s', job_id, slot)
 

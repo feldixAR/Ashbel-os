@@ -9,20 +9,24 @@ const Shell = (() => {
   let _intelOpen = false;
 
   // ── Boot ──────────────────────────────────────────────────────────────────
-  function init() {
-    if (!API.hasKey()) {
-      document.getElementById('apiModal').classList.remove('hidden');
+  const legacy = new URLSearchParams(window.location.search).get('business') === '0';
+  async function init() {
+    if (legacy) {
       _setupApiModal();
       return;
     }
-    _boot();
+    const session = await API.ownerSession();
+    if (session.success) _boot();
+    else _setupApiModal(session._status === 401 ? '' : 'לא ניתן לאמת את החיבור כרגע.');
   }
 
   function _boot() {
-    if (new URLSearchParams(window.location.search).get('business') === '1') {
+    document.getElementById('apiModal').classList.add('hidden');
+    if (!legacy) {
       _initBusinessChat();
       return;
     }
+    document.getElementById('osShell').hidden = false;
     _loadProfile();
     _initCmdBar();
     _refreshTodayStrip();
@@ -33,19 +37,31 @@ const Shell = (() => {
     if (typeof UploadModal !== 'undefined') UploadModal.init();
   }
 
-  function _setupApiModal() {
-    document.getElementById('apiKeySubmit').onclick = () => {
-      const key      = document.getElementById('apiKeyInput').value.trim();
-      const remember = document.getElementById('apiRemember').checked;
-      if (!key) return;
-      API.setKey(key, remember);
-      document.getElementById('apiModal').classList.add('hidden');
-      _boot();
+  function _setupApiModal(error = '') {
+    const modal = document.getElementById('apiModal');
+    const input = document.getElementById('apiKeyInput');
+    const submit = document.getElementById('apiKeySubmit');
+    const feedback = document.getElementById('apiLoginError');
+    feedback.textContent = error;
+    modal.classList.remove('hidden');
+    submit.onclick = async () => {
+      const key = input.value.trim();
+      if (!key || submit.disabled) return;
+      submit.disabled = true;
+      feedback.textContent = 'מאמת חיבור…';
+      try {
+        if (legacy) API.setKey(key);
+        const res = legacy ? await API.get('/status') : await API.ownerLogin(key);
+        input.value = '';
+        if (res.success) { feedback.textContent = ''; _boot(); }
+        else {
+          API.clearKey();
+          feedback.textContent = res.error || 'ההתחברות לא אומתה.';
+        }
+      } finally { submit.disabled = false; }
     };
-    document.getElementById('apiKeyInput').addEventListener('keydown', e => {
-      if (e.key === 'Enter') document.getElementById('apiKeySubmit').click();
-    });
-    if (API.isRemembered()) document.getElementById('apiRemember').checked = true;
+    input.onkeydown = e => { if (e.key === 'Enter') submit.click(); };
+    input.focus();
   }
 
   // ── Profile badge ─────────────────────────────────────────────────────────
@@ -65,7 +81,7 @@ const Shell = (() => {
     }
   }
 
-  function _initBusinessChat() {
+  async function _initBusinessChat() {
     document.getElementById('osShell').hidden = true;
     document.getElementById('businessChat').hidden = false;
     const thread = document.getElementById('chatThread');
@@ -73,71 +89,272 @@ const Shell = (() => {
     const input = document.getElementById('chatInput');
     const send = document.getElementById('chatSend');
     const reset = document.getElementById('chatReset');
-    const storageKey = 'ashbelos_business_chat_event';
-    let previous, pending;
-    try { previous = sessionStorage.getItem(storageKey) || undefined; } catch (_) {}
-
+    const logout = document.getElementById('chatLogout');
+    const status = document.getElementById('chatStatus');
+    const fileInput = document.getElementById('chatFile');
+    const attach = document.getElementById('chatAttach');
+    const desk = document.getElementById('ownerDesk');
+    const openDesk = document.getElementById('deskOpen');
+    const nav = document.getElementById('deskNav');
+    const body = document.getElementById('deskBody');
+    let generation = 0;
+    function add(parent, tag, text, cls) {
+      const el = document.createElement(tag);
+      if (cls) el.className = cls;
+      if (text != null) el.textContent = text;
+      parent.appendChild(el);
+      return el;
+    }
+    function cards(rows) {
+      const grid = add(body, 'div', null, 'deskGrid');
+      for (const [label, value, note] of rows) {
+        const tile = add(grid, 'div', null, 'deskTile');
+        add(tile, 'span', label);
+        add(tile, 'b', value ?? 'לא ידוע');
+        if (note) add(tile, 'small', note);
+      }
+    }
+    function scenario() {
+      add(body, 'h3', 'בדיקת עסקה · אומדן מקומי בלבד');
+      add(body, 'small', 'שקלים לפני מע״מ. אין שמירה או שינוי מחירון. יש להזין אפס במפורש כשאין עלות. אין להחיל הנחה שנייה על מחיר נטו.');
+      const grid = add(body, 'div', null, 'deskGrid');
+      const fields = ['מכירה','ייצור זכאי לפני הנחה','ייצור אחר נטו','הנחת תרחיש באחוזים','מדידה והתקנה','הובלה, הוצאות ורזרבה','תקבולים עד התשלום הראשון','תשלומים עד אותו מועד'].map(label => {
+        const node = add(add(grid,'label',label,'deskTile'),'input');
+        node.inputMode = 'decimal'; node.dir = 'ltr'; node.autocomplete = 'off';
+        return node;
+      });
+      const result = add(body,'div',null,'deskNote');
+      const money = n => (n/100).toLocaleString('he-IL',{maximumFractionDigits:2}) + ' ₪';
+      function compute() {
+        const values = fields.map(f => /^\d{1,8}(?:\.\d{1,2})?$/.test(f.value.trim()) ? Math.round(Number(f.value)*100) : NaN);
+        const [sale,base,other,rate,install,extra,inflow,outflow] = values;
+        result.replaceChildren();
+        if (!values.slice(0,6).every(Number.isFinite) || !sale || rate>10000 || base+other<=0) {
+          result.textContent = 'נדרשים מחיר מכירה וייצור חיוביים, כל העלויות והנחה בין 0 ל־100. אין תוצאה לפני השלמה.';
+          return;
+        }
+        const cost = base+other+install+extra, saving = Math.round(base*rate/10000);
+        const profit = sale-cost+saving;
+        add(result,'b','רווח ללא הנחה ' + money(sale-cost));
+        add(result,'p','חיסכון מותנה ' + money(saving) + ' · עלות בתרחיש ' + money(cost-saving));
+        add(result,'b',(profit<0?'הפסד':'רווח')+' בתרחיש '+money(Math.abs(profit))+' · '+(100*profit/sale).toFixed(1)+'% מהמכירה');
+        add(result,'p',Number.isFinite(inflow+outflow) && inflow<=sale ?
+          'פער מימון בנקודת התשלום ' + money(Math.max(0,outflow-inflow)) : 'פער מימון לא ידוע. יש להשלים תקבולים ותשלומים תקינים.');
+        add(result,'small','יש לאמת הנחה ותכולה מול הספק. הבדיקה אינה מכסה מועדי תשלום נוספים.');
+      }
+      fields.forEach(f => f.oninput = compute); compute();
+    }
+    function showDesk(data, section) {
+      body.replaceChildren();
+      for (const b of nav.children) b.setAttribute('aria-pressed', String(b.textContent === section));
+      const c=data.counts;
+      const metrics = (...keys) => cards(keys.map(k => {
+        const m=data.metrics[k]; return [m.label,m.value,m.ref];
+      }));
+      add(body,'small','קריאה מה־CRM · '+(data.date || 'תאריך לא ידוע')+' · דיווחי מקור ללא אימות חשבונאי או ייעוץ AI');
+      add(body,'small','תאריך לוח המדדים בנפרד ממועד הקריאה · '+(data.reported_date || 'לא אומת'));
+      if (section === 'הנהלה') {
+        add(body,'h3','מה דורש טיפול היום');
+        add(body,'p',data.action,'deskNote');
+        metrics('actual_profit','monthly_profit_target','collected','cashflow');
+      }
+      if (section === 'מכירות' || section === 'הנהלה') {
+        add(body,'h3','מעקב אחר '+c.active_unclosed_records+' רשומות שאינן סגורות');
+        const stages=Object.entries(data.pipeline || {});
+        if (stages.length) cards(stages);
+        else add(body,'small','חלוקה לפי סטטוס לא אומתה.');
+        add(body,'h3','מועדים ואיכות הנתונים');
+        for (const [key,label] of [['dated_overdue','עבר המועד'],['dated_due_today','להיום'],['missing_next_action','ללא פעולה'],['missing_followup_date','ללא מועד']]) {
+          const row=add(body,'label',label+' · '+c[key]);
+          const bar=add(row,'progress'); bar.max=Math.max(1,c.active_unclosed_records); bar.value=c[key];
+        }
+        add(body,'small','הקבוצות עשויות לחפוף. מועד פנימי אינו התחייבות ללקוח.');
+      }
+      if (section === 'שיווק ואסטרטגיה') {
+        cards([['יכולת ביצוע',data.capacity],['רשומות שאינן סגורות',c.active_unclosed_records]]);
+        add(body,'p',data.marketing,'deskNote');
+        const sources=Object.entries(data.channels || {});
+        if (sources.length) {
+          add(body,'h3','רשומות לפי מקור · לא המרות');
+          const total=sources.reduce((n,row)=>n+row[1],0);
+          for (const [label,value] of sources) {
+            const row=add(body,'label',label+' · '+value);
+            const bar=add(row,'progress'); bar.max=Math.max(1,total); bar.value=value;
+          }
+        }
+        add(body,'h3','ניסוי מוצע'); add(body,'p',data.experiment);
+        add(body,'h3','איך נמדוד'); add(body,'p',data.measure);
+        add(body,'h3','טיוטה לבדיקה בלבד'); add(body,'p',data.draft);
+      }
+      if (section === 'כספים') {
+        metrics('contracts','revenue','collected','expected_collection','actual_profit','target_gap');
+        scenario();
+      }
+      if (section === 'הנדסה ורכש') {
+        add(body,'h3',data.capacity);
+        add(body,'p','יש לוודא כשירות לכל סדרה בנפרד. חזרו לשיחה ובחרו מפרט לבדיקת קובץ, או בקשו בדיקת פערי מפרט לפי שם הפרויקט.');
+        add(body,'h3','טיוטה לבירור מול מפעל חלופי');
+        add(body,'p','האם אתם מייצרים את הסדרה שבמפרט המצורף? נבקש אסמכתה להתאמה ומחיר לכל פתח לפי כמות, מידות, חלוקה, גוון, זיגוג, תריס ורשת. נא לפרט בנפרד מדידה, התקנה, הובלה, חריגים, הנחה ותוקף, מע״מ, אחריות, זמינות ותנאי תשלום.','deskNote');
+      }
+      desk.scrollTop=0;
+    }
+    document.getElementById('deskClose').onclick = () => desk.close();
+    desk.onclose = () => { generation++; nav.replaceChildren(); body.replaceChildren(); };
+    openDesk.onclick = async () => {
+      if (desk.open || !conversation) return;
+      const token=++generation;
+      desk.showModal(); body.textContent='בודק נתונים ומקור מדיניות…';
+      const res=await API.ownerOverview();
+      if (!desk.open || generation!==token) return;
+      if (res._status===401) { desk.close(); needLogin(); return; }
+      if (!res.success || !res.data?.counts) { body.textContent=res.error || 'הנתונים לא אומתו'; return; }
+      for (const name of ['הנהלה','מכירות','שיווק ואסטרטגיה','כספים','הנדסה ורכש']) {
+        const button=add(nav,'button',name); button.type='button';
+        button.onclick=()=>showDesk(res.data,name);
+      }
+      showDesk(res.data,'הנהלה');
+    };
+    const storageKey = 'ashbel_owner_conversation';
+    let conversation = '', pending = null;
+    try { conversation = sessionStorage.getItem(storageKey) || ''; } catch (_) {}
+    function remember(id) {
+      conversation = id;
+      try { if (id) sessionStorage.setItem(storageKey, id); else sessionStorage.removeItem(storageKey); } catch (_) {}
+    }
+    function busy(value) { openDesk.disabled = attach.disabled = fileInput.disabled = send.disabled = reset.disabled = logout.disabled = input.disabled = value; }
     function bubble(text, owner = false) {
       const item = document.createElement('p');
-      item.className = owner ? 'business-chat-message owner' : 'business-chat-message';
+      item.className = 'business-chat-message' + (owner ? ' owner' : '');
       item.textContent = text;
       thread.appendChild(item);
       thread.scrollTop = thread.scrollHeight;
       return item;
     }
-
-    reset.addEventListener('click', () => {
-      previous = pending = undefined;
-      try { sessionStorage.removeItem(storageKey); } catch (_) {}
+    function showEvidence(evidence) {
+      if (!evidence || !(evidence.spec_revision || evidence.document_sha256)) return;
+      const details = document.createElement('details');
+      details.className = 'chat-evidence';
+      const title = document.createElement('summary');
+      title.textContent = evidence.model_status === 'specialist_advice_qa_verified'
+        ? 'מקורות ומומחים — הייעוץ עבר בקרת איכות' : 'מקורות ומצב הבקרה';
+      const body = document.createElement('pre');
+      body.textContent = JSON.stringify(evidence, null, 2);
+      details.append(title, body);
+      thread.appendChild(details);
+    }
+    function render(turns) {
       thread.replaceChildren();
-      bubble('מה חדש בעסק?');
-      input.value = '';
-      input.focus();
-    });
+      if (!turns.length) bubble('מה תרצה לקדם היום?');
+      for (const turn of turns) { bubble(turn.user, true); bubble(turn.assistant); showEvidence(turn.evidence); }
+    }
+    function needLogin() {
+      remember(''); pending = null; thread.replaceChildren();
+      document.getElementById('businessChat').hidden = true;
+      _setupApiModal('החיבור פג. התחבר מחדש.');
+    }
+    async function openNew() {
+      busy(true); status.textContent = 'פותח שיחה חדשה…';
+      const res = await API.newConversation();
+      if (res.success) {
+        remember(res.data.conversation_id); pending = null; render([]); input.value = '';
+        status.textContent = '';
+      } else if (res._status === 401) needLogin();
+      else status.textContent = res.error || 'לא ניתן לפתוח שיחה.';
+      busy(false); input.focus();
+    }
+    reset.onclick = () => openNew();
+    logout.onclick = async () => {
+      busy(true);
+      const res = await API.ownerLogout();
+      if (res.success || res._status === 401) {
+        remember(''); pending = null; thread.replaceChildren();
+        document.getElementById('businessChat').hidden = true;
+        _setupApiModal('');
+      } else status.textContent = res.error || 'ההתנתקות לא אומתה.';
+      busy(false);
+    };
 
-    composer.addEventListener('submit', async event => {
+    async function reviewFile() {
+      const active = pending;
+      busy(true);
+      status.textContent = 'בודק את המסמך לקריאה בלבד…';
+      const res = await API.ownerDocument(conversation, active.file, active.id);
+      if (res._status === 401) needLogin();
+      else if (res.network || res._status === 409) {
+        status.textContent = 'התוצאה טרם התקבלה. לחץ שוב על מפרט לבדיקת אותה בקשה.';
+      } else {
+        bubble(res.data?.message || res.error || 'המסמך לא אומת.');
+        showEvidence(res.data?.evidence);
+        pending = null;
+        status.textContent = '';
+      }
+      busy(false);
+    }
+    attach.onclick = () => {
+      if (!conversation || attach.disabled) return;
+      if (pending?.file) return reviewFile();
+      if (!pending) fileInput.click();
+    };
+    fileInput.onchange = () => {
+      const file = fileInput.files[0];
+      fileInput.value = '';
+      if (!file || pending || !conversation) return;
+      if (!file.size || file.size > 5242880) {
+        status.textContent = 'נדרש קובץ עד 5MB.';
+        return;
+      }
+      pending = { file, id: crypto.randomUUID() };
+      bubble('בדיקת מפרט · ' + file.name, true);
+      return reviewFile();
+    };
+    composer.onsubmit = async event => {
       event.preventDefault();
       const message = input.value.trim();
-      if (!message || send.disabled) return;
-      send.disabled = reset.disabled = true;
-      bubble(message, true);
-      input.value = '';
-      const answer = bubble('בודק את העדכון…');
-      try {
-        const res = await API.command(message, 'business_update', previous, pending);
-        if (res.success && res.data?.event_id && res.data?.message) {
-          pending = undefined;
-          const nextContext = res.data.intent === 'business_review' ? res.data.context_event_id : res.data.event_id;
-          if (nextContext) {
-            previous = nextContext;
-            try { sessionStorage.setItem(storageKey, previous); } catch (_) {}
-          }
-          answer.textContent = res.data.message;
-        } else {
-          answer.textContent = res._status === 401
-            ? 'החיבור לא אומת. רענן את הדף והתחבר שוב עם המפתח שלך.'
-            : res.error || 'לא ניתן לאשר כרגע שהעדכון הושלם.';
-          if (res._status === 401) API.clearKey();
-          if (res._status === 422) pending = message.length > 80 ? message : pending || message;
-          else input.value = message;
-        }
-      } catch (_) {
-        answer.textContent = 'החיבור נקטע. אפשר לשלוח שוב את אותה הודעה.';
-        input.value = message;
-      } finally {
-        send.disabled = reset.disabled = false;
-        thread.scrollTop = thread.scrollHeight;
-        input.focus();
+      if (!message || !conversation || send.disabled) return;
+      if (pending && pending.message !== message) {
+        status.textContent = 'יש לבדוק קודם את תוצאת ההודעה הקודמת. אל תשלח תוכן שונה עם אותו מזהה.';
+        return;
       }
-    });
-
-    input.addEventListener('keydown', event => {
+      if (!pending) {
+        pending = { message, id: crypto.randomUUID() };
+        bubble(message, true);
+      }
+      busy(true);
+      status.textContent = 'המנכ״ל בודק מקורות ומפעיל את הכלים הנדרשים…';
+      const res = await API.ownerMessage(conversation, pending.message, pending.id);
+      if (res.success && res.data?.message) {
+        bubble(res.data.message); showEvidence(res.data.evidence);
+        pending = null; input.value = ''; status.textContent = '';
+      } else if (res._status === 401) needLogin();
+      else if (res.network || res._status === 409) {
+        // Keep the same request ID for a lost transport response.
+        status.textContent = res.error || 'התגובה לא התקבלה. אפשר לבדוק שוב את אותה הודעה.';
+      } else {
+        bubble(res.error || 'תוצאת הפעולה לא אומתה.');
+        pending = null; input.value = ''; status.textContent = '';
+      }
+      busy(false); input.focus();
+    };
+    input.onkeydown = event => {
       if (event.key === 'Enter' && !event.shiftKey && !event.isComposing
           && !window.matchMedia('(pointer: coarse)').matches) {
-        event.preventDefault();
-        composer.requestSubmit();
+        event.preventDefault(); composer.requestSubmit();
       }
-    });
+    };
+    busy(true);
+    if (conversation) {
+      const res = await API.conversation(conversation);
+      if (res.success) {
+        render(res.data.turns || []);
+        status.textContent = res.data.pending
+          ? 'פעולה קודמת עדיין בבדיקה. אל תשלח אותה מחדש; רענן כדי לבדוק אם התקבלה תוצאה.' : '';
+        busy(false);
+        return;
+      }
+      if (res._status === 401) { needLogin(); busy(false); return; }
+      if (res._status !== 404) { status.textContent = res.error; busy(false); return; }
+    }
+    await openNew();
   }
 
   // ── Command bar ───────────────────────────────────────────────────────────

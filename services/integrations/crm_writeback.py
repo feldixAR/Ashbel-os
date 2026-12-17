@@ -1,5 +1,6 @@
 """Opt-in, internal audit note on an existing CRM work item."""
 import json
+import hashlib
 import os
 import re
 from urllib.parse import quote
@@ -8,6 +9,7 @@ from services.integrations.business_source import WORK_HEADERS, WORK_RANGE, WORK
 
 SHEETS_SCOPE = 'https://www.googleapis.com/auth/spreadsheets'
 SAFE_EVENTS = {'customer.updated', 'quote.received', 'supplier.updated'}
+MANAGEMENT_SUBJECT = 'הפעלת החברה הרב־סוכנית — ביצוע ובקרת תוצאה'
 
 
 def _blocked(reason):
@@ -37,49 +39,109 @@ def _locate(rows, subject):
     return number, note
 
 
-def _append_once(read_rows, replace, sheet_id, subject, expected_range, marker, summary):
-    original = _locate(read_rows(), subject)
+def _append_once(read_rows, replace, sheet_id, subject, expected_range, marker, summary,
+                 expected_note_sha256=None, expected_project_request=None):
+    rows = read_rows()
+    original = _locate(rows, subject)
     if original is None:
         return _blocked('work_item_or_note_not_unique')
     row, old = original
+    if expected_project_request:
+        action = rows[row - 1][1]
+        request_lines = [line.strip() for line in str(action).splitlines()
+                         if "[ashbel-project-review:" in line.lower()]
+        if request_lines != [f"[ashbel-project-review:{expected_project_request}]"]:
+            return _blocked("project_request_changed")
     cell = f"'תור עבודה'!F{row}"
     line = f'{marker} {summary}'
     if old.count(marker) == 1 and line in old.splitlines():
         return {'status': 'verified', 'replayed': True, 'cell': cell}
     if marker in old or expected_range != f"'תור עבודה'!A{row}:H{row}":
         return _blocked('work_item_changed')
+    if expected_note_sha256 and hashlib.sha256(old.encode()).hexdigest() != expected_note_sha256:
+        return _blocked('source_note_changed')
     new = old + '\n' + line
     if len(new) > 40000:
         return _blocked('work_item_note_too_large')
-    changed = replace({
+    request = {
         'find': old, 'replacement': new, 'matchCase': True, 'matchEntireCell': True,
         'searchByRegex': False, 'includeFormulas': False,
         'range': {'sheetId': sheet_id, 'startRowIndex': row - 1, 'endRowIndex': row,
                   'startColumnIndex': 5, 'endColumnIndex': 6},
-    })
+    }
+    try:
+        changed = replace(request)
+    except Exception:
+        # Lost response may be a committed write. Check before deciding to retry.
+        verified = _locate(read_rows(), subject)
+        if verified and verified[1] == new:
+            return {'status': 'verified', 'replayed': True,
+                    'cell': f"'תור עבודה'!F{verified[0]}"}
+        return _blocked('write_result_unconfirmed')
     if changed not in (0, 1):
         return _blocked('unexpected_write_count')
     verified = _locate(read_rows(), subject)
-    if verified and verified[1].count(marker) == 1 and line in verified[1].splitlines():
+    if verified and verified[1] == new:
         return {'status': 'verified', 'replayed': changed == 0,
                 'cell': f"'תור עבודה'!F{verified[0]}"}
     return _blocked('writeback_readback_mismatch')
 
 
+def _write_authorized(event, management):
+    """One owner-authorized project request, independent of daily rollout.
+
+    Separate exact request permission does not authorize any other writes or
+    model calls. The live marker, version, reconciliation and CAS guards below
+    remain mandatory; a persisted request is deduplicated by its event ID.
+    """
+    request_id = (event.get("facts") or {}).get("project_request_id")
+    if request_id is not None:
+        # Future free-text routing remains read-only unless a narrowly defined
+        # business write path is approved separately; scoped decisions do not write.
+        if (event.get("facts") or {}).get("review_scope", "portfolio") != "portfolio":
+            return False
+        return (management
+                and isinstance(request_id, str)
+                and re.fullmatch(r"[0-9a-f]{32}", request_id) is not None
+                and event.get("source_event_id") == f"project-review:{request_id}"
+                and os.getenv("ASHBEL_PROJECT_REVIEW_WRITE_REQUEST_ID", "") == request_id)
+    if os.getenv("ASHBEL_CRM_WRITEBACK_ENABLED", "").lower() != "true":
+        return False
+    if management:
+        return os.getenv("ASHBEL_MANAGEMENT_WRITEBACK_ENABLED", "").lower() == "true"
+    return event.get("event_type") in SAFE_EVENTS
+
+
 def write_review_note(event, context, decision):
-    if (os.getenv('ASHBEL_CRM_WRITEBACK_ENABLED', '').lower() != 'true'
-            or event['event_type'] not in SAFE_EVENTS):
-        return {'status': 'not_attempted', 'reason': 'read_only_runtime'}
+    management = (event.get("source") == "scheduled_management"
+                  and event.get("event_type") == "source.snapshot")
+    if not _write_authorized(event, management):
+        reason = ("project_review_write_not_authorized" if management and
+                  (event.get("facts") or {}).get("project_request_id") is not None
+                  else "management_writeback_disabled" if management and
+                  os.getenv("ASHBEL_CRM_WRITEBACK_ENABLED", "").lower() == "true"
+                  else "read_only_runtime")
+        return {"status": "not_attempted", "reason": reason}
+    if management and not decision.get("management_reconciliation"):
+        return {"status": "not_attempted", "reason": "no_new_management_reconciliation"}
     approved_source = os.getenv('ASHBEL_CRM_WRITEBACK_SOURCE', '').strip()
     workbook = os.getenv('ASHBEL_SOURCE_SPREADSHEET_ID', '').strip()
     sheet_id = os.getenv('ASHBEL_CRM_WORK_SHEET_ID', '').strip()
     raw = os.getenv('ASHBEL_CRM_WRITEBACK_SERVICE_ACCOUNT_JSON')
-    if not approved_source or event['source'] != approved_source:
+    if not management and (not approved_source or event['source'] != approved_source):
         return _blocked('event_source_not_allowed')
     if (not re.fullmatch(r'[A-Za-z0-9_-]{20,150}', workbook) or workbook != context.get('spreadsheet_id')
             or not re.fullmatch(r'[0-9]{1,10}', sheet_id) or not raw):
         return _blocked('crm_writer_not_configured')
-    item = (decision.get('next_action') or {}).get('work_item')
+    reconciliation = decision.get("management_reconciliation") if management else None
+    item = (reconciliation or decision.get('next_action') or {}).get('work_item')
+    if management and (not item or item.get("subject") != MANAGEMENT_SUBJECT
+            or item.get("kind") != "internal" or event.get("source_ref") != workbook
+            or context.get("source_freshness") != "verified_same_version"
+            or reconciliation.get("source_version") != context.get("source_version")
+            or reconciliation.get("lead_review") != context.get("lead_review")
+            or not re.fullmatch(r"[0-9a-f]{64}", item.get("evidence", {}).get("note_sha256", ""))):
+        return _blocked("invalid_management_reconciliation")
     if not item or item.get('disposition') == 'completed':
         return _blocked('no_existing_open_work_item')
     if not re.fullmatch(r'[0-9a-f]{64}', event['fingerprint']):
@@ -95,6 +157,36 @@ def write_review_note(event, context, decision):
     kind = ('עדכון לקוח' if event['event_type'] == 'customer.updated' else
             'עדכון רכש פנימי' if event['event_type'] == 'supplier.updated' else 'קליטת הצעה')
     summary = f'{kind} עבר בדיקה פנימית. המשך בהתאם לפעולה ולמועד ברשומה.'
+    if management:
+        quality = reconciliation["lead_review"]
+        keys = ("identified_records", "active_unclosed_records", "missing_next_action",
+                "missing_followup_date", "dated_due_today", "dated_overdue")
+        if any(type(quality.get(key)) is not int or quality[key] < 0 for key in keys):
+            return _blocked("invalid_management_counts")
+        summary = (f"בקרת נתוני לידים פנימית: {quality['identified_records']} מזוהים; "
+                   f"{quality['active_unclosed_records']} לא מסומנים כסגורים; "
+                   f"חסרות פעולות המשך ב-{quality['missing_next_action']}, "
+                   f"חסרים מועדים ב-{quality['missing_followup_date']}; "
+                   f"{quality['dated_due_today']} מתוארכים להיום, {quality['dated_overdue']} בעבר. "
+                   f"גרסת CRM {context['source_version']}. "
+                   "חסר אינו אפס; לא הוסקה פעילות חיצונית ולא שונה מועד.")
+        request_id = (event.get("facts") or {}).get("project_request_id")
+        if request_id:
+            if (reconciliation.get("project_request_id") != request_id
+                    or not re.fullmatch(r"[0-9a-f]{32}", request_id)
+                    or not re.fullmatch(r"[0-9a-f-]{32,36}", str(reconciliation.get("trace_id", "")))):
+                return _blocked("invalid_project_review_receipt")
+            roles = reconciliation.get("executed_roles")
+            if not isinstance(roles, list) or not roles or any(
+                    not isinstance(role, str) or not re.fullmatch(r"[a-z_]+", role) for role in roles):
+                return _blocked("invalid_project_review_roles")
+            summary += (f" בקשת פרויקט {request_id}; trace {reconciliation['trace_id']}; "
+                        f"מחלקות דטרמיניסטיות: {', '.join(roles)}; "
+                        "מבקר דטרמיניסטי עבר. "
+                        + ("מודל מומחים ו־QA נפרד תועדו כייעוץ מאומת בלבד."
+                           if reconciliation.get("ai_specialists_status") == "qa_verified_advice_only"
+                           else "אין הוכחת הפעלת מודל.")
+                        + " אין פעולה חיצונית.")
     if review := decision.get('supplier_review'):
         manufacturing, market = review['manufacturing'], review['market']
         installation_low, installation_high = review['installation']
@@ -141,11 +233,40 @@ def write_review_note(event, context, decision):
             replies = response.json().get('replies') or [{}]
             return replies[0].get('findReplace', {}).get('occurrencesChanged', 0)
 
+        if management:
+            # The existing note must be plain text and unconstrained. Read the
+            # target's native metadata before modifying it; don't remove validation.
+            expected_range = item.get("evidence", {}).get("range", "")
+            match = re.fullmatch(r"'תור עבודה'!A([0-9]+):H\1", expected_range)
+            if not match:
+                return _blocked("invalid_management_target")
+            row = int(match.group(1))
+            cell_response = session.get(url, params={
+                "ranges": f"'תור עבודה'!F{row}",
+                "fields": "sheets(properties(sheetId),data(startRow,startColumn,rowData(values(userEnteredValue,dataValidation))))",
+                "includeGridData": "true",
+            }, timeout=(5, 15), allow_redirects=False)
+            cell_response.raise_for_status()
+            sheets = cell_response.json().get("sheets") or []
+            if len(sheets) != 1 or sheets[0].get("properties", {}).get("sheetId") != int(sheet_id):
+                return _blocked("management_target_unverified")
+            data = sheets[0].get("data") or []
+            if len(data) != 1 or data[0].get("startRow") != row - 1 or data[0].get("startColumn") != 5:
+                return _blocked("management_target_unverified")
+            records = data[0].get("rowData") or []
+            cells = records[0].get("values") or [] if len(records) == 1 else []
+            if (len(cells) != 1 or cells[0].get("dataValidation")
+                    or not isinstance(cells[0].get("userEnteredValue", {}).get("stringValue"), str)):
+                return _blocked("management_target_not_plain_text")
         receipt = _append_once(read_rows, replace, int(sheet_id), item['subject'],
-                               item.get('evidence', {}).get('range'), marker, summary)
+                               item.get('evidence', {}).get('range'), marker, summary,
+                               expected_note_sha256=(item.get('evidence', {}).get('note_sha256')
+                                                     if management else None),
+                               expected_project_request=((event.get("facts") or {}).get("project_request_id")
+                                                         if management else None))
         # Calendar is a separate verified side effect of an already verified CRM
         # change. Never report it as synchronized when the provider is unconnected.
-        if receipt['status'] == 'verified':
+        if receipt['status'] == 'verified' and not management:
             from services.integrations import calendar
             # Preserve existing source_writeback receipt shape when the owner
             # has not connected a calendar. Do not fabricate a failed sync.

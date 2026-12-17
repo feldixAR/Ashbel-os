@@ -56,6 +56,14 @@ class MemoryStore:
             log.error(f"MemoryStore.delete failed [{namespace}:{key}]: {e}")
             return False
 
+    # Strict session state operations are separate from best-effort memory.
+    # Do not suppress DB failure when coordinating owner-side effects.
+    strict_create = staticmethod(_repo.strict_create)
+    strict_read = staticmethod(_repo.strict_read)
+    strict_cas = staticmethod(_repo.strict_cas)
+    strict_delete = staticmethod(_repo.strict_delete)
+    strict_prune = staticmethod(_repo.strict_prune)
+
     # ── Convenience: global namespace ────────────────────────────────────────
     @staticmethod
     def set_global(key: str, value: Any) -> None:
