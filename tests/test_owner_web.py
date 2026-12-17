@@ -527,13 +527,15 @@ def test_mixed_spec_preserves_page_references_and_blocks_partial_cost(monkeypatc
     from contextlib import nullcontext
     from types import SimpleNamespace
     from skills.document_intelligence import review_owner_spec
-    pages = [SimpleNamespace(page_number=n, extract_text=lambda t=t: t)
+    pages = [SimpleNamespace(page_number=n, extract_text=lambda t=t: t, bbox=(0, 0, 100, 100), height=100,
+                             extract_words=lambda: [dict(text='180', top=15, upright=True)] * 2)
              for n, t in enumerate(["מספר 7\nמידות 120/90", "", "1 רפסמ\n80/ 50 תודימ",
                                     "מספר 3\nמידות 100/50\nמידות 50/100"], 1)]
     monkeypatch.setattr(pdfplumber, "open", lambda *a: nullcontext(SimpleNamespace(pages=pages)))
     evidence = review_owner_spec(b"%PDF-fixture", "pdf")["evidence"]
     assert evidence["pages"] == 4
     assert [r["page"] for r in evidence["candidates"]] == [1, 3]
+    assert evidence["candidates"][0]["other_repeated_dimensions"] == ["180"]
     assert evidence["unreadable_pages"] == [2]
     assert evidence["unresolved_pages"] == [4]
     assert evidence["pricing_status"] == "blocked"

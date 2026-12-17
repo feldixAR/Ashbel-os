@@ -370,10 +370,26 @@ def review_owner_spec(content, extension):
                 if len(sizes) != 1 or len(ids) != 1 or min(map(int, sizes[0])) <= 0:
                     unresolved.append(number)
                     continue
-                candidates.append({"page": number, "opening": ids[0], "raw_pair": list(sizes[0])})
+                # Repeated horizontal dimensions above the schedule are a
+                # review signal only. Never substitute them for stated sizes.
+                from collections import Counter
+                words = page.extract_words()
+                widths = Counter(w["text"] for w in words if w["upright"]
+                                 and w["top"] < page.bbox[1] + page.height / 2
+                                 and re.fullmatch(r"[1-9][0-9]{1,4}", w["text"]))
+                other = [value for value, count in widths.items()
+                         if count >= 2 and value != sizes[0][0]]
+                candidates.append({"page": number, "opening": ids[0], "raw_pair": list(sizes[0]),
+                                   "other_repeated_dimensions": other[:5]})
         evidence.update(pages=pages, candidates=candidates, unreadable_pages=unreadable,
                         unresolved_pages=unresolved)
         lines = [f"נבדקו {pages} עמודים. נמצאו {len(candidates)} צמדי מידות מסומנים."]
+        for row in candidates:
+            if row["other_repeated_dimensions"]:
+                lines.append(f"חשד לסתירה בפתח {row['opening']} בעמוד {row['page']}. "
+                             f"בשדה המידות מופיע {row['raw_pair'][0]} ובחלק העליון חוזר "
+                             + ", ".join(row["other_repeated_dimensions"]) +
+                             ". יש לברר את הרוחב מול המתכנן לפני תמחור.")
         if unreadable:
             lines.append("ללא טקסט קריא בעמודים " + ", ".join(map(str, unreadable)))
         if unresolved:
