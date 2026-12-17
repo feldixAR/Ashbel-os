@@ -431,6 +431,11 @@ def interpret_snapshot(payload: dict, spreadsheet_id: str, fetched_at: str) -> d
     ]
     active_leads = [row for row in leads if row["מזהה ליד"] and row["שם הלקוח"]
                     and not _closed_status(row["סטטוס"])]
+    # Do not confuse an imported prospect with a deal. Preserve raw review
+    # counts separately, including due dates attached to newly imported rows.
+    pipeline_counts = {name: sum(row["סטטוס"] == name for row in active_leads)
+                       for name in ("חדש", "מעקב", "אין מענה", "בטיפול", "הצעה נשלחה")}
+    pipeline_counts["אחר"] = len(active_leads) - sum(pipeline_counts.values())
     lead_review = {
         "identified_records": len(ids),
         "active_unclosed_records": len(active_leads),
@@ -457,7 +462,7 @@ def interpret_snapshot(payload: dict, spreadsheet_id: str, fetched_at: str) -> d
             "proposal_lead_facts_truncated": max(0, len(proposal_rows) - len(lead_facts)),
             "capacity_state": capacity_state,
             "lead_acquisition_allowed": capacity_state == "confirmed" and not marketing_paused,
-            "marketing_paused": marketing_paused, "lead_review": lead_review, "decisions": decisions,
+            "marketing_paused": marketing_paused, "lead_review": lead_review, "pipeline_counts": pipeline_counts, "decisions": decisions,
             "actions": actions, "pilot_gate": pilot,
             "source_ranges": payload.get("source_ranges") if coverage else (
                 [LEADS_RANGE, WORK_RANGE] + ([PILOT_RANGE] if len(ranges) == 3 else [])),

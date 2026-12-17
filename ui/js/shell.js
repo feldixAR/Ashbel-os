@@ -159,7 +159,11 @@ const Shell = (() => {
         metrics('actual_profit','monthly_profit_target','collected','cashflow');
       }
       if (section === 'מכירות' || section === 'הנהלה') {
-        add(body,'h3','מעקב אחר '+c.active_unclosed_records+' רשומות פעילות');
+        add(body,'h3','מעקב אחר '+c.active_unclosed_records+' רשומות שאינן סגורות');
+        const stages=Object.entries(data.pipeline || {});
+        if (stages.length) cards(stages);
+        else add(body,'small','חלוקה לפי סטטוס לא אומתה.');
+        add(body,'h3','מועדים ואיכות הנתונים');
         for (const [key,label] of [['dated_overdue','עבר המועד'],['dated_due_today','להיום'],['missing_next_action','ללא פעולה'],['missing_followup_date','ללא מועד']]) {
           const row=add(body,'label',label+' · '+c[key]);
           const bar=add(row,'progress'); bar.max=Math.max(1,c.active_unclosed_records); bar.value=c[key];
@@ -167,7 +171,7 @@ const Shell = (() => {
         add(body,'small','הקבוצות עשויות לחפוף. מועד פנימי אינו התחייבות ללקוח.');
       }
       if (section === 'שיווק ואסטרטגיה') {
-        cards([['יכולת ביצוע',data.capacity],['רשומות פעילות',c.active_unclosed_records]]);
+        cards([['יכולת ביצוע',data.capacity],['רשומות שאינן סגורות',c.active_unclosed_records]]);
         add(body,'p',data.marketing,'deskNote');
         const sources=Object.entries(data.channels || {});
         if (sources.length) {

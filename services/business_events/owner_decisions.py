@@ -16,6 +16,11 @@ def overview(context, spec):
         "missing_next_action", "missing_followup_date")}
     if any(type(v) is not int or v < 0 for v in counts.values()):
         raise ValueError("missing counts")
+    pipeline = context.get("pipeline_counts") or {}
+    if (set(pipeline) != {"חדש", "מעקב", "אין מענה", "בטיפול", "הצעה נשלחה", "אחר"}
+            or any(type(v) is not int or v < 0 for v in pipeline.values())
+            or sum(pipeline.values()) != counts["active_unclosed_records"]):
+        pipeline = {}
     paused = context.get("marketing_paused") is not False
     ready = context.get("capacity_state") == "confirmed"
     allowed = not paused and ready and context.get("lead_acquisition_allowed") is True
@@ -34,7 +39,11 @@ def overview(context, spec):
         row = source["metrics"][key]
         metrics[key] = {k: re.sub(r"https?://\S+|[\w.+-]+@[\w.-]+|0\d[-\d ]{7,12}", "…", str(row[k]))[:220]
                         for k in ("label", "value", "ref")}
-    return dict(reported_date=source.get("reported_date"), channels=source.get("channels", {}),
+    if pipeline:
+        reason += (f" לפי סטטוס הלידים יש {pipeline['חדש']} חדשות, "
+                   f"{pipeline['מעקב']} במעקב ו־{pipeline['הצעה נשלחה']} במצב הצעה נשלחה. "
+                   "רשומה חדשה אינה עסקה.")
+    return dict(pipeline=pipeline, reported_date=source.get("reported_date"), channels=source.get("channels", {}),
                 counts=counts, metrics=metrics, action=action, marketing=reason + " " + action,
                 capacity="קיבולת מאומתת" if ready else "קיבולת לא מאושרת",
                 experiment="להכין עכשיו דוגמה אחת של השוואת מפרטים ללא פרטי לקוח. לבדוק אם באתר הקיים יש דרך ברורה לשלוח תוכנית. לאחר אישור בלבד, לבחון פוסט אחד בפייסבוק לשבוע ללא תקציב מדיה.",

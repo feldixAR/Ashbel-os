@@ -34,6 +34,7 @@ owner_chat.load_business_context = lambda: {
     "decisions": [], "capacity_state": "confirmed", "source_freshness": "verified_same_version",
     "lead_review": dict(active_unclosed_records=6, dated_due_today=1, dated_overdue=2,
                         missing_next_action=1, missing_followup_date=0),
+    "pipeline_counts": {"חדש":3, "מעקב":1, "אין מענה":1, "בטיפול":0, "הצעה נשלחה":1, "אחר":0},
     "marketing_paused": True,
     "dashboard_metrics": {"status":"source_recorded_only", "metrics": {
         k: dict(label=k, value="לא ידוע", ref="fixture") for k in
@@ -145,6 +146,7 @@ with sync_playwright() as p:
     page.locator("#deskOpen").click()
     page.locator("#deskBody").get_by_text("לבדוק תחילה 3", exact=False).wait_for()
     page.get_by_role("button", name="שיווק ואסטרטגיה", exact=True).click()
+    assert "3 חדשות" in page.locator("#deskBody").inner_text()
     assert "שיווק יזום מושהה" in page.locator("#deskBody").inner_text()
     page.get_by_role("button", name="כספים", exact=True).click()
     fields = page.locator("#deskBody input")
