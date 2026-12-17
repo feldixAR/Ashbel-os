@@ -282,7 +282,19 @@ def _dashboard_metrics(rows, fingerprint):
                        "ref": f"לוח בקרה!A{n}:C{n}"}
     if set(result) != set(_DASHBOARD_METRICS.values()):
         return {"status": "not_verified", "metrics": {}}
+    # A fresh fetch does not make historical accounting figures current.
+    stamp = re.search(r"נכון ל[־-]?(\d{2}\.\d{2}\.\d{4})", str(rows[1][0])) if rows[1] else None
+    channels = {}
+    for row in rows[3:]:
+        if len(row) >= 2 and row[0] in ("מקור בונים בישראל", "מקור חיצוני") and str(row[1]).isdigit():
+            if row[0] in channels:
+                channels = {}
+                break
+            channels[row[0]] = int(row[1])
+    if len(channels) != 2 or str(sum(channels.values())) != result["records"]["value"]:
+        channels = {}
     return {"status": "source_recorded_only", "metrics": result,
+            "reported_date": stamp[1] if stamp else None, "channels": channels,
             "snapshot_sha256": fingerprint}
 
 

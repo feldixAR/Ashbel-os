@@ -34,7 +34,8 @@ def overview(context, spec):
         row = source["metrics"][key]
         metrics[key] = {k: re.sub(r"https?://\S+|[\w.+-]+@[\w.-]+|0\d[-\d ]{7,12}", "…", str(row[k]))[:220]
                         for k in ("label", "value", "ref")}
-    return dict(counts=counts, metrics=metrics, action=action, marketing=reason + " " + action,
+    return dict(reported_date=source.get("reported_date"), channels=source.get("channels", {}),
+                counts=counts, metrics=metrics, action=action, marketing=reason + " " + action,
                 capacity="קיבולת מאומתת" if ready else "קיבולת לא מאושרת",
                 experiment="להכין עכשיו דוגמה אחת של השוואת מפרטים ללא פרטי לקוח. לבדוק אם באתר הקיים יש דרך ברורה לשלוח תוכנית. לאחר אישור בלבד, לבחון פוסט אחד בפייסבוק לשבוע ללא תקציב מדיה.",
                 measure="לתעד מקור, פניות עם תוכנית, הצעות, סגירות ורווח אחרי עלות שיווק וזמן עבודה. אם אין פנייה מתאימה בשבוע, לעצור ולשנות מסר. אין נתוני המרה מאומתים להשוואת ערוצים.",

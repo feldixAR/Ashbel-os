@@ -152,6 +152,7 @@ const Shell = (() => {
         const m=data.metrics[k]; return [m.label,m.value,m.ref];
       }));
       add(body,'small','קריאה מה־CRM · '+(data.date || 'תאריך לא ידוע')+' · דיווחי מקור ללא אימות חשבונאי או ייעוץ AI');
+      add(body,'small','תאריך לוח המדדים בנפרד ממועד הקריאה · '+(data.reported_date || 'לא אומת'));
       if (section === 'הנהלה') {
         add(body,'h3','מה דורש טיפול היום');
         add(body,'p',data.action,'deskNote');
@@ -168,6 +169,15 @@ const Shell = (() => {
       if (section === 'שיווק ואסטרטגיה') {
         cards([['יכולת ביצוע',data.capacity],['רשומות פעילות',c.active_unclosed_records]]);
         add(body,'p',data.marketing,'deskNote');
+        const sources=Object.entries(data.channels || {});
+        if (sources.length) {
+          add(body,'h3','רשומות לפי מקור · לא המרות');
+          const total=sources.reduce((n,row)=>n+row[1],0);
+          for (const [label,value] of sources) {
+            const row=add(body,'label',label+' · '+value);
+            const bar=add(row,'progress'); bar.max=Math.max(1,total); bar.value=value;
+          }
+        }
         add(body,'h3','ניסוי מוצע'); add(body,'p',data.experiment);
         add(body,'h3','איך נמדוד'); add(body,'p',data.measure);
         add(body,'h3','טיוטה לבדיקה בלבד'); add(body,'p',data.draft);
