@@ -982,7 +982,9 @@ def _web_evidence(response, status, source, context):
         source_refs = coverage.get("reviewed_refs") or []
         facts = event.get("facts") or {}
         declared_refs = facts.get("owner_review_refs") or []
-        required_roles = (facts.get("review_roles") or [])[:2]
+        # An expanded council must cover every explicitly requested role in its
+        # bounded batch; never present a partial batch as verified coverage.
+        required_roles = (facts.get("review_roles") or [])[:4 if len(selected_roles) > 2 else 2]
         assurance = (bool(source_refs and coverage.get("record_digest") and selected_roles)
                      and coverage.get("record_scope") == "whole_selected_work_records_contact_redacted"
                      and set(declared_refs).issubset(source_refs)

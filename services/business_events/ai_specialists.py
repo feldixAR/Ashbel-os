@@ -23,6 +23,7 @@ OWNER_RULES_CHARS = 2200
 OWNER_FULL_RECORD_CHARS = 18000
 _PRIVATE_CONTACT = re.compile(r"[\w.+-]+@[\w.-]+\.[a-zA-Z]{2,}|(?<!\d)(?:\+972[ -]?|0)\d{1,2}[ -]?\d{7}(?!\d)")
 OWNER_SPECIALIST_TOKENS = 480
+OWNER_EXPANDED_ROLE_LIMIT = 4
 OWNER_QA_TOKENS = 220
 # Schema is constant and contains no live data. The server maps an index
 # chosen by the model back to the actual verified CRM range.
@@ -308,7 +309,7 @@ def _traced(role, event, context, trace_id, source):
                   "assessment and next_action, at most one missing item under 30 "
                   "characters (or []). No URLs or completed-action claims. " + currency_rule)
         if exchange:
-            system += (" Second pass: compare both independent recommendations, resolve disagreements "
+            system += (" Second pass: compare all independent recommendations, resolve disagreements "
                        "or state remaining uncertainty. Peer opinions are not source evidence. "
                        "Return revision_reason (short Hebrew explanation). Keep advice if justified. "
                        "Answer the question addressed to your own role, if any: reply_status answered "
@@ -567,11 +568,24 @@ def select_model_roles(event, context, roles):
     # deterministic gate already supplies its exact state.
     if event.get("source") == "scheduled_management" and context.get("marketing_paused"):
         eligible = [r for r in eligible if r != "marketing"]
-    return list(dict.fromkeys(r for r in [*preferred, *eligible] if r in eligible))[:2]
+    ordered = list(dict.fromkeys(r for r in [*preferred, *eligible] if r in eligible))
+    # An owner-requested broader council is separately gated. Never infer
+    # permission to expand background, project-bridge or ordinary reviews.
+    expanded = (event.get("source_ref") == "ashbelos:owner-console"
+                and event.get("source") != "scheduled_management"
+                and not facts.get("project_request_id")
+                and scope == "portfolio"
+                and (context.get("governing_spec") or {}).get("health") == "read_ok"
+                and os.getenv("ASHBEL_OWNER_DELIBERATION_ENABLED", "").lower() == "true"
+                and os.getenv("ASHBEL_OWNER_EXPANDED_COUNCIL_ENABLED", "").lower() == "true")
+    explicit = list(dict.fromkeys(r for r in preferred if r in eligible))
+    if expanded and isinstance(requested, list) and len(explicit) > 2:
+        return explicit[:OWNER_EXPANDED_ROLE_LIMIT]
+    return ordered[:2]
 
 
 def run_for_owner_review(event, context, roles, trace_id):
-    """Two genuine model specialists in parallel plus independent model QA.
+    """Bounded model specialists plus independent model QA.
 
     Owner-origin reviews and separately opted-in, verified management events.
     No new background cost by default. Failures never masquerade as success.
@@ -655,20 +669,22 @@ def run_for_owner_review(event, context, roles, trace_id):
     # Owner-console portfolio only; retain scheduled and ordinary review budgets.
     # This gate neither grants provider access nor enables paid inference.
     deliberation = (event.get("source_ref") == "ashbelos:owner-console"
-                    and not scheduled and not request_id and len(selected) == 2
+                    and not scheduled and not request_id and 2 <= len(selected) <= OWNER_EXPANDED_ROLE_LIMIT
                     and (event.get("facts") or {}).get("review_scope") == "portfolio"
                     and os.getenv("ASHBEL_OWNER_DELIBERATION_ENABLED", "").lower() == "true")
 
     def run_round(round_source):
         from services.storage.db import engine
         def payload_for(role):
-            return ({**round_source, "question_target": next(p for p in selected if p != role)}
+            return ({**round_source, "question_target": selected[(selected.index(role) + 1) % len(selected)]}
                     if deliberation and not round_source.get("deliberation") else round_source)
+        # Ring routing gives every role at most one incoming question;
+        # no dictionary overwrite or unanswered question when the council grows.
         # SQLite uses one shared StaticPool connection; concurrent transactions
         # can lose task receipts. Keep independent inputs but serialize there.
         if engine.dialect.name == "sqlite":
             return {r: _traced(r, event, context, trace_id, payload_for(r)) for r in selected}
-        with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
+        with concurrent.futures.ThreadPoolExecutor(max_workers=min(OWNER_EXPANDED_ROLE_LIMIT, len(selected))) as pool:
             jobs = {r: pool.submit(_traced, r, event, context, trace_id, payload_for(r))
                     for r in selected}
             return {r: job.result() for r, job in jobs.items()}
