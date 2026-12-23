@@ -206,7 +206,7 @@ _PACKAGE = re.compile(r"(?<!\w)(?:" + "|".join(
 _QUANTITY = re.compile(r"(?<!\d)(\d+)\s*(?:יחידות|חלונות|פתחים)(?!\w)|"
                        r"כמות\s*[:=]?\s*(\d+)(?!\d)")
 _QTY_SUFFIX = re.compile(r"^\s*(?:×|x|X|\*)\s*(\d+)(?!\d|[.,]\d)")
-_CLAUSE_SPLIT = re.compile(r"[;\n]+|,(?!\d)|\.(?!\d)|\s+(?:וגם|ועוד)\s+")
+_CLAUSE_SPLIT = re.compile(r"[;\n]+|\.(?!\d)|\s+(?:וגם|ועוד)\s+|,\s*(?=(?:(?:סדרה|חלון|פתח|דלת)\s+)?(?:7000|4500)\s)")
 
 
 def _owner_opening_evidence(message):
@@ -233,7 +233,7 @@ def _owner_opening_evidence(message):
         suffix = clause[pair.end():]
         # A range, a decimal or a partial dimension must never become a
         # smaller exact number. The explicitly matched pair is whole.
-        if re.match(r"\s*(?:[-–—/]|[.,]\d)", suffix):
+        if re.match(r"\s*(?:[-–—/]\s*\d|[.,]\d)", suffix):
             return None
         if re.search(r"\d[.,]\d+\s*(?:×|x|X|\*)", clause):
             return None
