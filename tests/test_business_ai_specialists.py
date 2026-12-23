@@ -115,3 +115,87 @@ def test_model_task_trace_is_persisted_only_after_valid_response(monkeypatch):
         assert task.status == "done" and task.model_used == "claude_haiku"
         assert task.trace_id == "trace-special"
         assert task.output_data["external_execution"] is False
+
+
+@pytest.mark.parametrize("failure", [None, "first", "revision", "qa"])
+def test_owner_council_two_pass_offline_provider_and_persisted_receipts(monkeypatch, failure):
+    from types import SimpleNamespace
+    from contextlib import contextmanager
+    from uuid import uuid4
+    from services.business_events import openai_responses as adapter
+    from services.storage.db import create_all_tables, get_session
+    from services.storage.models.task import TaskModel
+
+    create_all_tables()
+    for key, value in {
+        "ASHBEL_AI_SPECIALISTS_ENABLED": "true",
+        "ASHBEL_OWNER_DELIBERATION_ENABLED": "true",
+        "ASHBEL_SPECIALIST_PROVIDER": "openai",
+        "OPENAI_API_KEY": "offline-test-only",
+        "ASHBEL_OPENAI_SPECIALIST_MODEL": "fixture-specialist",
+        "ASHBEL_OPENAI_QA_MODEL": "fixture-qa",
+    }.items():
+        monkeypatch.setenv(key, value)
+    e = event()
+    e["source_ref"] = "ashbelos:owner-console"
+    e["facts"]["review_scope"] = "portfolio"
+    observed = []
+    real_invoke = adapter.invoke
+
+    def create(**kwargs):
+        source = json.loads(kwargs["input"])
+        schema = kwargs["text"]["format"]["schema"]
+        is_qa = kwargs["model"] == "fixture-qa"
+        revision = "revision_reason" in schema["required"]
+        role = "finance" if "specialist for finance." in kwargs["instructions"] else "sales"
+        observed.append(("qa" if is_qa else "revision" if revision else "first", role))
+        if is_qa:
+            exchange = source["source"]["deliberation"]
+            assert set(exchange["recommendations"]) == {"sales", "finance"}
+            assert all(v["revision_reason"] for v in source["specialists"].values())
+            data = {"passed": failure != "qa", "reason": "fixture review"}
+        else:
+            if revision:
+                assert set(source["deliberation"]["prior_task_ids"]) == {"sales", "finance"}
+            else:
+                assert "deliberation" not in source
+            data = {"assessment": "initial", "next_action": "revise" if revision else "check",
+                    "missing": [], "evidence_index": 1}
+            if revision:
+                data["revision_reason"] = "" if failure == "revision" and role == "finance" else "peer finding"
+            elif failure == "first" and role == "finance":
+                data["evidence_index"] = 999
+        return SimpleNamespace(status="completed", output_text=json.dumps(data),
+                               model=kwargs["model"], id=str(uuid4()),
+                               usage=SimpleNamespace(input_tokens=10, output_tokens=5, total_tokens=15))
+
+    @contextmanager
+    def factory(**kwargs):
+        assert kwargs["max_retries"] == 0
+        yield SimpleNamespace(responses=SimpleNamespace(create=create))
+
+    def injected(*args, **kwargs):
+        return real_invoke(*args, **kwargs, client_factory=factory)
+    monkeypatch.setattr(adapter, "invoke", injected)
+    trace = str(uuid4())
+    result = ai.run_for_owner_review(e, context(), ["sales", "finance"], trace)
+    receipt = result["deliberation"]
+    assert result["external_execution"] is False
+    assert receipt["status"] == {None: "qa_verified_two_pass", "first": "blocked_first_pass",
+                                 "revision": "blocked_revision", "qa": "qa_rejected"}[failure]
+    assert result["status"] == ("qa_verified_advice_only" if failure is None else "unverified")
+    assert len(observed) == {None: 5, "first": 2, "revision": 4, "qa": 5}[failure]
+    with get_session() as session:
+        tasks = session.query(TaskModel).filter_by(trace_id=trace).all()
+        assert len(tasks) == len(observed)
+        assert len({t.id for t in tasks}) == len(tasks)
+        for t in tasks:
+            assert t.input_data["source_fingerprint"] == "synthetic-fingerprint"
+            assert t.output_data["provider"] == "openai"
+            if t.input_data.get("phase") == "revision":
+                assert len(t.input_data["prior_task_ids"]) == 2
+        if not failure:
+            assert all(v["recommendation_changed"] for v in receipt["revisions"].values())
+            assert len({v["task_id"] for v in receipt["initial"].values()} |
+                       {v["task_id"] for v in receipt["revisions"].values()} |
+                       {result["qa"]["task_id"]}) == 5

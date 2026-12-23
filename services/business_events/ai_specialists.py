@@ -89,7 +89,7 @@ def enabled():
     return os.getenv("ASHBEL_AI_SPECIALISTS_ENABLED", "false").lower() == "true"
 
 
-def _invoke_model(name, system, prompt, max_tokens=360, timeout=7, *, structured=False, draft_review=False):
+def _invoke_model(name, system, prompt, max_tokens=360, timeout=7, *, structured=False, draft_review=False, revision_review=False):
     provider = os.getenv("ASHBEL_SPECIALIST_PROVIDER", "anthropic").strip().lower()
     if provider not in {"anthropic", "openai"}:
         raise ValueError("unsupported_specialist_provider")
@@ -107,6 +107,13 @@ def _invoke_model(name, system, prompt, max_tokens=360, timeout=7, *, structured
             }
         else:
             options["output_schema"] = QA_SCHEMA if name == "claude_sonnet" else OWNER_SPECIALIST_SCHEMA
+            if revision_review and name != "claude_sonnet":
+                options["output_schema"] = {
+                    **OWNER_SPECIALIST_SCHEMA,
+                    "properties": {**OWNER_SPECIALIST_SCHEMA["properties"],
+                                   "revision_reason": {"type": "string"}},
+                    "required": [*OWNER_SPECIALIST_SCHEMA["required"], "revision_reason"],
+                }
     from routing.fallback_policy import FALLBACK_RESPONSE
     if provider == "openai":
         from services.business_events.openai_responses import invoke
@@ -243,6 +250,8 @@ def _traced(role, event, context, trace_id, source):
     from services.storage.models.task import TaskModel
     from services.storage.models.base import new_uuid
 
+    exchange = source.get("deliberation")
+    phase = "revision" if exchange else "independent"
     tid = new_uuid()
     agent_id = "asif_llm_" + role
     with get_session() as session:
@@ -252,7 +261,8 @@ def _traced(role, event, context, trace_id, source):
             started_at=dt.datetime.now(dt.timezone.utc).isoformat(), risk_level=1,
             input_data={"event_id": event["id"], "source_ref": event["source_ref"],
                         "source_fingerprint": context.get("snapshot_sha256"),
-                        "contract": CONTRACTS[role]},
+                        "contract": CONTRACTS[role], "phase": phase,
+                        **({"prior_task_ids": exchange["prior_task_ids"]} if exchange else {})},
         ))
     output = {"status": "failed", "role": role,
               "task_id": tid, "agent_id": agent_id}
@@ -278,12 +288,18 @@ def _traced(role, event, context, trace_id, source):
                   "Output only JSON. In Hebrew use at most 55 characters each for "
                   "assessment and next_action, at most one missing item under 30 "
                   "characters (or []). No URLs or completed-action claims. " + currency_rule)
+        if exchange:
+            system += (" Second pass: compare both independent recommendations, resolve disagreements "
+                       "or state remaining uncertainty. Peer opinions are not source evidence. "
+                       "Return revision_reason (short Hebrew explanation). Keep advice if justified.")
         kwargs = {}
         if web:
             from routing.model_router import bounded_timeout
             kwargs.update(timeout=bounded_timeout(
                 OWNER_SPECIALIST_TIMEOUT, context.get("owner_model_deadline"), reserve=OWNER_QA_TIMEOUT),
                           max_tokens=OWNER_SPECIALIST_TOKENS, structured=True)
+        if exchange:
+            kwargs["revision_review"] = True
         answer = _invoke_model("claude_haiku", system,
                                json.dumps(source, ensure_ascii=False), **kwargs)
         output.update(_provider_trace(answer, "claude_haiku"))
@@ -291,15 +307,29 @@ def _traced(role, event, context, trace_id, source):
                                 currency_evidence=currency_evidence),
                   "status": "completed_advice_only",
                   **_provider_trace(answer, "claude_haiku"),
-                  "task_id": tid, "agent_id": agent_id}
+                  "task_id": tid, "agent_id": agent_id, "phase": phase}
+        if exchange:
+            reason = json.loads(answer).get("revision_reason")
+            if not isinstance(reason, str) or not 1 <= len(reason.strip()) <= 120:
+                raise ValueError("invalid_revision_reason")
+            _validate_advice_safety(reason, output["evidence_refs"], currency_evidence)
+            output["revision_reason"] = reason.strip()
+            own = exchange["recommendations"][role]
+            output["recommendation_changed"] = any(
+                own.get(key) != output.get(key) for key in ("assessment", "next_action", "missing"))
     except Exception as exc:
+        # A rejected revision may retain invocation metadata, never advice.
+        output = {k: v for k, v in output.items() if k in
+                  ("role", "task_id", "agent_id", "model", "provider",
+                   "provider_response_id", "measured_usage", "stop_reason")}
+        output["status"] = "failed"
         output.update(getattr(exc, "trace", {}))
         output["error_code"] = type(exc).__name__
         # Internal allowlisted validation reasons only; never raw model text.
         if type(exc) is ValueError and str(exc) in {
             "invalid_object", "wrong_role", "invalid_evidence_index", "invalid_advice_length",
             "invalid_missing_fields", "invalid_source_reference", "unsupported_outbound_or_money_claim",
-            "unsupported_outbound_claim", "unverified_currency_claim"
+            "unsupported_outbound_claim", "unverified_currency_claim", "invalid_revision_reason"
         }:
             output["validation_code"] = str(exc)
     finally:
@@ -324,6 +354,10 @@ def _independent_qa(source, answers, *, timeout=6, structured=False):
     instruction = ("You are independent QA. Reject unsupported specialist evidence, "
                    "money, outward action and missing source. Reply strict JSON with "
                    "passed (boolean) and reason (one short Hebrew phrase, up to 45 characters). Read-only.")
+    if source.get("deliberation"):
+        instruction += (" Compare initial and revised recommendations and explanations. Reject missing "
+                        "or unsupported revisions, unresolved material conflicts, or peer opinions "
+                        "treated as evidence. Source records, not agreement, establish facts.")
     if review_draft:
         instruction += (" Separately assess the CEO draft: ceo_passed only if factual claims, "
                         "figures, priority and any dependencies are supported by the included live "
@@ -512,17 +546,50 @@ def run_for_owner_review(event, context, roles, trace_id):
         qa_source = {**source, "ceo_draft": draft, "ceo_draft_sha256": draft_digest,
                      "selected_live_records": records, "verified_tool_receipts": receipts,
                      "coverage": coverage}
-    with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
-        jobs = {r: pool.submit(_traced, r, event, context, trace_id, source)
-                for r in selected}
-        answers = {r: job.result() for r, job in jobs.items()}
+    # Owner-console portfolio only; retain scheduled and ordinary review budgets.
+    # This gate neither grants provider access nor enables paid inference.
+    deliberation = (event.get("source_ref") == "ashbelos:owner-console"
+                    and not scheduled and not request_id and len(selected) == 2
+                    and (event.get("facts") or {}).get("review_scope") == "portfolio"
+                    and os.getenv("ASHBEL_OWNER_DELIBERATION_ENABLED", "").lower() == "true")
+
+    def run_round(round_source):
+        with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
+            jobs = {r: pool.submit(_traced, r, event, context, trace_id, round_source)
+                    for r in selected}
+            return {r: job.result() for r, job in jobs.items()}
+
+    answers = run_round(source)
     accepted = {r: value for r, value in answers.items()
                 if value.get("status") == "completed_advice_only"}
+    receipt = {}
+    if deliberation:
+        receipt = {"status": "blocked_first_pass", "initial": answers,
+                   "revisions": {}, "selected_roles": selected}
+        if len(accepted) == len(selected):
+            exchange = {
+                "recommendations": {r: {k: accepted[r][k] for k in
+                    ("assessment", "next_action", "missing", "evidence_refs")} for r in selected},
+                "prior_task_ids": {r: accepted[r]["task_id"] for r in selected},
+            }
+            answers = run_round({**source, "deliberation": exchange})
+            accepted = {r: v for r, v in answers.items()
+                        if v.get("status") == "completed_advice_only" and v.get("revision_reason")}
+            receipt.update(status="revisions_pending_qa" if len(accepted) == len(selected)
+                           else "blocked_revision", revisions=answers)
+            qa_source = {**qa_source, "deliberation": exchange}
+        if len(accepted) != len(selected):
+            return {"status": "unverified", "specialists": answers, "deliberation": receipt,
+                    "coverage": coverage, "external_execution": False,
+                    "source_fingerprint": context["snapshot_sha256"]}
     qa = _traced_qa(event, trace_id, qa_source, accepted,
                     **({"deadline": context.get("owner_model_deadline")}
                        if event.get("source_ref") == "ashbelos:owner-console" else {}))
-    return {"status": "qa_verified_advice_only" if qa["passed"] and len(accepted) == len(selected)
-            else "unverified",
+    verified = qa["passed"] and len(accepted) == len(selected)
+    if deliberation:
+        receipt["status"] = "qa_verified_two_pass" if verified else "qa_rejected"
+    return {"status": "qa_verified_advice_only" if verified else "unverified",
             "specialists": answers, "qa": qa, "coverage": coverage,
+            **({"deliberation": receipt} if deliberation else {}),
             "external_execution": False,
             "source_fingerprint": context["snapshot_sha256"]}
