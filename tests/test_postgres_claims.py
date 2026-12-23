@@ -77,10 +77,12 @@ print(json.dumps(_claim(%r, now())))
                    lead_count=1, work_count=0, actions=[], decisions=[], source_ranges=[])
     # A new interpreter simulates restart. Expire the original lease, perform
     # actual role execution, then prove the old worker cannot replace the output.
-    result = json.loads(run("""import datetime as dt, json
+    result = json.loads(run("""import datetime as dt, json, os
 from services.storage.db import get_session
 from services.storage.models.business_event import BusinessEventModel
+from services.storage.models.task import TaskModel
 from services.business_events.runtime import process_event, get_event, _finish, ingest_event, now
+os.environ["ASHBEL_NATIVE_PARALLEL_ENABLED"] = "true"
 with get_session() as session:
     row = session.get(BusinessEventModel, %r)
     row.lease_until = (now() - dt.timedelta(minutes=1)).isoformat()
@@ -91,6 +93,14 @@ stored = get_event(%r)
 assert 'stale' not in stored['output']
 assert stored['output']['independent_auditor']['passed'] is True
 assert stored['output']['external_execution'] is False
+coordination = stored['output']['coordination']
+assert coordination['max_workers'] == 3
+assert any(len(wave) > 1 for wave in coordination['waves'])
+with get_session() as session:
+    for role, receipt in stored['output']['departments'].items():
+        task = session.get(TaskModel, receipt['task_id'])
+        assert task.action == role and task.status == 'done'
+        assert task.trace_id == result['trace_id']
 assert ingest_event(%r)['duplicate'] is True
 assert process_event(%r, context=%r)['status'] == 'not_claimed'
 print(json.dumps({'status': result['status'], 'duplicate': True, 'stale_worker_rejected': True}))
