@@ -580,3 +580,47 @@ def test_council_replacement_requires_matching_receipts_and_current_draft(app, m
         assert (data["evidence"]["ceo_draft_status"] == "verified") is (fault is None)
         if fault == "receipt":
             assert "safe receipt" in data["message"]
+
+
+@pytest.mark.parametrize("fault", [None, "source", "qa", "task"])
+def test_department_history_only_exposes_source_verified_review(app, monkeypatch, fault):
+    result = {"status": "completed_advice_only", "task_id": "fin",
+              "provider_response_id": "fin-response", "assessment": "revised assessment",
+              "next_action": "internal action", "missing": ["cost"], "evidence_refs": ["S14"],
+              "revision_reason": "peer evidence"}
+    initial = {**result, "assessment": "first assessment", "task_id": "fin" if fault == "task" else "first",
+               "provider_response_id": "first-response"}
+    monkeypatch.setattr(owner_chat.runtime, "get_event", lambda eid: {
+        "source": "fixture", "source_ref": "ashbelos:owner-console",
+        "facts": {"spec_revision": "r", "review_roles": ["finance"], "owner_review_refs": ["S14"]},
+        "output": {"source_fingerprint": "other" if fault == "source" else "snapshot",
+                   "independent_auditor": {"passed": True},
+                   "ai_specialists": {
+                       "status": "qa_verified_advice_only",
+                       "coverage": {"reviewed_refs": ["S14"], "selected_roles": ["finance"],
+                                    "record_scope": "whole_selected_work_records_contact_redacted", "record_digest": "d"},
+                       "qa": {"passed": fault != "qa", "status": "provider_checked",
+                              "task_id": "qa", "provider_response_id": "qa-response"},
+                       "specialists": {"finance": result},
+                       "deliberation": {"status": "qa_verified_two_pass", "initial": {"finance": initial},
+                                        "revisions": {"finance": result}}}}})
+    with app.app_context():
+        response, status = ok({"message": "reply", "event_ids": ["event"]})
+        response, status = owner_chat._web_evidence(response, status, "fixture",
+            {"snapshot_sha256": "snapshot", "governing_spec": {"revision": "r"}})
+        view = response.get_json()["data"]["evidence"]["runs"][0]["specialists"][0]
+    if fault in {"source", "qa"}:
+        assert "department_result" not in view
+    else:
+        detail = view["department_result"]
+        assert detail["assessment"] == "revised assessment"
+        assert ("initial" in detail) is (fault is None)
+        if fault is None:
+            assert detail["initial"]["assessment"] == "first assessment"
+            assert detail["revision_reason"] == "peer evidence"
+
+
+def test_direct_department_keeps_requested_role_first_and_cross_domain():
+    assert owner_chat._domain_roles("למחלקת כספים: מה כדאי לעשות?", None, []) == ("finance",)
+    roles = owner_chat._domain_roles("למחלקת הנדסה ורכש: מה ההשפעה על הרווח?", None, [])
+    assert roles == ("engineering", "procurement", "finance")

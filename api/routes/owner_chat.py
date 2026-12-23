@@ -489,7 +489,13 @@ def respond(text, state, *, source_ref=SOURCE_REF):
 
 def _domain_roles(message, item, requested):
     """Trusted minimum expertise for critical business domains; model choices supplement it."""
-    preferred = []
+    direct = re.match(r"^למחלקת ([^:\n]+):", message)
+    preferred = list({
+        "מכירות": ("sales",), "כספים": ("finance",),
+        "שיווק ואסטרטגיה": ("marketing", "strategy"),
+        "הנדסה ורכש": ("engineering", "procurement"),
+        "ביצוע": ("operations",), "לשכה וידע": ("pmo", "knowledge"),
+    }.get(direct.group(1), ())) if direct else []
     growth = re.search(r"שיווק|פרסום|מודעות|ממומן|פייסבוק|אינסטגרם|נוכחות ברשת|אתר אינטרנט|אסטרטגי|עוד (?:עבודות|פרויקטים|לקוחות|עסקאות)|להגדיל (?:את )?(?:המכירות|הצבר)|קמפיין|פוסטים?", message)
     if growth:
         preferred.extend(("marketing", "strategy", "finance", "sales"))
@@ -1048,6 +1054,31 @@ def _web_evidence(response, status, source, context):
                     and finding.get("status") == "completed_advice_only"):
                 run["specialists"][-1]["verified_next_action"] = finding.get("next_action", "")
                 advice.append(f"{role}: {finding.get('next_action', '')}")
+                # Department drill-down is restricted to independently verified,
+                # source-bound receipts. Never display model payloads on failure.
+                if assurance and audit.get("passed") is True:
+                    view = run["specialists"][-1]
+                    view["department_result"] = {
+                        "assessment": finding.get("assessment", ""),
+                        "next_action": finding.get("next_action", ""),
+                        "missing": finding.get("missing", []),
+                        "evidence_refs": finding.get("evidence_refs", []),
+                    }
+                    initial = (deliberation.get("initial") or {}).get(role) or {}
+                    revision = (deliberation.get("revisions") or {}).get(role) or {}
+                    if (deliberation.get("status") in {"qa_verified_two_pass", "qa_verified_ceo_synthesis"}
+                            and initial.get("status") == "completed_advice_only"
+                            and initial.get("task_id") and initial.get("provider_response_id")
+                            and initial["task_id"] not in [ai_qa.get("task_id"), *[specialists[r]["task_id"] for r in actual_roles]]
+                            and initial["provider_response_id"] not in [ai_qa.get("provider_response_id"), *provider_ids]
+                            and revision == finding and finding.get("revision_reason")
+                            and set(initial.get("evidence_refs") or []).issubset(source_refs)):
+                        view["department_result"]["initial"] = {
+                            "assessment": initial.get("assessment", ""),
+                            "next_action": initial.get("next_action", ""),
+                            "task_id": initial["task_id"],
+                        }
+                        view["department_result"]["revision_reason"] = finding["revision_reason"]
         evidence["runs"].append(run)
     if evidence["runs"] and all(r["deterministic_qa"] for r in evidence["runs"]):
         evidence["qa_scope"] = "deterministic_event_review"
