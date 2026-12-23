@@ -16,6 +16,8 @@ from services.storage.db import get_session
 from services.storage.models.business_event import BusinessEventModel
 from services.storage.models.base import new_uuid
 from services.storage.models.task import TaskModel
+from services.business_events.department_coordination import (
+    CoordinationFailed, checkpoint_key, coordinate_native)
 
 EVENT_TYPES = {'opportunity.discovered', 'quote.received', 'supplier.updated',
                'customer.updated', 'message.received', 'message.status', 'source.snapshot'}
@@ -175,7 +177,9 @@ def _run_role(role, event, context, trace_id, previous=None):
                      agent_id=agent.agent_id, trace_id=trace_id, started_at=now().isoformat(),
                      input_data={'event_id': event['id'], 'source_ref': event['source_ref'],
                                  'context_fingerprint': context.get('snapshot_sha256'),
-                                 'contract': role_contract(role)},
+                                 'contract': role_contract(role),
+                                 **({'consultations': previous['consultations']}
+                                    if previous and 'consultations' in previous else {})},
                      model_used='native_deterministic', risk_level=1)
     with get_session() as s:
         s.add(task)
@@ -192,6 +196,53 @@ def _run_role(role, event, context, trace_id, previous=None):
     return {**result.output, 'task_id': task.id, 'agent_id': agent.agent_id,
             'started_at': task.started_at, 'ended_at': ended_at,
             'input_ref': event['source_ref'], 'source_timestamp': event['occurred_at']}
+
+
+def _resume_native(event, context, roles, key):
+    # Reuse only a partial native checkpoint for this exact event and complete
+    # source snapshot, after independent readback of every completed task.
+    if not key:
+        return None, {}
+    saved = (event.get('output') or {}).get('coordination_checkpoint') or {}
+    if (saved.get('key') != key or not saved.get('trace_id')
+            or saved.get('mode') != 'native_deterministic'):
+        return None, {}
+    results = saved.get('completed')
+    if not isinstance(results, dict) or not set(results).issubset(roles):
+        return None, {}
+    trace_id = saved['trace_id']
+    with get_session() as s:
+        for role, result in results.items():
+            if not isinstance(result, dict) or not result.get('task_id'):
+                return None, {}
+            task = s.get(TaskModel, result['task_id'])
+            if (task is None or task.trace_id != trace_id
+                    or task.type != 'business_event_department'
+                    or task.action != role or task.status != 'done'
+                    or task.model_used != 'native_deterministic'
+                    or not isinstance(task.output_data, dict)):
+                return None, {}
+            inputs = task.input_data or {}
+            expected = {**task.output_data, 'task_id': task.id,
+                        'agent_id': task.agent_id, 'started_at': task.started_at,
+                        'ended_at': task.completed_at, 'input_ref': event['source_ref'],
+                        'source_timestamp': event['occurred_at']}
+            if (inputs.get('event_id') != event['id']
+                    or inputs.get('source_ref') != event['source_ref']
+                    or inputs.get('context_fingerprint') != context.get('snapshot_sha256')
+                    or expected != result):
+                return None, {}
+    return trace_id, results
+
+
+def _native_workers():
+    # The dev SQLite StaticPool shares one connection. Production parallel
+    # dispatch is opt-in pending PostgreSQL acceptance; only read-only tasks
+    # enter this batch, and the independent auditor always runs afterwards.
+    from services.storage.db import engine
+    return (3 if engine.url.get_backend_name() == 'postgresql'
+            and os.getenv('ASHBEL_NATIVE_PARALLEL_ENABLED', '').lower() == 'true'
+            else 1)
 
 
 def process_event(event_id, context=None, clock=None):
@@ -255,7 +306,15 @@ def process_event(event_id, context=None, clock=None):
                 and event_scope in {'portfolio', 'deal', 'deal_priorities'}
                 and 'review_roles' in event['facts']):
             selected_roles = review_roles(event_scope, event['facts']['review_roles'])
-        departments = {role: _run_role(role, event, context, trace_id) for role in selected_roles}
+        coordination_key = checkpoint_key(event, context, selected_roles)
+        prior_trace, resumed = _resume_native(event, context, selected_roles, coordination_key)
+        if prior_trace:
+            trace_id = prior_trace
+        departments, coordination = coordinate_native(
+            selected_roles, event, context,
+            lambda role, previous: _run_role(role, event, context, trace_id, previous),
+            max_workers=_native_workers(), resumed=resumed)
+
         from services.integrations.business_source import context_plan
         plan = context_plan(context)
         top = plan['priority_items'][0] if plan['priority_items'] else None
@@ -375,6 +434,7 @@ def process_event(event_id, context=None, clock=None):
         output = {'mode': 'native_governance_with_optional_ai_advice',
                   'ai_specialists': ai_specialists,
                   'departments': departments, 'ceo_decision': decision,
+                  'coordination': coordination,
                   'independent_auditor': auditor, 'source_fingerprint': context['snapshot_sha256'],
                   'not_run_roles': [role for role in ROLES if role not in departments and role != 'auditor'],
                   'source_writeback': writeback,
@@ -383,6 +443,17 @@ def process_event(event_id, context=None, clock=None):
         committed = _finish(event_id, token, status=status, trace_id=trace_id, output=output,
                             next_attempt_at=None, last_error_code=None)
         return {'id': event_id, 'status': status if committed else 'lease_lost', 'trace_id': trace_id}
+    except CoordinationFailed as exc:
+        exhausted = event['attempts'] >= MAX_ATTEMPTS
+        status = 'dead_letter' if exhausted else 'retry'
+        partial = {**exc.checkpoint, 'trace_id': trace_id, 'key': coordination_key}
+        committed = _finish(event_id, token, status=status,
+                            last_error_code=exc.error_code,
+                            next_attempt_at=(clock + dt.timedelta(minutes=2 ** event['attempts'])).isoformat(),
+                            output={'coordination_checkpoint': partial,
+                                    'external_execution': False})
+        return {'id': event_id, 'status': status if committed else 'lease_lost',
+                'error_code': exc.error_code}
     except Exception as exc:
         exhausted = event['attempts'] >= MAX_ATTEMPTS
         _finish(event_id, token, status='dead_letter' if exhausted else 'retry',
