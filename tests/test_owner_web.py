@@ -624,3 +624,36 @@ def test_direct_department_keeps_requested_role_first_and_cross_domain():
     assert owner_chat._domain_roles("למחלקת כספים: מה כדאי לעשות?", None, []) == ("finance",)
     roles = owner_chat._domain_roles("למחלקת הנדסה ורכש: מה ההשפעה על הרווח?", None, [])
     assert roles == ("engineering", "procurement", "finance")
+
+
+def test_explicit_full_council_routes_once_without_classifier(app, monkeypatch):
+    from services.business_events.ai_specialists import ROLES
+    review = Mock(return_value={"message": "source-only", "event_id": "event"})
+    classifier = Mock(side_effect=AssertionError("full review must use existing read-only route"))
+    monkeypatch.setattr(owner_chat, "_review", review)
+    monkeypatch.setattr(owner_chat, "_model_answer", classifier)
+    with app.app_context():
+        response, status = owner_chat._respond_context("סקירת הנהלה מלאה", {}, "fixture", {},
+                                                        "ashbelos:owner-console")
+    assert status == 200 and response.get_json()["data"]["message"] == "source-only"
+    assert review.call_count == 1 and tuple(review.call_args.kwargs["roles"]) == ROLES
+    classifier.assert_not_called()
+
+
+def test_full_council_partial_results_are_not_claimed_complete(app, monkeypatch):
+    from services.business_events.ai_specialists import ROLES
+    monkeypatch.setattr(owner_chat.runtime, "get_event", lambda eid: {
+        "source": "fixture", "source_ref": "ashbelos:owner-console",
+        "facts": {"review_scope": "portfolio", "owner_question": "סקירת הנהלה מלאה",
+                  "review_roles": list(ROLES), "spec_revision": "r"},
+        "output": {"source_fingerprint": "snapshot", "independent_auditor": {"passed": True},
+                   "ai_specialists": {"status": "blocked", "reason": "full_council_gate_or_role_coverage_unverified",
+                                      "specialists": {}}}})
+    with app.app_context():
+        response, status = ok({"message": "source-only", "event_ids": ["event"]})
+        response, status = owner_chat._web_evidence(response, status, "fixture",
+            {"snapshot_sha256": "snapshot", "governing_spec": {"revision": "r"}})
+        data = response.get_json()["data"]
+    assert "סקירת מומחים מלאה לא אומתה" in data["message"]
+    coverage = data["evidence"]["runs"][0]["council_coverage"]
+    assert coverage["requested"] == list(ROLES) and not coverage["verified"] and not coverage["portfolio_complete"]

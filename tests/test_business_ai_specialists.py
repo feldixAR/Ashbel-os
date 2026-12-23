@@ -118,7 +118,7 @@ def test_model_task_trace_is_persisted_only_after_valid_response(monkeypatch):
 
 
 @pytest.mark.parametrize("failure", [None, "first", "revision", "qa", "unresolved", "wrong_reply", "no_questions", "ceo",
-                                     "synthesis", "synthesis_bad", "synthesis_qa", "expanded", "expanded_unresolved", "expanded_synthesis"])
+                                     "synthesis", "synthesis_bad", "synthesis_qa", "expanded", "expanded_unresolved", "expanded_synthesis", "full", "full_paused"])
 def test_owner_council_two_pass_offline_provider_and_persisted_receipts(monkeypatch, failure):
     from types import SimpleNamespace
     from contextlib import contextmanager
@@ -137,11 +137,17 @@ def test_owner_council_two_pass_offline_provider_and_persisted_receipts(monkeypa
         "ASHBEL_OPENAI_QA_MODEL": "fixture-qa",
     }.items():
         monkeypatch.setenv(key, value)
+    full = failure in {"full", "full_paused"}
+    paused = failure == "full_paused"
     expanded = failure in {"expanded", "expanded_unresolved", "expanded_synthesis"}
-    if expanded:
+    if full:
+        failure = "synthesis"
+    elif expanded:
         failure = {"expanded": None, "expanded_unresolved": "unresolved", "expanded_synthesis": "synthesis"}[failure]
-    roles = ["sales", "finance", "engineering", "operations"] if expanded else ["sales", "finance"]
-    monkeypatch.setenv("ASHBEL_OWNER_EXPANDED_COUNCIL_ENABLED", "true" if expanded else "false")
+    roles = ([r for r in ai.ROLES if not paused or r != "marketing"] if full else
+             ["sales", "finance", "engineering", "operations"] if expanded else ["sales", "finance"])
+    monkeypatch.setenv("ASHBEL_OWNER_EXPANDED_COUNCIL_ENABLED", "true" if expanded or full else "false")
+    monkeypatch.setenv("ASHBEL_OWNER_FULL_COUNCIL_ENABLED", "true" if full else "false")
     use_synthesis = failure in {"synthesis", "synthesis_bad", "synthesis_qa"}
     monkeypatch.setenv("ASHBEL_OWNER_CEO_SYNTHESIS_ENABLED", "true" if use_synthesis else "false")
     e = event()
@@ -150,6 +156,12 @@ def test_owner_council_two_pass_offline_provider_and_persisted_receipts(monkeypa
     if expanded:
         e["facts"]["review_roles"] = roles
     ctx = context()
+    if full:
+        e["facts"].update(owner_question="סקירת הנהלה מלאה", review_roles=list(ai.ROLES),
+                          work_item_subject=None, spec_revision="rev-synthetic", snapshot_sha256="synthetic-fingerprint")
+        ctx.update(source_freshness="verified_same_version", marketing_paused=paused,
+                   decisions=[], capacity_state="unknown")
+        ctx["actions"][0]["kind"] = "supplier"
     if failure == "ceo":
         import hashlib
         ctx["owner_ceo_draft"] = "draft"
@@ -221,7 +233,7 @@ def test_owner_council_two_pass_offline_provider_and_persisted_receipts(monkeypa
         return real_invoke(*args, **kwargs, client_factory=factory)
     monkeypatch.setattr(adapter, "invoke", injected)
     trace = str(uuid4())
-    result = ai.run_for_owner_review(e, ctx, roles, trace)
+    result = ai.run_for_owner_review(e, ctx, list(ai.ROLES) if full else roles, trace)
     receipt = result["deliberation"]
     assert result["external_execution"] is False
     assert receipt["status"] == {None: "qa_verified_two_pass", "first": "blocked_first_pass",
@@ -231,9 +243,14 @@ def test_owner_council_two_pass_offline_provider_and_persisted_receipts(monkeypa
                                  "synthesis": "qa_verified_ceo_synthesis", "synthesis_bad": "blocked_ceo_synthesis",
                                  "synthesis_qa": "ceo_reconciliation_required"}[failure]
     assert result["status"] == ("qa_verified_advice_only" if failure in (None, "no_questions", "synthesis") else "unverified")
-    assert len(observed) == (9 + int(use_synthesis) if expanded else {None: 5, "first": 2, "revision": 4, "qa": 5,
+    assert len(observed) == (2 * len(roles) + 2 if full else 9 + int(use_synthesis) if expanded else {None: 5, "first": 2, "revision": 4, "qa": 5,
                              "unresolved": 5, "wrong_reply": 4, "no_questions": 5, "ceo": 5,
                              "synthesis": 6, "synthesis_bad": 5, "synthesis_qa": 6}[failure])
+    if full:
+        assert result["coverage"]["requested_roles"] == list(ai.ROLES)
+        assert result["coverage"]["selected_roles"] == roles
+        assert result["coverage"]["blocked_roles"] == ({"marketing": "marketing_paused"} if paused else {})
+        assert result["coverage"]["portfolio_complete"] is False
     with get_session() as session:
         tasks = session.query(TaskModel).filter_by(trace_id=trace).all()
         assert len(tasks) == len(observed)
@@ -284,3 +301,27 @@ def test_expanded_council_role_selection_stays_inside_owner_gate(monkeypatch, va
     assert len(selected) == (4 if variant == "enabled" else 2)
     if variant == "enabled":
         assert selected == roles[:4]
+
+
+def test_full_council_is_explicit_gated_and_blocks_incomplete_coverage(monkeypatch):
+    e, ctx = event(), context()
+    e["source_ref"] = "ashbelos:owner-console"
+    e["facts"].update(review_scope="portfolio", owner_question="סקירת הנהלה מלאה", review_roles=list(ai.ROLES),
+                      spec_revision="rev-synthetic", snapshot_sha256="synthetic-fingerprint")
+    ctx["source_freshness"] = "verified_same_version"
+    for flag in ("ASHBEL_OWNER_DELIBERATION_ENABLED", "ASHBEL_OWNER_EXPANDED_COUNCIL_ENABLED",
+                 "ASHBEL_OWNER_CEO_SYNTHESIS_ENABLED", "ASHBEL_AI_SPECIALISTS_ENABLED"):
+        monkeypatch.setenv(flag, "true")
+    monkeypatch.delenv("ASHBEL_OWNER_FULL_COUNCIL_ENABLED", raising=False)
+    assert ai.select_model_roles(e, ctx, ai.ROLES) == []
+    task = Mock(side_effect=AssertionError("full council must not invoke without gate"))
+    monkeypatch.setattr(ai, "_traced", task)
+    assert ai.run_for_owner_review(e, ctx, ai.ROLES, "trace")["status"] == "blocked"
+    task.assert_not_called()
+    monkeypatch.setenv("ASHBEL_OWNER_FULL_COUNCIL_ENABLED", "true")
+    assert ai.select_model_roles(e, ctx, ["sales", "finance"]) == []
+    assert ai.select_model_roles(e, ctx, ai.ROLES) == list(ai.ROLES)
+    assert ai.full_council_question("אל תעשה סקירת הנהלה מלאה") is False
+    assert ai.full_council_question("סקירת הנהלה מלאה ואז שלח הודעה") is False
+    ctx["source_freshness"] = "not_verified"
+    assert ai.select_model_roles(e, ctx, ai.ROLES) == []

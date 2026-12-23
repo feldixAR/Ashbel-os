@@ -192,6 +192,18 @@ def _payload(event, context):
             and "decisions" in context and "capacity_state" in context):
         from services.integrations.business_source import context_plan
         items = context_plan(context, limit=3)["priority_items"] or items
+    if full_council_requested(event):
+        # Reserve one bounded source slot for actual supplier evidence; a
+        # broad review must not silently drop procurement because sales leads
+        # occupy all three priority slots. Never include lead-only references
+        # that cannot be resolved to the full existing work records.
+        work_refs = {r.get("evidence", {}).get("range") for r in work}
+        items = [r for r in items if r.get("evidence", {}).get("range") in work_refs]
+        supplier = next((r for r in work if r.get("kind") == "supplier"
+                         and r.get("disposition") != "completed"
+                         and r.get("evidence", {}).get("range")), None)
+        if supplier and supplier not in items:
+            items = items[:2] + [supplier]
     declared = (event.get("facts") or {}).get("owner_review_refs")
     if event.get("source_ref") == "ashbelos:owner-console" and declared:
         by_ref = {row.get("evidence", {}).get("range"): row for row in work}
@@ -541,9 +553,42 @@ def _traced_qa(event, trace_id, source, accepted, *, deadline=None):
     return qa
 
 
+def full_council_question(message):
+    """Explicit read-only management review; normal questions stay bounded."""
+    return isinstance(message, str) and bool(re.fullmatch(
+        r"(?:בצע |תעשה |תן לי |הצג )?(?:סקירת הנהלה מלאה|סקירה של כל המחלקות|סקירת כל המחלקות)[.!? ]*",
+        message.strip()))
+
+
+def full_council_requested(event):
+    facts = event.get("facts") or {}
+    return (event.get("source_ref") == "ashbelos:owner-console"
+            and event.get("source") != "scheduled_management"
+            and not facts.get("project_request_id")
+            and facts.get("review_scope") == "portfolio"
+            and full_council_question(facts.get("owner_question")))
+
+
+def full_council_enabled(context):
+    return ((context.get("governing_spec") or {}).get("health") == "read_ok"
+            and bool((context.get("governing_spec") or {}).get("revision") and context.get("snapshot_sha256"))
+            and context.get("source_freshness") == "verified_same_version"
+            and all(os.getenv(name, "").lower() == "true" for name in (
+                "ASHBEL_OWNER_DELIBERATION_ENABLED", "ASHBEL_OWNER_EXPANDED_COUNCIL_ENABLED",
+                "ASHBEL_OWNER_FULL_COUNCIL_ENABLED", "ASHBEL_OWNER_CEO_SYNTHESIS_ENABLED")))
+
+
 def select_model_roles(event, context, roles):
     """Spend the same bounded budget on the relevant expertise, not registry order."""
     eligible = [r for r in ROLES if r in roles]
+    if full_council_requested(event):
+        # All ten existing model contracts are accounted for. The marketing
+        # hold is not permission to run a marketing specialist.
+        if (not full_council_enabled(context) or set(eligible) != set(ROLES)
+                or (event.get("facts") or {}).get("spec_revision") != (context.get("governing_spec") or {}).get("revision")
+                or (event.get("facts") or {}).get("snapshot_sha256") != context.get("snapshot_sha256")):
+            return []
+        return [r for r in eligible if r != "marketing" or not context.get("marketing_paused")]
     facts = event.get("facts") or {}
     requested = facts.get("review_roles") or []
     scope = facts.get("review_scope")
@@ -627,17 +672,23 @@ def run_for_owner_review(event, context, roles, trace_id):
     if ((scheduled or os.getenv("ASHBEL_LIVE_SPEC_REQUIRED", "false").lower() == "true")
             and (context.get("governing_spec") or {}).get("health") != "read_ok"):
         return {"status": "blocked", "reason": "governing_spec_unavailable", "specialists": {}}
+    full = full_council_requested(event)
     selected = select_model_roles(event, context, roles)
+    if full and not selected:
+        return {"status": "blocked", "reason": "full_council_gate_or_role_coverage_unverified",
+                "specialists": {}, "coverage": {"requested_roles": list(ROLES),
+                    "selected_roles": [], "portfolio_complete": False}}
     source = _payload(event, context)
     if not selected or not source["allowed_refs"]:
-        return {"status": "not_applicable", "specialists": {}}
+        return ({"status": "blocked", "reason": "full_council_source_refs_missing", "specialists": {}}
+                if full else {"status": "not_applicable", "specialists": {}})
 
     qa_source = source
     draft = context.get("owner_ceo_draft")
     draft_digest = (event.get("facts") or {}).get("ceo_draft_sha256")
     coverage = {}
-    if event.get("source_ref") == "ashbelos:owner-console" and draft_digest:
-        if not isinstance(draft, str) or hashlib.sha256(draft.encode()).hexdigest() != draft_digest or len(draft) > 2100:
+    if event.get("source_ref") == "ashbelos:owner-console" and (draft_digest or full):
+        if draft_digest and (not isinstance(draft, str) or hashlib.sha256(draft.encode()).hexdigest() != draft_digest or len(draft) > 2100):
             return {"status": "blocked", "reason": "draft_digest_mismatch", "specialists": {}}
         by_ref = {row.get("evidence", {}).get("range"): row for row in context.get("actions", [])}
         records = []
@@ -663,13 +714,16 @@ def run_for_owner_review(event, context, roles, trace_id):
                     "record_scope": "whole_selected_work_records_contact_redacted",
                     "record_digest": hashlib.sha256(payload.encode()).hexdigest(),
                     "portfolio_complete": False}
+        if full:
+            coverage.update(requested_roles=list(ROLES), role_scope="full_existing_contracts",
+                            blocked_roles={"marketing": "marketing_paused"} if context.get("marketing_paused") else {})
         qa_source = {**source, "ceo_draft": draft, "ceo_draft_sha256": draft_digest,
                      "selected_live_records": records, "verified_tool_receipts": receipts,
                      "coverage": coverage}
     # Owner-console portfolio only; retain scheduled and ordinary review budgets.
     # This gate neither grants provider access nor enables paid inference.
     deliberation = (event.get("source_ref") == "ashbelos:owner-console"
-                    and not scheduled and not request_id and 2 <= len(selected) <= OWNER_EXPANDED_ROLE_LIMIT
+                    and not scheduled and not request_id and 2 <= len(selected) <= (len(ROLES) if full else OWNER_EXPANDED_ROLE_LIMIT)
                     and (event.get("facts") or {}).get("review_scope") == "portfolio"
                     and os.getenv("ASHBEL_OWNER_DELIBERATION_ENABLED", "").lower() == "true")
 

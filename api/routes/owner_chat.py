@@ -639,6 +639,15 @@ def _source_kpi_reply(message, context):
 def _respond_context(message, state, source, context, source_ref):
     transport = {} if source_ref == SOURCE_REF else {"source_ref": source_ref}
     if source_ref == "ashbelos:owner-console":
+        from services.business_events.ai_specialists import full_council_question, ROLES as COUNCIL_ROLES
+        if full_council_question(message):
+            # Read-only review on the existing source/queue, no classifier
+            # action or additional scheduler. The runtime gates model access.
+            data = _review(source, context, scope="portfolio", roles=COUNCIL_ROLES,
+                           question=message, source_ref=source_ref)
+            if not data:
+                return _error("סקירת ההנהלה טרם אומתה.", 503)
+            return _receipt(data, data["message"])
         kpi = _source_kpi_reply(message, context)
         if kpi is not None:
             return kpi
@@ -990,7 +999,11 @@ def _web_evidence(response, status, source, context):
         declared_refs = facts.get("owner_review_refs") or []
         # An expanded council must cover every explicitly requested role in its
         # bounded batch; never present a partial batch as verified coverage.
-        required_roles = (facts.get("review_roles") or [])[:4 if len(selected_roles) > 2 else 2]
+        from services.business_events.ai_specialists import full_council_requested, ROLES as COUNCIL_ROLES
+        full = full_council_requested(event)
+        blocked = coverage.get("blocked_roles") or {}
+        required_roles = ([r for r in COUNCIL_ROLES if r not in blocked] if full
+                          else (facts.get("review_roles") or [])[:4 if len(selected_roles) > 2 else 2])
         assurance = (bool(source_refs and coverage.get("record_digest") and selected_roles)
                      and coverage.get("record_scope") == "whole_selected_work_records_contact_redacted"
                      and set(declared_refs).issubset(source_refs)
@@ -1003,12 +1016,18 @@ def _web_evidence(response, status, source, context):
                      and ai_qa.get("provider_response_id") not in provider_ids
                      and out.get("source_fingerprint") == context.get("snapshot_sha256")
                      and facts.get("spec_revision") == context["governing_spec"]["revision"])
+        if full:
+            assurance = (assurance and coverage.get("role_scope") == "full_existing_contracts"
+                         and set(coverage.get("requested_roles") or []) == set(COUNCIL_ROLES)
+                         and blocked == ({"marketing": "marketing_paused"} if context.get("marketing_paused") else {})
+                         and set(selected_roles) == set(required_roles)
+                         and ai.get("status") == "qa_verified_advice_only" and audit.get("passed") is True)
         run = {"event_id": eid, "trace_id": event.get("trace_id"),
                "status": event.get("status"),
                "deterministic_roles": sorted(out.get("departments", {})),
                "deterministic_qa": audit.get("passed") is True,
                "model_status": ai.get("status", "not_run"),
-               "model_qa": ai_qa.get("passed") is True and (not facts.get("ceo_draft_sha256") or assurance),
+               "model_qa": ai_qa.get("passed") is True and (not (facts.get("ceo_draft_sha256") or full) or assurance),
                "qa_task_id": ai_qa.get("task_id"),
                "qa_provider_response_id": ai_qa.get("provider_response_id"),
                "qa_model": ai_qa.get("model"),
@@ -1021,6 +1040,18 @@ def _web_evidence(response, status, source, context):
                "ceo_draft_reason": ai_qa.get("ceo_reason"),
                "source_and_role_assurance": assurance, "coverage": coverage,
                "specialists": []}
+        if full:
+            run["council_coverage"] = {
+                "requested": list(COUNCIL_ROLES), "selected": selected_roles,
+                "blocked": blocked, "verified": actual_roles if assurance and ai_qa.get("passed") is True else [],
+                "status": "reviewed_selected_records_only" if assurance and ai_qa.get("passed") is True else "not_verified",
+                "portfolio_complete": False}
+            if run["council_coverage"]["status"] == "not_verified":
+                data["message"] += "\n\nסקירת מומחים מלאה לא אומתה; אין להציג כיסוי מלא."
+            else:
+                data["message"] += ("\n\nנבדקו " + str(len(actual_roles)) + " מתוך " + str(len(COUNCIL_ROLES)) +
+                                    " תחומי המומחיות הקיימים, על הרשומות שנבחרו בלבד." +
+                                    (" שיווק מושהה ולא הופעל." if blocked else ""))
         deliberation = ai.get("deliberation") or {}
         proposal = deliberation.get("ceo_synthesis") or {}
         proposal_message = proposal.get("message")
