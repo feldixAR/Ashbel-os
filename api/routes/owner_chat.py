@@ -818,6 +818,12 @@ def _execute_plan(plan, source, context, items, item, state, message, *, source_
                                      scenario=plan.get("scenario"))
         if analysis["status"] != "reference_only":
             details = ", ".join(str(part.get("line")) for part in analysis.get("missing", []))
+            if analysis.get("reason") == "owner_opening_coverage_unverified":
+                return _receipt({"intent": "business_pricing", "pricing_status": "blocked",
+                                 "pricing_reason": analysis["reason"]},
+                                "לא אומתה התאמה בין כל הפתחים המפורשים לחילוץ המפרט. "
+                                "יש לברר את הסדרה, המידות והכמות לכל פתח לפני חישוב סכום. "
+                                "לא חושב מחיר חלקי כמחיר כולל.")
             return _receipt({"intent": "business_pricing", "pricing_status": "blocked",
                              "pricing_reason": analysis.get("reason")},
                             "אי אפשר לתמחר את כל הפתחים על סמך המחירון הנוכחי. "
@@ -845,7 +851,9 @@ def _execute_plan(plan, source, context, items, item, state, message, *, source_
         text += "\nלא ניתן לשלוח הצעה מחייבת.\nמקור: " + analysis["source"]
         return _receipt({"intent": "business_pricing", "pricing_status": "reference_only",
                          "scenario_status": (analysis.get("scenario") or {}).get("status"),
-                         "source_url": analysis["source"]}, text)
+                         "source_url": analysis["source"],
+                         "pricing_source_version": analysis["pricing_source_version"],
+                         "opening_evidence_scope": analysis["opening_evidence_scope"]}, text)
     if route == "external_action":
         return _error("כדי לפנות או להתחייב צריך אישור לפעולה המדויקת. אפשר להכין טיוטה כאן.", 403)
     if route == "call_brief":

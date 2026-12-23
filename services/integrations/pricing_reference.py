@@ -7,6 +7,8 @@ costs must remain explicitly unknown. Never update the workbook here.
 """
 
 import json
+import hashlib
+from collections import Counter
 import logging
 import os
 import re
@@ -191,6 +193,78 @@ def evaluate_owner_scenario(message, reference_manufacturing, scenario):
     }
 
 
+# Evidence validation, not an intent router: an extracted opening must
+# correspond to one explicit, unambiguous owner clause. Never reuse a
+# quantity or package from another opening or silently omit a measured item.
+_DIMENSION_PAIR = re.compile(
+    r"(?<![\d.,+\-])(\d{2,5})\s*(?:×|x|X|\*|על|ב|/|-)\s*"
+    r"(\d{2,5})(?!\d|[.,]\d)"
+)
+_PACKAGE = re.compile(r"(?<!\w)(?:" + "|".join(
+    re.escape(p) for p in sorted(EXPECTED_PACKAGES, key=len, reverse=True)
+) + r")(?!\w)")
+_QUANTITY = re.compile(r"(?<!\d)(\d+)\s*(?:יחידות|חלונות|פתחים)(?!\w)|"
+                       r"כמות\s*[:=]?\s*(\d+)(?!\d)")
+_QTY_SUFFIX = re.compile(r"^\s*(?:×|x|X|\*)\s*(\d+)(?!\d|[.,]\d)")
+_CLAUSE_SPLIT = re.compile(r"[;\n]+|,(?!\d)|\.(?!\d)|\s+(?:וגם|ועוד)\s+")
+
+
+def _owner_opening_evidence(message):
+    records = []
+    # The owner's explicit VAT scenario may follow the specification; its
+    # amounts are not openings. Still check all dimensioned clauses so an
+    # extra opening appended after the economics cannot disappear.
+    for clause in _CLAUSE_SPLIT.split(message):
+        pairs = list(_DIMENSION_PAIR.finditer(clause))
+        normalized = " ".join(clause.split())
+        if not pairs:
+            if _PACKAGE.search(normalized) or re.match(
+                    r'^\s*(?:עוד\s+)?(?:חלון|דלת|ויטרינה|פתח|ממ[״"]ד)(?!\w)', clause):
+                return None
+            continue
+        packages = list(_PACKAGE.finditer(normalized))
+        if len(pairs) != 1 or len(packages) != 1:
+            return None
+        if re.search(r"(?<!\w)(?:לא|או|במקום|אינה|אינו|בערך)(?!\w)", clause):
+            return None
+        pair = pairs[0]
+        package = packages[0].group()
+        width, height = map(int, pair.groups())
+        suffix = clause[pair.end():]
+        # A range, a decimal or a partial dimension must never become a
+        # smaller exact number. The explicitly matched pair is whole.
+        if re.match(r"\s*(?:[-–—/]|[.,]\d)", suffix):
+            return None
+        if re.search(r"\d[.,]\d+\s*(?:×|x|X|\*)", clause):
+            return None
+        if re.search(r"(?:[-+]|\d[.,])\d+\s*(?:יחידות|חלונות|פתחים)(?!\w)|"
+                     r"כמות\s*[:=]?\s*(?:[-+]|\d+[.,]\d)", clause):
+            return None
+        explicit = [int(m.group(1) or m.group(2)) for m in _QUANTITY.finditer(clause)]
+        multiplied = _QTY_SUFFIX.match(suffix)
+        if multiplied:
+            explicit.append(int(multiplied.group(1)))
+        elif re.match(r"\s*(?:×|x|X|\*)", suffix):
+            return None
+        if len(explicit) > 1 or any(not 1 <= q <= 30 for q in explicit):
+            return None
+        if re.search(r"(?<!\w)(?:שני|שתי|שלושה|שלוש|ארבעה|ארבע|כמה|מספר)\s+(?:חלונות|פתחים|יחידות)", clause):
+            return None
+        records.append((package, width, height, explicit[0] if explicit else 1))
+    return Counter(records) if records else None
+
+
+def _extracted_opening_evidence(openings):
+    records = []
+    for raw in openings:
+        if not isinstance(raw, dict):
+            return None
+        records.append((str(raw.get("package") or "").strip(),
+                        _num(raw.get("width_mm")), _num(raw.get("height_mm")),
+                        _num(raw.get("quantity", 1))))
+    return Counter(records)
+
+
 def evaluate_openings(message, openings, *, rows=None, scenario=None):
     """Exact supported source-row lookup, without arbitrary cost extrapolation.
 
@@ -202,6 +276,9 @@ def evaluate_openings(message, openings, *, rows=None, scenario=None):
         return _error("missing_or_ambiguous_specification")
     if len(message) > 1800:
         return _error("specification_too_long")
+    owner_evidence = _owner_opening_evidence(message)
+    if owner_evidence is None or owner_evidence != _extracted_opening_evidence(openings):
+        return _error("owner_opening_coverage_unverified")
     if rows is None:
         try:
             rows = _load_rows()
@@ -224,30 +301,6 @@ def evaluate_openings(message, openings, *, rows=None, scenario=None):
                 or quantity is None or not 200 <= width <= 9000
                 or not 200 <= height <= 9000 or not 1 <= quantity <= 30):
             missing.append({"line": index, "reason": "package_or_dimensions_unverified"})
-            continue
-        # The model must not infer a more expensive/cheaper product variant.
-        # Require its material features in the owner's actual message.
-        required_features = {
-            "7000 מונובלוק בידודית": ("מונובלוק", "בידודית"),
-            "4500 קיפ בידודית חלבית": ("קיפ", "בידודית", "חלבי"),
-            "7000 ללא תריס": ("ללא תריס",),
-            "7000 מונובלוק טריפלקס": ("מונובלוק", "טריפלקס"),
-            "7000 מונובלוק קבוע תחתון": ("מונובלוק", "קבוע תחתון"),
-        }
-        if not all(feature in message for feature in required_features[package]):
-            missing.append({"line": index, "reason": "package_features_not_in_owner_message"})
-            continue
-        if quantity > 1 and not re.search(
-                r"(?:×|x|\*)\s*" + str(quantity) + r"(?=\D|$)|"
-                + str(quantity) + r"\s*(?:יחידות|חלונות|פתחים)",
-                message):
-            missing.append({"line": index, "reason": "quantity_not_in_owner_message"})
-            continue
-        # Both dimensions must have been given as one pair by the owner.
-        dimensions = re.compile(r"(?<!\d)" + str(width) + r"\s*(?:×|x|X|\*|על|ב|/|-)\s*"
-                                + str(height) + r"(?!\d)")
-        if not dimensions.search(message) or not str(package.split()[0]) in message:
-            missing.append({"line": index, "reason": "dimensions_not_in_owner_message"})
             continue
         prices = {}
         for row in rows[1:]:
@@ -277,10 +330,13 @@ def evaluate_openings(message, openings, *, rows=None, scenario=None):
                 "source": WORKBOOK_URL}
 
     reference_total = sum(item["reference_subtotal_ils_ex_vat"] for item in matched)
+    source_version = hashlib.sha256(json.dumps(rows, ensure_ascii=False, separators=(",", ":")).encode()).hexdigest()
     return {
         "status": "reference_only",
         "openings": matched,
         "reference_manufacturing_ils_ex_vat": reference_total,
+        "pricing_source_version": source_version,
+        "opening_evidence_scope": "explicit_dimensioned_owner_clauses_only",
         "scenario": evaluate_owner_scenario(message, reference_total, scenario) if scenario is not None else None,
         "total_cost_ils": None, "selling_price_ils": None, "profit_ils": None,
         "missing": ["התקנה מאומתת", "הובלה ומדידות", "יתר עלויות ורזרבה",
