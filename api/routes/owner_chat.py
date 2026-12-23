@@ -964,6 +964,7 @@ def _web_evidence(response, status, source, context):
     ids = list(dict.fromkeys([*(data.get("event_ids") or []),
                               *([data["event_id"]] if data.get("event_id") else [])]))
     advice = []
+    council_replacements = {}
     for eid in ids:
         event = runtime.get_event(eid) or {}
         if event.get("source") != source or event.get("source_ref") != "ashbelos:owner-console":
@@ -1012,6 +1013,26 @@ def _web_evidence(response, status, source, context):
                "ceo_draft_reason": ai_qa.get("ceo_reason"),
                "source_and_role_assurance": assurance, "coverage": coverage,
                "specialists": []}
+        deliberation = ai.get("deliberation") or {}
+        proposal = deliberation.get("ceo_synthesis") or {}
+        proposal_message = proposal.get("message")
+        # Bind the replacement to the current event, original draft, source,
+        # specialist receipts, independent CEO invocation and separate QA.
+        if (assurance and audit.get("passed") is True and ai.get("status") == "qa_verified_advice_only"
+                and deliberation.get("status") == "qa_verified_ceo_synthesis"
+                and proposal.get("status") == "completed_proposal_only"
+                and ai_qa.get("passed") is True and ai_qa.get("ceo_passed") is True
+                and isinstance(proposal_message, str) and proposal_message
+                and proposal.get("proposal_sha256") == ai_qa.get("ceo_draft_sha256")
+                    == hashlib.sha256(proposal_message.encode()).hexdigest()
+                and proposal.get("task_id") and proposal.get("provider_response_id")
+                and proposal["task_id"] not in [ai_qa.get("task_id"), *[specialists[r]["task_id"] for r in actual_roles]]
+                and proposal["provider_response_id"] not in [ai_qa.get("provider_response_id"), *provider_ids]
+                and proposal.get("revision_task_ids") == {r: specialists[r]["task_id"] for r in actual_roles}
+                and facts.get("ceo_draft_sha256")):
+            council_replacements[eid] = (facts["ceo_draft_sha256"], proposal_message)
+            run["ceo_synthesis_task_id"] = proposal["task_id"]
+            run["ceo_synthesis_provider_response_id"] = proposal["provider_response_id"]
         for role, finding in (ai.get("specialists") or {}).items():
             run["specialists"].append({"role": role, "status": finding.get("status"),
                                        "task_id": finding.get("task_id"),
@@ -1036,6 +1057,10 @@ def _web_evidence(response, status, source, context):
     if generated_reply:
         digest = hashlib.sha256(data["message"].encode()).hexdigest()
         draft_event_id = data.pop("draft_review_event_id", None)
+        replacement = council_replacements.get(draft_event_id)
+        if replacement and replacement[0] == digest and not data.get("verified_tool_receipts"):
+            data["message"] = replacement[1]
+            digest = hashlib.sha256(data["message"].encode()).hexdigest()
         draft_verified = any(r["event_id"] == draft_event_id and r["deterministic_qa"] and r["model_qa"]
                              and r["model_status"] == "qa_verified_advice_only"
                              and r["source_and_role_assurance"]

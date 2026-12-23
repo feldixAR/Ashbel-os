@@ -428,6 +428,18 @@ def process_event(event_id, context=None, clock=None):
                 'open_questions': deliberation.get('open_questions', []),
                 'new_ceo_model_decision': False,
             }
+            proposal = deliberation.get('ceo_synthesis') or {}
+            independent = ai_specialists.get('qa') or {}
+            if (ai_specialists.get('status') == 'qa_verified_advice_only'
+                    and deliberation.get('status') == 'qa_verified_ceo_synthesis'
+                    and proposal.get('status') == 'completed_proposal_only'
+                    and proposal.get('provider_response_id') and independent.get('provider_response_id')
+                    and independent.get('passed') is True and independent.get('ceo_passed') is True
+                    and proposal.get('proposal_sha256') == independent.get('ceo_draft_sha256')):
+                decision['department_deliberation']['new_ceo_model_decision'] = True
+                decision['department_deliberation']['verified_internal_proposal'] = proposal
+                if decision.get('review_message'):
+                    decision['review_message'] += "\n\nהמלצת מנכ״ל לאחר דיון ובקרה (פנימית בלבד):\n" + proposal['message']
         if (ai_specialists.get('status') == 'qa_verified_advice_only'
                 and decision.get('review_message')):
             advice = [

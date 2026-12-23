@@ -117,7 +117,8 @@ def test_model_task_trace_is_persisted_only_after_valid_response(monkeypatch):
         assert task.output_data["external_execution"] is False
 
 
-@pytest.mark.parametrize("failure", [None, "first", "revision", "qa", "unresolved", "wrong_reply", "no_questions", "ceo"])
+@pytest.mark.parametrize("failure", [None, "first", "revision", "qa", "unresolved", "wrong_reply", "no_questions", "ceo",
+                                     "synthesis", "synthesis_bad", "synthesis_qa"])
 def test_owner_council_two_pass_offline_provider_and_persisted_receipts(monkeypatch, failure):
     from types import SimpleNamespace
     from contextlib import contextmanager
@@ -136,6 +137,8 @@ def test_owner_council_two_pass_offline_provider_and_persisted_receipts(monkeypa
         "ASHBEL_OPENAI_QA_MODEL": "fixture-qa",
     }.items():
         monkeypatch.setenv(key, value)
+    use_synthesis = failure in {"synthesis", "synthesis_bad", "synthesis_qa"}
+    monkeypatch.setenv("ASHBEL_OWNER_CEO_SYNTHESIS_ENABLED", "true" if use_synthesis else "false")
     e = event()
     e["source_ref"] = "ashbelos:owner-console"
     e["facts"]["review_scope"] = "portfolio"
@@ -152,8 +155,9 @@ def test_owner_council_two_pass_offline_provider_and_persisted_receipts(monkeypa
         schema = kwargs["text"]["format"]["schema"]
         is_qa = kwargs["model"] == "fixture-qa"
         revision = "revision_reason" in schema["required"]
+        synthesis = "owner_role" in schema["required"]
         role = "finance" if "specialist for finance." in kwargs["instructions"] else "sales"
-        observed.append(("qa" if is_qa else "revision" if revision else "first", role))
+        observed.append(("qa" if is_qa else "ceo" if synthesis else "revision" if revision else "first", role))
         if is_qa:
             exchange = source["source"]["deliberation"]
             assert set(exchange["recommendations"]) == {"sales", "finance"}
@@ -166,6 +170,16 @@ def test_owner_council_two_pass_offline_provider_and_persisted_receipts(monkeypa
             if failure == "ceo":
                 assert "ceo_passed" in schema["required"]
                 data.update(ceo_passed=False, ceo_reason="draft needs reconciliation")
+            if use_synthesis:
+                assert "ceo_passed" in schema["required"]
+                assert "CEO proposal" in source["source"]["ceo_draft"]
+                data.update(ceo_passed=failure != "synthesis_qa", ceo_reason="fixture synthesis review")
+        elif synthesis:
+            assert set(source["revisions"]) == {"sales", "finance"}
+            assert all(v["revision_reason"] for v in source["revisions"].values())
+            data = {"assessment": "CEO proposal", "next_action": "internal review", "missing": [],
+                    "evidence_index": 1, "owner_role": "unknown" if failure == "synthesis_bad" else "sales",
+                    "followup": "internal next review"}
         else:
             if revision:
                 assert set(source["deliberation"]["prior_task_ids"]) == {"sales", "finance"}
@@ -206,10 +220,13 @@ def test_owner_council_two_pass_offline_provider_and_persisted_receipts(monkeypa
     assert receipt["status"] == {None: "qa_verified_two_pass", "first": "blocked_first_pass",
                                  "revision": "blocked_revision", "qa": "qa_rejected",
                                  "unresolved": "unresolved_peer_questions", "wrong_reply": "blocked_revision",
-                                 "no_questions": "qa_verified_two_pass", "ceo": "ceo_reconciliation_required"}[failure]
-    assert result["status"] == ("qa_verified_advice_only" if failure in (None, "no_questions") else "unverified")
+                                 "no_questions": "qa_verified_two_pass", "ceo": "ceo_reconciliation_required",
+                                 "synthesis": "qa_verified_ceo_synthesis", "synthesis_bad": "blocked_ceo_synthesis",
+                                 "synthesis_qa": "ceo_reconciliation_required"}[failure]
+    assert result["status"] == ("qa_verified_advice_only" if failure in (None, "no_questions", "synthesis") else "unverified")
     assert len(observed) == {None: 5, "first": 2, "revision": 4, "qa": 5,
-                             "unresolved": 5, "wrong_reply": 4, "no_questions": 5, "ceo": 5}[failure]
+                             "unresolved": 5, "wrong_reply": 4, "no_questions": 5, "ceo": 5,
+                             "synthesis": 6, "synthesis_bad": 5, "synthesis_qa": 6}[failure]
     with get_session() as session:
         tasks = session.query(TaskModel).filter_by(trace_id=trace).all()
         assert len(tasks) == len(observed)
@@ -227,3 +244,11 @@ def test_owner_council_two_pass_offline_provider_and_persisted_receipts(monkeypa
             assert len({v["task_id"] for v in receipt["initial"].values()} |
                        {v["task_id"] for v in receipt["revisions"].values()} |
                        {result["qa"]["task_id"]}) == 5
+        if use_synthesis:
+            ceo = receipt["ceo_synthesis"]
+            task = session.get(TaskModel, ceo["task_id"])
+            assert task.type == "business_event_ai_ceo"
+            assert task.input_data["revision_task_ids"] == {r: v["task_id"] for r, v in receipt["revisions"].items()}
+            if failure == "synthesis":
+                assert result["qa"]["ceo_draft_sha256"] == ceo["proposal_sha256"]
+                assert result["qa"]["task_id"] != ceo["task_id"]

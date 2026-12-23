@@ -539,3 +539,44 @@ def test_mixed_spec_preserves_page_references_and_blocks_partial_cost(monkeypatc
     assert evidence["unreadable_pages"] == [2]
     assert evidence["unresolved_pages"] == [4]
     assert evidence["pricing_status"] == "blocked"
+
+
+@pytest.mark.parametrize("fault", [None, "digest", "shared_provider", "wrong_event", "receipt", "source"])
+def test_council_replacement_requires_matching_receipts_and_current_draft(app, monkeypatch, fault):
+    import hashlib
+    old, new = "old CEO draft", "new verified council proposal"
+    digest = lambda value: hashlib.sha256(value.encode()).hexdigest()
+    def event(eid):
+        return {"source": "fixture", "source_ref": "ashbelos:owner-console",
+                "facts": {"spec_revision": "r", "review_roles": ["sales", "finance"],
+                          "owner_review_refs": ["S14"], "ceo_draft_sha256": digest(old)},
+                "output": {"source_fingerprint": "other" if fault == "source" else "snapshot",
+                           "independent_auditor": {"passed": True},
+                           "ai_specialists": {
+                               "status": "qa_verified_advice_only",
+                               "coverage": {"reviewed_refs": ["S14"], "selected_roles": ["sales", "finance"],
+                                            "record_scope": "whole_selected_work_records_contact_redacted",
+                                            "record_digest": "digest"},
+                               "qa": {"passed": True, "status": "provider_checked", "task_id": "qa",
+                                      "provider_response_id": "qa-response", "ceo_passed": True,
+                                      "ceo_draft_sha256": digest(new)},
+                               "specialists": {r: {"status": "completed_advice_only", "task_id": r,
+                                                    "provider_response_id": r+"-response", "next_action": "check"}
+                                               for r in ("sales", "finance")},
+                               "deliberation": {"status": "qa_verified_ceo_synthesis", "ceo_synthesis": {
+                                   "status": "completed_proposal_only", "message": "tampered" if fault == "digest" else new,
+                                   "proposal_sha256": digest(new), "task_id": "ceo",
+                                   "provider_response_id": "qa-response" if fault == "shared_provider" else "ceo-response",
+                                   "revision_task_ids": {"sales": "sales", "finance": "finance"}}}}}}
+    monkeypatch.setattr(owner_chat.runtime, "get_event", event)
+    with app.app_context():
+        response, status = ok({"message": old, "owner_model_prose": True,
+                               "event_ids": ["event"], "draft_review_event_id": "other" if fault == "wrong_event" else "event",
+                               "verified_tool_receipts": ["safe receipt"] if fault == "receipt" else []})
+        response, status = owner_chat._web_evidence(response, status, "fixture",
+            {"snapshot_sha256": "snapshot", "governing_spec": {"revision": "r"}})
+        data = response.get_json()["data"]
+        assert (data["message"] == new) is (fault is None)
+        assert (data["evidence"]["ceo_draft_status"] == "verified") is (fault is None)
+        if fault == "receipt":
+            assert "safe receipt" in data["message"]

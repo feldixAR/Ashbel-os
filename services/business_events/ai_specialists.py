@@ -89,7 +89,7 @@ def enabled():
     return os.getenv("ASHBEL_AI_SPECIALISTS_ENABLED", "false").lower() == "true"
 
 
-def _invoke_model(name, system, prompt, max_tokens=360, timeout=7, *, structured=False, draft_review=False, revision_review=False, question_review=False):
+def _invoke_model(name, system, prompt, max_tokens=360, timeout=7, *, structured=False, draft_review=False, revision_review=False, question_review=False, ceo_synthesis=False):
     provider = os.getenv("ASHBEL_SPECIALIST_PROVIDER", "anthropic").strip().lower()
     if provider not in {"anthropic", "openai"}:
         raise ValueError("unsupported_specialist_provider")
@@ -122,6 +122,14 @@ def _invoke_model(name, system, prompt, max_tokens=360, timeout=7, *, structured
                     "properties": {**OWNER_SPECIALIST_SCHEMA["properties"],
                                    "peer_question": {"type": "string"}},
                     "required": [*OWNER_SPECIALIST_SCHEMA["required"], "peer_question"],
+                }
+            elif ceo_synthesis and name != "claude_sonnet":
+                options["output_schema"] = {
+                    **OWNER_SPECIALIST_SCHEMA,
+                    "properties": {**OWNER_SPECIALIST_SCHEMA["properties"],
+                                   "owner_role": {"type": "string"},
+                                   "followup": {"type": "string"}},
+                    "required": [*OWNER_SPECIALIST_SCHEMA["required"], "owner_role", "followup"],
                 }
     from routing.fallback_policy import FALLBACK_RESPONSE
     if provider == "openai":
@@ -385,6 +393,60 @@ def _traced(role, event, context, trace_id, source):
     return output
 
 
+def _traced_ceo_synthesis(event, context, trace_id, source, accepted):
+    """Produce a NEW internal proposal after specialist revisions, before QA."""
+    from services.storage.db import get_session
+    from services.storage.models.task import TaskModel
+    from services.storage.models.base import new_uuid
+    from routing.model_router import bounded_timeout
+
+    tid = new_uuid()
+    revisions = {r: v["task_id"] for r, v in accepted.items()}
+    with get_session() as session:
+        session.add(TaskModel(id=tid, type="business_event_ai_ceo", action="council_synthesis",
+                              status="running", agent_id="asif_llm_ceo", trace_id=trace_id,
+                              started_at=dt.datetime.now(dt.timezone.utc).isoformat(),
+                              input_data={"event_id": event["id"], "source_fingerprint": source["source_fingerprint"],
+                                          "revision_task_ids": revisions}))
+    output = {"task_id": tid, "agent_id": "asif_llm_ceo", "status": "failed"}
+    try:
+        inputs = {r: {k: v[k] for k in ("assessment", "next_action", "missing", "evidence_refs",
+                                       "revision_reason", "peer_reply")} for r, v in accepted.items()}
+        raw = _invoke_model("claude_haiku",
+            "You are the CEO synthesizing the revised specialist advice, not a specialist or QA. "
+            "Choose one internal priority with reasoning, action, assigned specialist role and internal "
+            "followup. Use actual source evidence, not peer agreement. Resolve tradeoffs; state missing "
+            "facts. Return assessment, next_action, missing, evidence_index, owner_role, followup. "
+            "Hebrew, concise. No amounts, URLs, external contact, commitment or write.",
+            json.dumps({"source": source, "revisions": inputs}, ensure_ascii=False),
+            max_tokens=480, timeout=bounded_timeout(OWNER_SPECIALIST_TIMEOUT,
+                                                    context.get("owner_model_deadline"), reserve=OWNER_QA_TIMEOUT),
+            structured=True, ceo_synthesis=True)
+        output.update(_provider_trace(raw, "claude_haiku"))
+        data = json.loads(raw)
+        advice = _validated(raw, "ceo", source["allowed_refs"], indexed=True)
+        owner, followup = data.get("owner_role"), data.get("followup")
+        if owner not in accepted or not isinstance(followup, str) or not 1 <= len(followup.strip()) <= 120:
+            raise ValueError("invalid_ceo_assignment")
+        _validate_advice_safety(followup, advice["evidence_refs"], None)
+        message = (advice["assessment"] + "\n" + advice["next_action"] + "\n"
+                   + owner + ": " + followup.strip()
+                   + ("\nחסר: " + "; ".join(advice["missing"]) if advice["missing"] else ""))
+        output.update(status="completed_proposal_only", proposal=advice, owner_role=owner,
+                      followup=followup.strip(), message=message, revision_task_ids=revisions,
+                      proposal_sha256=hashlib.sha256(message.encode()).hexdigest(), external_execution=False)
+    except Exception as exc:
+        output.update(getattr(exc, "trace", {}))
+        output["error_code"] = type(exc).__name__
+    with get_session() as session:
+        task = session.get(TaskModel, tid)
+        task.status = "done" if output["status"] == "completed_proposal_only" else "failed"
+        task.output_data = output
+        task.model_used = output.get("model") if task.status == "done" else None
+        task.completed_at = dt.datetime.now(dt.timezone.utc).isoformat()
+    return output
+
+
 def _independent_qa(source, answers, *, timeout=6, structured=False):
     if not answers:
         return {"passed": False, "reason": "no_verified_specialists"}
@@ -639,6 +701,21 @@ def run_for_owner_review(event, context, roles, trace_id):
             return {"status": "unverified", "specialists": answers, "deliberation": receipt,
                     "coverage": coverage, "external_execution": False,
                     "source_fingerprint": context["snapshot_sha256"]}
+    # Separate opt-in: no extra model call on any existing/scheduled route.
+    synthesis = (deliberation and not receipt.get("open_questions")
+                 and os.getenv("ASHBEL_OWNER_CEO_SYNTHESIS_ENABLED", "").lower() == "true")
+    if synthesis:
+        ceo = _traced_ceo_synthesis(event, context, trace_id, source, accepted)
+        receipt["ceo_synthesis"] = ceo
+        if ceo["status"] != "completed_proposal_only":
+            receipt["status"] = "blocked_ceo_synthesis"
+            return {"status": "unverified", "specialists": answers, "deliberation": receipt,
+                    "coverage": coverage, "external_execution": False,
+                    "source_fingerprint": context["snapshot_sha256"]}
+        # QA uses the exact newly generated text; the prior draft digest
+        # cannot accidentally authorize a replacement.
+        qa_source = {**qa_source, "ceo_draft": ceo["message"],
+                     "ceo_draft_sha256": ceo["proposal_sha256"]}
     qa = _traced_qa(event, trace_id, qa_source, accepted,
                     **({"deadline": context.get("owner_model_deadline")}
                        if event.get("source_ref") == "ashbelos:owner-console" else {}))
@@ -647,7 +724,7 @@ def run_for_owner_review(event, context, roles, trace_id):
         if receipt.get("open_questions"):
             verified = False
             receipt["status"] = "unresolved_peer_questions"
-        elif draft_digest and qa.get("ceo_passed") is not True:
+        elif (draft_digest or synthesis) and qa.get("ceo_passed") is not True:
             verified = False
             receipt["status"] = "ceo_reconciliation_required"
         else:
@@ -656,7 +733,11 @@ def run_for_owner_review(event, context, roles, trace_id):
         receipt["ceo_handoff"] = {"status": "ready_for_ceo" if verified else "blocked",
                                   "revision_task_ids": [v["task_id"] for v in accepted.values()],
                                   "qa_task_id": qa.get("task_id"),
-                                  "ceo_draft_verified": bool(draft_digest and qa.get("ceo_passed") is True)}
+                                  "ceo_draft_verified": bool((draft_digest or synthesis) and qa.get("ceo_passed") is True)}
+        if synthesis:
+            verified = bool(verified and qa.get("ceo_draft_sha256") == ceo["proposal_sha256"])
+            receipt["status"] = "qa_verified_ceo_synthesis" if verified else "ceo_reconciliation_required"
+            receipt["ceo_handoff"]["status"] = "verified_ceo_proposal" if verified else "blocked"
     return {"status": "qa_verified_advice_only" if verified else "unverified",
             "specialists": answers, "qa": qa, "coverage": coverage,
             **({"deliberation": receipt} if deliberation else {}),
