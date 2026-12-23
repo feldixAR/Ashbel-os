@@ -1048,3 +1048,32 @@ def test_native_coordination_rejects_changed_context_checkpoint():
     out = rt.get_event(eid)['output']
     assert out['coordination']['reused_roles'] == []
     assert all(out['departments'][r]['task_id'] != saved[r]['task_id'] for r in saved)
+
+
+@pytest.mark.parametrize("verified", [True, False])
+def test_ceo_result_carries_deliberation_handoff_without_claiming_new_decision(monkeypatch, verified):
+    from services.business_events import ai_specialists
+    status = "qa_verified_two_pass" if verified else "unresolved_peer_questions"
+    handoff = {"status": "ready_for_ceo" if verified else "blocked",
+               "revision_task_ids": ["revision1", "revision2"], "qa_task_id": "qa1",
+               "ceo_draft_verified": False}
+    monkeypatch.setattr(ai_specialists, "run_for_owner_review", lambda *args: {
+        "status": "qa_verified_advice_only" if verified else "unverified",
+        "specialists": {"sales": {"status": "completed_advice_only", "next_action": "fixture advice"}},
+        "deliberation": {"status": status, "ceo_handoff": handoff,
+                         "open_questions": [] if verified else ["question1"]},
+    })
+    source = context()
+    event = envelope("deliberation-handoff")
+    event.update(event_type="source.snapshot", source_ref="ashbelos:owner-console",
+                 facts={"review_scope": "portfolio", "snapshot_sha256": source["snapshot_sha256"]})
+    event_id = rt.ingest_event(event)["id"]
+    assert rt.process_event(event_id, context=source)["status"] == "analyzed"
+    output = rt.get_event(event_id)["output"]
+    decision = output["ceo_decision"]
+    assert decision["department_deliberation"] == {
+        "status": status, "handoff": handoff, "source_fingerprint": source["snapshot_sha256"],
+        "open_questions": [] if verified else ["question1"], "new_ceo_model_decision": False}
+    assert ("fixture advice" in decision["review_message"]) is verified
+    assert output["source_writeback"]["status"] == "not_attempted"
+    assert output["external_execution"] is False

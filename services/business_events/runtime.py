@@ -415,6 +415,19 @@ def process_event(event_id, context=None, clock=None):
             except Exception as exc:
                 ai_specialists = {'status': 'unverified', 'error_code': type(exc).__name__,
                                   'specialists': {}, 'external_execution': False}
+        deliberation = ai_specialists.get('deliberation')
+        if deliberation:
+            # Carry the verified handoff into the existing CEO result. The
+            # native decision remains authoritative and no new CEO model
+            # synthesis is implied by an advice-only review.
+            handoff = deliberation.get('ceo_handoff') or {}
+            decision['department_deliberation'] = {
+                'status': deliberation.get('status'),
+                'handoff': handoff,
+                'source_fingerprint': context['snapshot_sha256'],
+                'open_questions': deliberation.get('open_questions', []),
+                'new_ceo_model_decision': False,
+            }
         if (ai_specialists.get('status') == 'qa_verified_advice_only'
                 and decision.get('review_message')):
             advice = [
