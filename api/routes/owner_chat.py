@@ -738,7 +738,8 @@ def _respond_context(message, state, source, context, source_ref):
                     view = overview(context, context["governing_spec"])
                 except ValueError:
                     return _error("אין אימות עדכני לנתוני ההנהלה.", 503)
-                return _receipt({"intent": "owner_source_marketing_only", "source_read_only": True},
+                return _receipt({"intent": "owner_source_marketing_only", "source_read_only": True,
+                                 "marketing_plan": view["marketing_plan"], "source_revision": view["revision"]},
                                 "בדיקה לפי כללי העסק, ללא הפעלת מומחים.\n" + view["marketing"] +
                                 "\n" + view["experiment"] + "\n" + view["measure"])
             continuing_tasks = (state.get("last_intent") == "owner_source_tasks_only" and
