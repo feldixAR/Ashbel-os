@@ -757,3 +757,33 @@ def test_owner_console_lead_report_real_writer_readback_and_replay(app, monkeypa
     assert again.status_code == 200 and again.json["data"]["crm_cell"] == data["crm_cell"]
     assert writes == [11, 1, 19] and row[11].count("[ashbel-lead-contact:") == 1
     assert live.call_count >= 4
+
+
+def test_owner_console_routes_explicit_lead_calendar_check_without_model(app, monkeypatch):
+    from services.integrations import governing_spec, lead_writeback
+    prospect = {"id": "FIXTURE-LEAD-001", "name": "משפחת בדיקה",
+                "range": "'לידים'!A16:AE16"}
+    monkeypatch.setenv("ASHBEL_CRM_WRITEBACK_SOURCE", "isolated_fixture")
+    monkeypatch.setattr(owner_chat.runtime, "enabled", lambda: True)
+    monkeypatch.setattr(owner_chat, "load_business_context", lambda: {
+        "health": "read_ok", "snapshot_sha256": "fixture", "prospect_records": [prospect]})
+    monkeypatch.setattr(governing_spec, "load_governing_spec", lambda: {
+        "health": "read_ok", "revision": "fixture-v1.14"})
+    model = Mock(side_effect=AssertionError("direct authorized tool needs no model"))
+    monkeypatch.setattr(owner_chat, "_model_answer", model)
+    tool = Mock(return_value={"status": "verified", "event_id": "fixture-event",
+        "start": "2026-12-03T09:30:00+02:00", "crm_cell": "'לידים'!AQ16:AR16",
+        "crm_written": False, "calendar_written": False})
+    monkeypatch.setattr(lead_writeback, "reconcile_owner_lead_calendar", tool)
+    client = app.test_client()
+    csrf = login(client)
+    cid = new(client, csrf)
+    result = send(client, csrf, cid, "בדוק את היומן של FIXTURE-LEAD-001")
+    assert result.status_code == 200 and "ללא כתיבה" in result.json["data"]["message"]
+    assert result.json["data"]["crm_cell"] == "'לידים'!AQ16:AR16"
+    assert tool.call_args.kwargs["allow_write"] is False
+    assert send(client, csrf, cid, "סנכרן יומן של FIXTURE-LEAD-001").status_code == 200
+    assert tool.call_args.kwargs["allow_write"] is True
+    tool.return_value = {"status": "blocked", "reason": "calendar_not_connected"}
+    assert send(client, csrf, cid, "אמת יומן של FIXTURE-LEAD-001").status_code == 409
+    model.assert_not_called()

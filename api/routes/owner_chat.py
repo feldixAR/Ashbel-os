@@ -685,6 +685,27 @@ def _source_cashflow_reply(message):
 def _respond_context(message, state, source, context, source_ref):
     transport = {} if source_ref == SOURCE_REF else {"source_ref": source_ref}
     if source_ref == "ashbelos:owner-console":
+        # A bounded direct tool for explicit reconciliation of the existing
+        # event, not a general natural-language instruction to create/move one.
+        calendar_intent = re.fullmatch(
+            r"(?:בדוק|אמת|סנכרן) (?:את )?(?:קישור |אירוע |סנכרון )?ה?יומן (?:של |לליד )?([A-Za-z0-9_-]{6,70})[?.]?", message)
+        if calendar_intent:
+            from services.integrations.lead_writeback import reconcile_owner_lead_calendar
+            matches = [r for r in context.get("prospect_records", [])
+                       if r.get("id") == calendar_intent.group(1)]
+            if len(matches) != 1:
+                return _error("לא זוהה ליד ייחודי ב־CRM.", 422)
+            lead = matches[0]
+            receipt = reconcile_owner_lead_calendar(lead, context, source_ref=source_ref,
+                                                    allow_write=message.startswith("סנכרן "))
+            if receipt.get("status") != "verified":
+                return _error("קישור היומן לא אומת: " + str(receipt.get("reason") or "unknown")
+                              + ". לא נוצר או הוזז אירוע.", 409)
+            return _receipt({"intent": "owner_lead_calendar_verified",
+                             "crm_cell": receipt["crm_cell"]},
+                            f"אומת מול היומן וה־CRM: {lead['id']} | {receipt['start']} | אירוע {receipt['event_id']}. "
+                            + ("הקישור עודכן ונקרא בחזרה." if receipt.get("crm_written") or receipt.get("calendar_written")
+                               else "הקישור הקיים נשמר ללא כתיבה נוספת."), lead["name"])
         cashflow = _source_cashflow_reply(message)
         if cashflow is not None:
             return cashflow

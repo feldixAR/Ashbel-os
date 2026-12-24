@@ -398,3 +398,144 @@ def sync_owner_work_item(item: dict, *, today=None) -> dict:
 
 
 
+
+
+def reconcile_existing_lead_event(*, lead_id, name, day, workbook, sheet_id,
+                                  row_num, linked_id="", linked_status="", allow_write=False):
+    """Verify/adopt an existing lead reminder only. Never create or reschedule."""
+    import re
+
+    def blocked(reason):
+        return {"status": "not_verified", "reason": reason}
+
+    # Only the existing configured calendar identity is used.
+    if not (GOOGLE_CALENDAR_TOKEN or _service_account_calendar_configured()):
+        return blocked("calendar_not_connected")
+    try:
+        token, cal_id = _calendar_authorization()
+        base = ("https://www.googleapis.com/calendar/v3/calendars/"
+                + urllib.parse.quote(cal_id, safe="") + "/events")
+        root = "https://docs.google.com/spreadsheets/d/" + workbook + "/edit"
+        link = root + f"#gid={sheet_id}&range=A{row_num}:AR{row_num}"
+        marker = f"ASIF-CALENDAR-LINK-{lead_id}-{day:%Y%m%d}"
+        line = f"מזהה CRM: {lead_id} | רשומה: {link} | {marker}"
+        if bool(linked_id) != bool(linked_status) or (linked_status and linked_status.count(marker) != 1):
+            return blocked("crm_calendar_link_conflict")
+        tz = ZoneInfo("Asia/Jerusalem")
+        midnight = datetime.datetime.combine(day, datetime.time.min, tz)
+        name_words = name.split()
+        if len(name_words) < 2:
+            return blocked("lead_name_ambiguous")
+        def request(url, method="GET", payload=None, etag=None):
+            headers = {"Authorization": "Bearer " + token, "Content-Type": "application/json"}
+            if etag:
+                headers["If-Match"] = etag
+            data = json.dumps(payload, ensure_ascii=False).encode() if payload is not None else None
+            req = urllib.request.Request(url, data=data, method=method, headers=headers)
+            with urllib.request.urlopen(req, timeout=12) as response:
+                return json.loads(response.read())
+
+        def event_day(e):
+            try:
+                stamp = datetime.datetime.fromisoformat(e["start"]["dateTime"].replace("Z", "+00:00"))
+                if stamp.tzinfo is None:
+                    return None
+                return stamp.astimezone(tz).date()
+            except (KeyError, ValueError, TypeError):
+                return None
+
+        def named(e):
+            words = re.findall(r"[\w]+", str(e.get("summary") or ""))
+            return all(word in words for word in name_words)
+
+        def candidates():
+            # Enumerate the actual day (not a name-only query that can miss
+            # reversed names); also look for the exact lead marker outside it.
+            query = {"timeMin": midnight.isoformat(),
+                     "timeMax": (midnight + datetime.timedelta(days=1)).isoformat(),
+                     "singleEvents": "true", "showDeleted": "false", "maxResults": 250}
+            same_day = request(base + "?" + urllib.parse.urlencode(query))
+            marker_query = {**query, "q": marker,
+                            "timeMin": (midnight - datetime.timedelta(days=31)).isoformat(),
+                            "timeMax": (midnight + datetime.timedelta(days=32)).isoformat()}
+            marked = request(base + "?" + urllib.parse.urlencode(marker_query))
+            if same_day.get("nextPageToken") or marked.get("nextPageToken"):
+                raise ValueError("calendar_search_incomplete")
+            matches = {}
+            for e in [*same_day.get("items", []), *marked.get("items", [])]:
+                desc = str(e.get("description") or "")
+                if e.get("status") != "cancelled" and (
+                        marker in desc or (event_day(e) == day and (
+                            named(e) or lead_id in desc or link in desc or (linked_id and e.get("id") == linked_id)))):
+                    matches[e.get("id")] = e
+            return matches
+
+        matches = candidates()
+        if len(matches) != 1:
+            return blocked("calendar_existing_event_missing" if not matches else "calendar_existing_identity_ambiguous")
+        event_id = next(iter(matches))
+        if not isinstance(event_id, str) or not re.fullmatch(r"[A-Za-z0-9_-]{5,300}", event_id):
+            return blocked("calendar_candidate_id_invalid")
+        if linked_id and event_id != linked_id:
+            return blocked("crm_calendar_link_conflict")
+        target = base + "/" + urllib.parse.quote(event_id, safe="")
+        existing = request(target)
+
+        def valid(e):
+            description = str(e.get("description") or "")
+            reminders = e.get("reminders") or {}
+            popup = reminders.get("overrides") or []
+            # A different CRM marker or row-specific link is never adopted.
+            markers = re.findall(r"ASIF-CALENDAR-LINK-[A-Za-z0-9_-]+", description)
+            row_links = re.findall(r"range=A\d+:[A-Z]+\d+", description)
+            crm_ids = re.findall(r"מזהה CRM:\s*([A-Za-z0-9_-]+)", description)
+            try:
+                start = datetime.datetime.fromisoformat(e["start"]["dateTime"].replace("Z", "+00:00"))
+                end = datetime.datetime.fromisoformat(e["end"]["dateTime"].replace("Z", "+00:00"))
+                time_valid = start.tzinfo is not None and end.tzinfo is not None and end > start
+            except (KeyError, ValueError, TypeError):
+                time_valid = False
+            return (e.get("id") == event_id and e.get("status") == "confirmed"
+                    and not e.get("recurringEventId") and not e.get("recurrence")
+                    and named(e) and root in description and event_day(e) == day
+                    and time_valid
+                    and all(crm_id == lead_id for crm_id in crm_ids)
+                    and not _has_external_attendees(e) and e.get("colorId") == "2"
+                    and reminders.get("useDefault") is False and len(popup) == 1
+                    and popup[0].get("method") == "popup"
+                    and all(m == marker for m in markers)
+                    and all(re.fullmatch(rf"range=A{row_num}:[A-Z]+{row_num}", s) for s in row_links)
+                    and description.count(marker) <= 1)
+
+        if not valid(existing):
+            return blocked("calendar_existing_event_conflict")
+        description = existing["description"]
+        if linked_id and line not in description.splitlines():
+            return blocked("crm_calendar_link_conflict")
+        if marker in description and line not in description.splitlines():
+            return blocked("calendar_marker_conflict")
+        expected = description
+        patched = False
+        if line not in description.splitlines():
+            if not allow_write:
+                return blocked("calendar_link_missing_requires_sync")
+            if not existing.get("etag"):
+                return blocked("calendar_version_unverified")
+            expected = description + "\n" + line
+            request(target + "?sendUpdates=none", "PATCH",
+                    {"description": expected}, existing["etag"])
+            patched = True
+        verified = request(target)
+        keep = ("summary", "start", "end", "colorId", "reminders", "attendees", "extendedProperties")
+        if (not valid(verified) or verified.get("description") != expected
+                or expected.count(marker) != 1
+                or any(verified.get(k) != existing.get(k) for k in keep)
+                or set(candidates()) != {event_id}):
+            return blocked("calendar_readback_mismatch")
+        local_time = datetime.datetime.fromisoformat(verified["start"]["dateTime"].replace("Z", "+00:00")).astimezone(tz)
+        return {"status": "verified", "event_id": event_id, "marker": marker,
+                "start": local_time.isoformat(), "calendar_written": patched}
+    except Exception as exc:
+        # Provider errors or missing auth must not become apparent success.
+        log.warning("[Calendar] Lead link not verified: %s", type(exc).__name__)
+        return blocked("calendar_permission_or_readback_unverified")
