@@ -657,3 +657,103 @@ def test_full_council_partial_results_are_not_claimed_complete(app, monkeypatch)
     assert "סקירת מומחים מלאה לא אומתה" in data["message"]
     coverage = data["evidence"]["runs"][0]["council_coverage"]
     assert coverage["requested"] == list(ROLES) and not coverage["verified"] and not coverage["portfolio_complete"]
+
+
+def test_owner_console_lead_report_real_writer_readback_and_replay(app, monkeypatch):
+    """Business scenario with the real web/lead writer; only Google/model edges faked."""
+    import json
+    from google.oauth2.service_account import Credentials
+    from google.auth.transport import requests as auth_requests
+    from services.integrations import governing_spec
+
+    workbook = "isolated-sheet-fixture-1234567"
+    prospect = {"id": "FIXTURE-LEAD-001", "name": "משפחת בדיקה",
+                "range": "'לידים'!A16:AE16"}
+    row = [""] * 44
+    row[1], row[7], row[10], row[11], row[12], row[19] = (
+        "מעקב", prospect["name"], "לבדוק התקדמות", "היסטוריה קיימת",
+        prospect["id"], "03/12/2026")
+    row[42], row[43] = "קישור קודם ללא שינוי", "existing-event-fixture"
+    original = row[:]
+    writes = []
+    reads = []
+    def response(payload):
+        result = Mock()
+        result.json.return_value = payload
+        return result
+
+    class SheetSession:
+        def __init__(self, creds): pass
+        def __enter__(self): return self
+        def __exit__(self, *_): return False
+        def get(self, url, **kw):
+            assert workbook in url and kw["allow_redirects"] is False
+            if "/values/" in url:
+                reads.append(row[:])
+                return response({"values": [row[:31]]})
+            return response({"sheets": [{"properties": {"title": "לידים", "sheetId": 123}}]})
+        def post(self, url, **kw):
+            assert workbook in url and url.endswith(":batchUpdate")
+            change = kw["json"]["requests"][0]["findReplace"]
+            r = change["range"]
+            assert r["sheetId"] == 123 and r["startRowIndex"] == 15 and r["endRowIndex"] == 16
+            col = r["startColumnIndex"]
+            assert r["endColumnIndex"] == col + 1 and row[col] == change["find"]
+            assert change["matchEntireCell"] and not change["includeFormulas"]
+            row[col] = change["replacement"]
+            writes.append(col)
+            return response({"replies": [{"findReplace": {"occurrencesChanged": 1}}]})
+
+    monkeypatch.setattr(Credentials, "from_service_account_info", lambda *a, **kw: object())
+    monkeypatch.setattr(auth_requests, "AuthorizedSession", SheetSession)
+    monkeypatch.setenv("ASHBEL_CRM_WRITEBACK_SERVICE_ACCOUNT_JSON",
+                       json.dumps({"type": "service_account", "token_uri": "https://oauth2.googleapis.com/token"}))
+    monkeypatch.setenv("ASHBEL_SOURCE_SPREADSHEET_ID", workbook)
+    monkeypatch.setenv("ASHBEL_CRM_WRITEBACK_SOURCE", "isolated_fixture")
+    monkeypatch.setattr(owner_chat.runtime, "enabled", lambda: True)
+    context = {"health": "read_ok", "snapshot_sha256": "crm-fixture",
+               "spreadsheet_id": workbook, "actions": [], "decisions": [],
+               "capacity_state": "confirmed", "prospect_records": [prospect]}
+    live = Mock(return_value=context)
+    monkeypatch.setattr(owner_chat, "load_business_context", live)
+    policy = Mock(return_value={"health": "read_ok", "revision": "fixture-v1.14", "text": "fixture"})
+    monkeypatch.setattr(governing_spec, "load_governing_spec", policy)
+    fact = "חייגתי למשפחת בדיקה היום ולא ענו"
+    monkeypatch.setattr(owner_chat, "_model_answer",
+                        lambda *a, **kw: {"intent": "update", "fact": fact, "subject": None})
+    client = app.test_client()
+    csrf = login(client)
+    cid = new(client, csrf)
+
+    # Auth and original write gate cannot be bypassed.
+    monkeypatch.setenv("ASHBEL_CRM_WRITEBACK_ENABLED", "false")
+    assert send(client, csrf, cid, fact).status_code == 409
+    assert not writes
+    monkeypatch.setenv("ASHBEL_CRM_WRITEBACK_ENABLED", "true")
+    assert send(client, {"Origin": BASE}, cid, fact).status_code == 401
+    assert not writes
+    policy.return_value = {"health": "read_ok", "revision": ""}
+    assert send(client, csrf, cid, fact).status_code == 503
+    assert not writes
+    policy.return_value = {"health": "read_ok", "revision": "fixture-v1.14", "text": "fixture"}
+
+    rid = str(uuid.uuid4())
+    first = send(client, csrf, cid, fact, rid)
+    assert first.status_code == 200, first.json
+    data = first.json["data"]
+    assert data["subject"] == prospect["name"] and data["crm_cell"] == "'לידים'!L16"
+    assert "אין מענה" in data["message"] and "נרשם ונקרא בחזרה" in data["message"]
+    assert "עדיפות לאחר העדכון" in data["message"] or "לא אומתה כרגע פעולה בעדיפות מיידית" in data["message"]
+    assert data["evidence"]["spec_revision"] == "fixture-v1.14"
+    assert data["evidence"]["qa_scope"] == "not_verified"
+    assert row[11].startswith(original[11] + "\n")
+    assert row[11].count("[ashbel-lead-contact:") == 1
+    assert writes == [11, 1, 19] and reads[-1] == row
+    assert all(row[i] == original[i] for i in range(44) if i not in {1, 11, 19})
+
+    # Same request ID uses the stored receipt; new request re-reads but writes zero.
+    assert send(client, csrf, cid, fact, rid).json["data"] == data
+    again = send(client, csrf, cid, fact)
+    assert again.status_code == 200 and again.json["data"]["crm_cell"] == data["crm_cell"]
+    assert writes == [11, 1, 19] and row[11].count("[ashbel-lead-contact:") == 1
+    assert live.call_count >= 4

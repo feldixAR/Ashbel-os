@@ -147,11 +147,17 @@ def _write_once(read_row, replace, sheet_id, lead, fact, day):
 
 def write_owner_lead_fact(lead, fact, context, *, source_ref):
     """Use the existing CRM writer, scoped to exactly one existing lead row."""
-    if (source_ref != "ashbelos:owner-telegram"
+    if (source_ref not in {"ashbelos:owner-telegram", "ashbelos:owner-console"}
             or os.getenv("ASHBEL_CRM_WRITEBACK_ENABLED", "").lower() != "true"
             or context.get("health") != "read_ok"
             or not context.get("snapshot_sha256")):
         return _blocked("owner_or_source_not_authorized")
+    # The authenticated console transport reads the live policy before routing.
+    # Retain this check at the writer boundary as well; it is not a new grant.
+    if source_ref == "ashbelos:owner-console":
+        policy = context.get("governing_spec") or {}
+        if policy.get("health") != "read_ok" or not policy.get("revision"):
+            return _blocked("owner_policy_not_verified")
     identity = _identity(lead)
     if identity is None or lead not in (context.get("prospect_records") or []):
         return _blocked("lead_not_in_current_crm_snapshot")
