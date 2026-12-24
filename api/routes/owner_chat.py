@@ -652,9 +652,42 @@ def _source_kpi_reply(message, context):
     return _receipt({"intent": "owner_source_kpi_only", "source_read_only": True}, detail)
 
 
+def _source_cashflow_reply(message):
+    """Use the existing finance calculator, without invoking AI or writing CRM."""
+    from services.business_events.departments import (
+        owner_cashflow_requested, parse_owner_cashflow, cashflow_scenario)
+    if not owner_cashflow_requested(message):
+        return None
+    scenario = parse_owner_cashflow(message)
+    result = cashflow_scenario(scenario)
+    if result["status"] == "invalid_or_incomplete":
+        return _receipt({"intent": "owner_cashflow_scenario", "source_read_only": True,
+                         "cashflow_status": "invalid_or_incomplete"},
+                        "התרחיש חסר או עמום. נדרשים מועד התחלה, יתרת פתיחה, רזרבה, "
+                        "סכומים כולל מע״מ ותאריך וסכום לכל תקבול ותשלום. "
+                        "לא חושבה יתרה ולא הונחו סכומים חסרים כאפס.")
+    gap = result["funding_gap_agorot"] / 100
+    minimum = result["minimum_balance_agorot"] / 100
+    closing = result["closing_balance_agorot"] / 100
+    detail = "בדיקת תזרים ממוחשבת ל־13 שבועות — תרחיש בלבד, ללא AI.\n"
+    if result["status"] == "blocked_funding_gap":
+        detail += (f"פער מימון מרבי כולל רזרבה: ₪{gap:,.2f}; "
+                   f"פער ראשון ביום {result['first_shortfall_date']}. "
+                   "אין להמליץ על התחייבות לפני שינוי תנאי התשלום ואימות הכיסוי.\n")
+    else:
+        detail += "התשלומים שהוזנו מכוסים בתרחיש לפי מועדיהם בלבד. אין אישור להתחייב.\n"
+    detail += (f"יתרת מינימום ₪{minimum:,.2f}; יתרת סיום ₪{closing:,.2f}. "
+               "לא אומתו גבייה, תנאי ספק, שלמות תשלומי מע״מ, יתר התחייבויות או רווח בפועל.")
+    return _receipt({"intent": "owner_cashflow_scenario", "source_read_only": True,
+                     "cashflow_status": result["status"], "cashflow_scenario": result}, detail)
+
+
 def _respond_context(message, state, source, context, source_ref):
     transport = {} if source_ref == SOURCE_REF else {"source_ref": source_ref}
     if source_ref == "ashbelos:owner-console":
+        cashflow = _source_cashflow_reply(message)
+        if cashflow is not None:
+            return cashflow
         from services.business_events.ai_specialists import full_council_question, ROLES as COUNCIL_ROLES
         if full_council_question(message):
             # Read-only review on the existing source/queue, no classifier
