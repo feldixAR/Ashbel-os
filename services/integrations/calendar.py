@@ -279,20 +279,6 @@ class CalendarService:
                     event_id = candidate_id
                     target = base + "/" + urllib.parse.quote(event_id, safe="")
                     existing = candidate
-                    # Preserve manually written context and the selected
-                    # time when the date itself has not changed.
-                    body["summary"] = str(existing.get("summary") or event.title)[:200]
-                    previous = str(existing.get("description") or "")
-                    if event.notes and event.notes not in previous:
-                        body["description"] = (previous + "\n\n" + event.notes).strip()[:3000]
-                    else:
-                        body["description"] = previous
-                    start = existing.get("start") or {}
-                    end = existing.get("end") or {}
-                    if (str(start.get("dateTime") or "")[:10] == event.date
-                            and start.get("dateTime") and end.get("dateTime")):
-                        body["start"] = start
-                        body["end"] = end
             if existing:
                 if _has_external_attendees(existing) or existing.get("status") == "cancelled":
                     return EventResult(success=False, mode="api",
@@ -302,13 +288,37 @@ class CalendarService:
                         .get("asif_crm_task_id") not in (None, event.task_id)):
                     return EventResult(success=False, mode="api",
                                        error="calendar_event_identity_mismatch")
-                if (any(existing.get(key) != body.get(key) for key in
-                        ("summary", "description", "start", "end", "colorId", "reminders"))
-                        or (existing.get("extendedProperties") or {}).get(
-                            "private", {}).get("asif_crm_task_id") != event.task_id):
-                    request(target, "PATCH", {key: body[key] for key in
-                            ("summary", "description", "start", "end",
-                             "colorId", "reminders", "extendedProperties")})
+                # The work queue supplies a date, not an agreed hour or a
+                # replacement for the owner's calendar history. Apply this
+                # protection on every reconciliation, including stable IDs.
+                if (event.task_id.startswith("ASIF:work_queue:")
+                        or event_id != body["id"]):
+                    body["summary"] = existing.get("summary") or event.title
+                    previous = existing.get("description") or ""
+                    body["description"] = (
+                        previous + ("\n\n" if previous else "") + event.notes
+                        if event.notes and event.notes not in previous else previous
+                    )
+                    start = existing.get("start") or {}
+                    end = existing.get("end") or {}
+                    if str(start.get("dateTime") or start.get("date") or "")[:10] == event.date:
+                        if not start.get("dateTime") or not end.get("dateTime"):
+                            return EventResult(success=False, mode="api",
+                                               error="calendar_existing_time_ambiguous")
+                        body["start"], body["end"] = start, end
+                patch = {key: body[key] for key in
+                         ("summary", "description", "start", "end", "colorId", "reminders")
+                         if existing.get(key) != body[key]}
+                properties = existing.get("extendedProperties") or {}
+                private = properties.get("private") or {}
+                if private.get("asif_crm_task_id") != event.task_id:
+                    patch["extendedProperties"] = {
+                        **properties, "private": {
+                            **private, "asif_crm_task_id": event.task_id
+                        }
+                    }
+                if patch:
+                    request(target, "PATCH", patch)
             else:
                 try:
                     request(base, "POST", body)
