@@ -73,3 +73,71 @@ def test_owner_read_only_route_never_dispatches_model_or_writes():
         assert data["pricing_source_version"].startswith("sha256:")
         model.assert_not_called()
         execute.assert_not_called()
+
+
+def _two_quotes():
+    t = _tables()
+    for row in t["quotes"][4:6]:
+        copy = row[:]
+        copy[0] = copy[0].replace("Q1", "Q2")
+        copy[1] = "Q2"
+        copy[16] = "אור זיו — ייצור בלבד לפי הבעלים"
+        t["quotes"].append(copy)
+    control = t["controls"][4][:]
+    control[0] = "Q2"
+    t["controls"].append(control)
+    return t
+
+
+def test_same_recorded_dimensions_never_certify_equivalent_supplier_cost():
+    r = audit_project_spec("test", tables=_two_quotes())
+    c = r["quote_comparisons"][0]
+    assert c["matched_parts"] == c["exact_recorded_matches"] == 2
+    assert c["reason"] == "commercial_and_technical_scope_unverified"
+    assert c["price_bases"] == ["bundle_or_scope_unverified", "manufacturing_owner_reported"]
+    assert c["status"] == "blocked" and c["comparable_full_cost_ils"] is None
+    assert c["price_difference_ils"] is None and c["profit_ils"] is None
+    assert set(r["procurement_routes"]) == {
+        "manufacturing_only", "manufacturing_and_installation", "installation_only"}
+
+
+def test_comparison_flags_missing_and_different_fields_per_opening():
+    t = _two_quotes()
+    t["quotes"][6][7] = ""
+    t["quotes"][7][11] = "טריפלקס"
+    c = audit_project_spec("test", tables=t)["quote_comparisons"][0]
+    assert c["reason"] == "specifications_differ_or_incomplete"
+    assert c["matched_parts"] == 2 and c["exact_recorded_matches"] == 0
+    assert c["differences"][0] == {"part": "1", "issues": ["ארגז חסר"],
+        "refs": ["מחירי מקור!A5:T5", "מחירי מקור!A7:T7"]}
+    assert c["differences"][1]["issues"] == ["זיגוג שונה"]
+    assert c["price_difference_ils"] is None
+
+
+def test_duplicate_opening_identity_and_bad_source_total_block_comparison():
+    t = _two_quotes()
+    t["quotes"][7][4] = t["quotes"][6][4]
+    c = audit_project_spec("test", tables=t)["quote_comparisons"][0]
+    assert c["reason"] == "ambiguous_part_identity"
+    t = _two_quotes()
+    t["quotes"][7][14] = "123"
+    c = audit_project_spec("test", tables=t)["quote_comparisons"][0]
+    assert c["reason"] == "source_totals_unverified"
+
+
+def test_owner_comparison_question_uses_current_source_audit_without_external_action():
+    from flask import Flask
+    from api.routes import owner_chat
+    with Flask(__name__).app_context(), \
+            patch("services.integrations.pricing_reference.audit_project_spec",
+                  side_effect=lambda name: audit_project_spec(name, tables=_two_quotes())), \
+            patch.object(owner_chat, "_model_answer") as model, \
+            patch.object(owner_chat, "_execute_plan") as execute:
+        response, status = owner_chat._respond_context(
+            "השווה הצעות ספקים של test", {}, "fixture", {}, "ashbelos:owner-console")
+        data = response.get_json()["data"]
+        assert status == 200 and data["source_read_only"] is True
+        assert "אין לחשב הפרש מחיר" in data["message"]
+        assert data["quote_comparisons"][0]["status"] == "blocked"
+        model.assert_not_called()
+        execute.assert_not_called()

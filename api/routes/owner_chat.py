@@ -579,7 +579,7 @@ def _explicit_source_status(message, items):
 
 def _source_project_audit(message):
     """Explicit internal read-only diagnostic, not a substitute for AI."""
-    match = re.fullmatch(r"(?:בדוק פערי מפרט של|מה פערי המפרט של|בדוק מפרט ועלויות של) (.{1,80}?)\s*[?]?", message)
+    match = re.fullmatch(r"(?:בדוק פערי מפרט של|מה פערי המפרט של|בדוק מפרט ועלויות של|השווה הצעות ספקים של|השווה הצעות מחיר של) (.{1,80}?)\s*[?]?", message)
     if not match:
         return None
     from services.integrations.pricing_reference import audit_project_spec
@@ -601,6 +601,20 @@ def _source_project_audit(message):
                          + ", ".join(q["price_types"]) + ". לא עלות נוכחית מאומתת.")
         else:
             lines.append(f"{q['quote']}: סכום המקור לא תואם לבקרה; אין להשתמש בו.")
+    for comparison in report.get("quote_comparisons", []):
+        left, right = comparison["quotes"]
+        lines.append(f"השוואה {left} מול {right}: {comparison['matched_parts']} קבוצות פתחים "
+                     f"עם זהות תואמת; {comparison['exact_recorded_matches']} תואמות בשדות המתועדים בלבד, "
+                     f"{len(comparison['differences'])} עם פער/חסר, "
+                     f"{len(comparison['unmatched_parts'])} ללא התאמה. בסיסי המחיר ותכולת העבודה אינם מאומתים כשקולים.")
+        for row in comparison["differences"]:
+            lines.append(f"• פתח {row['part']}: {', '.join(row['issues'])}")
+        if comparison["reason"] in {"source_totals_unverified", "ambiguous_part_identity"}:
+            lines.append("השוואת המחיר חסומה מפני שסכום או זהות פתח לא אומתו.")
+        lines.append("אין לחשב הפרש מחיר, עלות מלאה או רווח מהצעות אלה. "
+                     "לבקש פנימית אימות מפרט שקול והפרדת ייצור/התקנה, מדידה, הובלה, אחריות ותשלום.")
+    if report.get("comparison_status") == "no_second_candidate":
+        lines.append("אין הצעת מקור נוספת להשוואה לפרויקט זה.")
     lines.append(f"פערים רשומים במקור: {len(report['recorded_gaps'])}.")
     for gap in report["recorded_gaps"]:
         lines.append(f"• {gap['part']}: {gap['gap']} — {gap['action']} ({gap['ref']})")
@@ -611,7 +625,9 @@ def _source_project_audit(message):
     detail = "\n".join(lines)
     detail = _URL.sub("[קישור הוסר]", _PRIVATE.sub("[פרטי קשר הוסרו]", detail))
     return _receipt({"intent": "owner_source_project_audit", "source_read_only": True,
-                     "pricing_source_version": report["pricing_source_version"]}, detail)
+                     "pricing_source_version": report["pricing_source_version"],
+                     "quote_comparisons": report.get("quote_comparisons", []),
+                     "procurement_routes": report.get("procurement_routes", {})}, detail)
 
 
 def _source_kpi_reply(message, context):
