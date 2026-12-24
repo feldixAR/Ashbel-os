@@ -38,12 +38,13 @@ class AcquisitionResult:
 @dataclass
 class WebsiteAnalysisResult:
     url:               str
-    audit_score:       int
-    lead_capture_score: int
+    audit_score:       int | None
+    lead_capture_score: int | None
     top_recommendations: list[str] = field(default_factory=list)
     content_gaps:      list[dict]  = field(default_factory=list)
     priority_plan:     list[dict]  = field(default_factory=list)
     seo:               dict        = field(default_factory=dict)
+    evidence:          dict        = field(default_factory=dict)
 
 
 # ── Main entry points ──────────────────────────────────────────────────────────
@@ -278,6 +279,12 @@ def run_website_analysis(url: str, html: str = "") -> WebsiteAnalysisResult:
         content_gaps=[{"topic": g.topic, "type": g.type, "priority": g.priority} for g in gaps[:8]],
         priority_plan=[{"title": p.title, "type": p.type, "impact": p.estimated_impact,
                         "effort": p.effort} for p in plan[:6]],
+        evidence={"status": audit.evidence_status, "html_sha256": audit.html_sha256,
+                  "title": audit.title or None, "description": audit.description or None,
+                  "canonical_url": audit.canonical_url or None,
+                  "live_fetch_verified": False, "indexing_verified": False,
+                  "lead_delivery_verified": False, "sitewide_coverage_verified": False,
+                  "content_gaps_are_suggestions_only": True},
         seo={
             "missing_city_pages": seo.missing_city_pages[:5],
             "keyword_gaps":       seo.keyword_gaps[:5],

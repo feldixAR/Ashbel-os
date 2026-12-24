@@ -68,23 +68,16 @@ class SEOAgent(BaseAgent):
                                    output={"meta_tags": metas})
 
         if task.action == "analyze_website":
-            site_url = params.get("site_url") or profile.site_url or ""
-            analysis = {}
-            suggestions = []
-            try:
-                from skills.website_growth import site_audit, seo_intelligence
-                audit = site_audit(site_url) if site_url else None
-                if audit:
-                    intel = seo_intelligence(audit, profile.service_areas[:5])
-                    analysis = {"score": audit.score, "title": audit.title,
-                                "missing_schema": intel.missing_schema}
-            except Exception:
-                pass
+            site_url = params.get("site_url") or params.get("url") or profile.site_url or ""
+            from engines.lead_acquisition_engine import run_website_analysis
+            result = run_website_analysis(site_url, params.get("html") or "")
             return ExecutionResult(
-                success=True,
-                message=f"ניתוח אתר: {site_url or profile.name}",
-                output={"site_url": site_url, "analysis": analysis,
-                        "keywords": profile.site_keywords},
+                success=result.evidence["status"] == "page_markup_only",
+                message=("בדיקת HTML שסופק בלבד, לא נתוני אינדוקס או המרות"
+                         if result.audit_score is not None else "אין HTML מרונדר מאומת; הניתוח חלקי או חסום."),
+                output={"site_url": site_url, "analysis": result.evidence,
+                        "audit_score": result.audit_score, "seo": result.seo,
+                        "recommendations": result.top_recommendations},
             )
 
         if task.action == "generate_seo_content":
