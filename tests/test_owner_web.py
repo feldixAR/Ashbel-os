@@ -539,3 +539,251 @@ def test_mixed_spec_preserves_page_references_and_blocks_partial_cost(monkeypatc
     assert evidence["unreadable_pages"] == [2]
     assert evidence["unresolved_pages"] == [4]
     assert evidence["pricing_status"] == "blocked"
+
+
+@pytest.mark.parametrize("fault", [None, "digest", "shared_provider", "wrong_event", "receipt", "source"])
+def test_council_replacement_requires_matching_receipts_and_current_draft(app, monkeypatch, fault):
+    import hashlib
+    old, new = "old CEO draft", "new verified council proposal"
+    digest = lambda value: hashlib.sha256(value.encode()).hexdigest()
+    def event(eid):
+        return {"source": "fixture", "source_ref": "ashbelos:owner-console",
+                "facts": {"spec_revision": "r", "review_roles": ["sales", "finance"],
+                          "owner_review_refs": ["S14"], "ceo_draft_sha256": digest(old)},
+                "output": {"source_fingerprint": "other" if fault == "source" else "snapshot",
+                           "independent_auditor": {"passed": True},
+                           "ai_specialists": {
+                               "status": "qa_verified_advice_only",
+                               "coverage": {"reviewed_refs": ["S14"], "selected_roles": ["sales", "finance"],
+                                            "record_scope": "whole_selected_work_records_contact_redacted",
+                                            "record_digest": "digest"},
+                               "qa": {"passed": True, "status": "provider_checked", "task_id": "qa",
+                                      "provider_response_id": "qa-response", "ceo_passed": True,
+                                      "ceo_draft_sha256": digest(new)},
+                               "specialists": {r: {"status": "completed_advice_only", "task_id": r,
+                                                    "provider_response_id": r+"-response", "next_action": "check"}
+                                               for r in ("sales", "finance")},
+                               "deliberation": {"status": "qa_verified_ceo_synthesis", "ceo_synthesis": {
+                                   "status": "completed_proposal_only", "message": "tampered" if fault == "digest" else new,
+                                   "proposal_sha256": digest(new), "task_id": "ceo",
+                                   "provider_response_id": "qa-response" if fault == "shared_provider" else "ceo-response",
+                                   "revision_task_ids": {"sales": "sales", "finance": "finance"}}}}}}
+    monkeypatch.setattr(owner_chat.runtime, "get_event", event)
+    with app.app_context():
+        response, status = ok({"message": old, "owner_model_prose": True,
+                               "event_ids": ["event"], "draft_review_event_id": "other" if fault == "wrong_event" else "event",
+                               "verified_tool_receipts": ["safe receipt"] if fault == "receipt" else []})
+        response, status = owner_chat._web_evidence(response, status, "fixture",
+            {"snapshot_sha256": "snapshot", "governing_spec": {"revision": "r"}})
+        data = response.get_json()["data"]
+        assert (data["message"] == new) is (fault is None)
+        assert (data["evidence"]["ceo_draft_status"] == "verified") is (fault is None)
+        if fault == "receipt":
+            assert "safe receipt" in data["message"]
+
+
+@pytest.mark.parametrize("fault", [None, "source", "qa", "task"])
+def test_department_history_only_exposes_source_verified_review(app, monkeypatch, fault):
+    result = {"status": "completed_advice_only", "task_id": "fin",
+              "provider_response_id": "fin-response", "assessment": "revised assessment",
+              "next_action": "internal action", "missing": ["cost"], "evidence_refs": ["S14"],
+              "revision_reason": "peer evidence"}
+    initial = {**result, "assessment": "first assessment", "task_id": "fin" if fault == "task" else "first",
+               "provider_response_id": "first-response"}
+    monkeypatch.setattr(owner_chat.runtime, "get_event", lambda eid: {
+        "source": "fixture", "source_ref": "ashbelos:owner-console",
+        "facts": {"spec_revision": "r", "review_roles": ["finance"], "owner_review_refs": ["S14"]},
+        "output": {"source_fingerprint": "other" if fault == "source" else "snapshot",
+                   "independent_auditor": {"passed": True},
+                   "ai_specialists": {
+                       "status": "qa_verified_advice_only",
+                       "coverage": {"reviewed_refs": ["S14"], "selected_roles": ["finance"],
+                                    "record_scope": "whole_selected_work_records_contact_redacted", "record_digest": "d"},
+                       "qa": {"passed": fault != "qa", "status": "provider_checked",
+                              "task_id": "qa", "provider_response_id": "qa-response"},
+                       "specialists": {"finance": result},
+                       "deliberation": {"status": "qa_verified_two_pass", "initial": {"finance": initial},
+                                        "revisions": {"finance": result}}}}})
+    with app.app_context():
+        response, status = ok({"message": "reply", "event_ids": ["event"]})
+        response, status = owner_chat._web_evidence(response, status, "fixture",
+            {"snapshot_sha256": "snapshot", "governing_spec": {"revision": "r"}})
+        view = response.get_json()["data"]["evidence"]["runs"][0]["specialists"][0]
+    if fault in {"source", "qa"}:
+        assert "department_result" not in view
+    else:
+        detail = view["department_result"]
+        assert detail["assessment"] == "revised assessment"
+        assert ("initial" in detail) is (fault is None)
+        if fault is None:
+            assert detail["initial"]["assessment"] == "first assessment"
+            assert detail["revision_reason"] == "peer evidence"
+
+
+def test_direct_department_keeps_requested_role_first_and_cross_domain():
+    assert owner_chat._domain_roles("למחלקת כספים: מה כדאי לעשות?", None, []) == ("finance",)
+    roles = owner_chat._domain_roles("למחלקת הנדסה ורכש: מה ההשפעה על הרווח?", None, [])
+    assert roles == ("engineering", "procurement", "finance")
+
+
+def test_explicit_full_council_routes_once_without_classifier(app, monkeypatch):
+    from services.business_events.ai_specialists import ROLES
+    review = Mock(return_value={"message": "source-only", "event_id": "event"})
+    classifier = Mock(side_effect=AssertionError("full review must use existing read-only route"))
+    monkeypatch.setattr(owner_chat, "_review", review)
+    monkeypatch.setattr(owner_chat, "_model_answer", classifier)
+    with app.app_context():
+        response, status = owner_chat._respond_context("סקירת הנהלה מלאה", {}, "fixture", {},
+                                                        "ashbelos:owner-console")
+    assert status == 200 and response.get_json()["data"]["message"] == "source-only"
+    assert review.call_count == 1 and tuple(review.call_args.kwargs["roles"]) == ROLES
+    classifier.assert_not_called()
+
+
+def test_full_council_partial_results_are_not_claimed_complete(app, monkeypatch):
+    from services.business_events.ai_specialists import ROLES
+    monkeypatch.setattr(owner_chat.runtime, "get_event", lambda eid: {
+        "source": "fixture", "source_ref": "ashbelos:owner-console",
+        "facts": {"review_scope": "portfolio", "owner_question": "סקירת הנהלה מלאה",
+                  "review_roles": list(ROLES), "spec_revision": "r"},
+        "output": {"source_fingerprint": "snapshot", "independent_auditor": {"passed": True},
+                   "ai_specialists": {"status": "blocked", "reason": "full_council_gate_or_role_coverage_unverified",
+                                      "specialists": {}}}})
+    with app.app_context():
+        response, status = ok({"message": "source-only", "event_ids": ["event"]})
+        response, status = owner_chat._web_evidence(response, status, "fixture",
+            {"snapshot_sha256": "snapshot", "governing_spec": {"revision": "r"}})
+        data = response.get_json()["data"]
+    assert "סקירת מומחים מלאה לא אומתה" in data["message"]
+    coverage = data["evidence"]["runs"][0]["council_coverage"]
+    assert coverage["requested"] == list(ROLES) and not coverage["verified"] and not coverage["portfolio_complete"]
+
+
+def test_owner_console_lead_report_real_writer_readback_and_replay(app, monkeypatch):
+    """Business scenario with the real web/lead writer; only Google/model edges faked."""
+    import json
+    from google.oauth2.service_account import Credentials
+    from google.auth.transport import requests as auth_requests
+    from services.integrations import governing_spec
+
+    workbook = "isolated-sheet-fixture-1234567"
+    prospect = {"id": "FIXTURE-LEAD-001", "name": "משפחת בדיקה",
+                "range": "'לידים'!A16:AE16"}
+    row = [""] * 44
+    row[1], row[7], row[10], row[11], row[12], row[19] = (
+        "מעקב", prospect["name"], "לבדוק התקדמות", "היסטוריה קיימת",
+        prospect["id"], "03/12/2026")
+    row[42], row[43] = "קישור קודם ללא שינוי", "existing-event-fixture"
+    original = row[:]
+    writes = []
+    reads = []
+    def response(payload):
+        result = Mock()
+        result.json.return_value = payload
+        return result
+
+    class SheetSession:
+        def __init__(self, creds): pass
+        def __enter__(self): return self
+        def __exit__(self, *_): return False
+        def get(self, url, **kw):
+            assert workbook in url and kw["allow_redirects"] is False
+            if "/values/" in url:
+                reads.append(row[:])
+                return response({"values": [row[:31]]})
+            return response({"sheets": [{"properties": {"title": "לידים", "sheetId": 123}}]})
+        def post(self, url, **kw):
+            assert workbook in url and url.endswith(":batchUpdate")
+            change = kw["json"]["requests"][0]["findReplace"]
+            r = change["range"]
+            assert r["sheetId"] == 123 and r["startRowIndex"] == 15 and r["endRowIndex"] == 16
+            col = r["startColumnIndex"]
+            assert r["endColumnIndex"] == col + 1 and row[col] == change["find"]
+            assert change["matchEntireCell"] and not change["includeFormulas"]
+            row[col] = change["replacement"]
+            writes.append(col)
+            return response({"replies": [{"findReplace": {"occurrencesChanged": 1}}]})
+
+    monkeypatch.setattr(Credentials, "from_service_account_info", lambda *a, **kw: object())
+    monkeypatch.setattr(auth_requests, "AuthorizedSession", SheetSession)
+    monkeypatch.setenv("ASHBEL_CRM_WRITEBACK_SERVICE_ACCOUNT_JSON",
+                       json.dumps({"type": "service_account", "token_uri": "https://oauth2.googleapis.com/token"}))
+    monkeypatch.setenv("ASHBEL_SOURCE_SPREADSHEET_ID", workbook)
+    monkeypatch.setenv("ASHBEL_CRM_WRITEBACK_SOURCE", "isolated_fixture")
+    monkeypatch.setattr(owner_chat.runtime, "enabled", lambda: True)
+    context = {"health": "read_ok", "snapshot_sha256": "crm-fixture",
+               "spreadsheet_id": workbook, "actions": [], "decisions": [],
+               "capacity_state": "confirmed", "prospect_records": [prospect]}
+    live = Mock(return_value=context)
+    monkeypatch.setattr(owner_chat, "load_business_context", live)
+    policy = Mock(return_value={"health": "read_ok", "revision": "fixture-v1.14", "text": "fixture"})
+    monkeypatch.setattr(governing_spec, "load_governing_spec", policy)
+    fact = "חייגתי למשפחת בדיקה היום ולא ענו"
+    monkeypatch.setattr(owner_chat, "_model_answer",
+                        lambda *a, **kw: {"intent": "update", "fact": fact, "subject": None})
+    client = app.test_client()
+    csrf = login(client)
+    cid = new(client, csrf)
+
+    # Auth and original write gate cannot be bypassed.
+    monkeypatch.setenv("ASHBEL_CRM_WRITEBACK_ENABLED", "false")
+    assert send(client, csrf, cid, fact).status_code == 409
+    assert not writes
+    monkeypatch.setenv("ASHBEL_CRM_WRITEBACK_ENABLED", "true")
+    assert send(client, {"Origin": BASE}, cid, fact).status_code == 401
+    assert not writes
+    policy.return_value = {"health": "read_ok", "revision": ""}
+    assert send(client, csrf, cid, fact).status_code == 503
+    assert not writes
+    policy.return_value = {"health": "read_ok", "revision": "fixture-v1.14", "text": "fixture"}
+
+    rid = str(uuid.uuid4())
+    first = send(client, csrf, cid, fact, rid)
+    assert first.status_code == 200, first.json
+    data = first.json["data"]
+    assert data["subject"] == prospect["name"] and data["crm_cell"] == "'לידים'!L16"
+    assert "אין מענה" in data["message"] and "נרשם ונקרא בחזרה" in data["message"]
+    assert "עדיפות לאחר העדכון" in data["message"] or "לא אומתה כרגע פעולה בעדיפות מיידית" in data["message"]
+    assert data["evidence"]["spec_revision"] == "fixture-v1.14"
+    assert data["evidence"]["qa_scope"] == "not_verified"
+    assert row[11].startswith(original[11] + "\n")
+    assert row[11].count("[ashbel-lead-contact:") == 1
+    assert writes == [11, 1, 19] and reads[-1] == row
+    assert all(row[i] == original[i] for i in range(44) if i not in {1, 11, 19})
+
+    # Same request ID uses the stored receipt; new request re-reads but writes zero.
+    assert send(client, csrf, cid, fact, rid).json["data"] == data
+    again = send(client, csrf, cid, fact)
+    assert again.status_code == 200 and again.json["data"]["crm_cell"] == data["crm_cell"]
+    assert writes == [11, 1, 19] and row[11].count("[ashbel-lead-contact:") == 1
+    assert live.call_count >= 4
+
+
+def test_owner_console_routes_explicit_lead_calendar_check_without_model(app, monkeypatch):
+    from services.integrations import governing_spec, lead_writeback
+    prospect = {"id": "FIXTURE-LEAD-001", "name": "משפחת בדיקה",
+                "range": "'לידים'!A16:AE16"}
+    monkeypatch.setenv("ASHBEL_CRM_WRITEBACK_SOURCE", "isolated_fixture")
+    monkeypatch.setattr(owner_chat.runtime, "enabled", lambda: True)
+    monkeypatch.setattr(owner_chat, "load_business_context", lambda: {
+        "health": "read_ok", "snapshot_sha256": "fixture", "prospect_records": [prospect]})
+    monkeypatch.setattr(governing_spec, "load_governing_spec", lambda: {
+        "health": "read_ok", "revision": "fixture-v1.14"})
+    model = Mock(side_effect=AssertionError("direct authorized tool needs no model"))
+    monkeypatch.setattr(owner_chat, "_model_answer", model)
+    tool = Mock(return_value={"status": "verified", "event_id": "fixture-event",
+        "start": "2026-12-03T09:30:00+02:00", "crm_cell": "'לידים'!AQ16:AR16",
+        "crm_written": False, "calendar_written": False})
+    monkeypatch.setattr(lead_writeback, "reconcile_owner_lead_calendar", tool)
+    client = app.test_client()
+    csrf = login(client)
+    cid = new(client, csrf)
+    result = send(client, csrf, cid, "בדוק את היומן של FIXTURE-LEAD-001")
+    assert result.status_code == 200 and "ללא כתיבה" in result.json["data"]["message"]
+    assert result.json["data"]["crm_cell"] == "'לידים'!AQ16:AR16"
+    assert tool.call_args.kwargs["allow_write"] is False
+    assert send(client, csrf, cid, "סנכרן יומן של FIXTURE-LEAD-001").status_code == 200
+    assert tool.call_args.kwargs["allow_write"] is True
+    tool.return_value = {"status": "blocked", "reason": "calendar_not_connected"}
+    assert send(client, csrf, cid, "אמת יומן של FIXTURE-LEAD-001").status_code == 409
+    model.assert_not_called()

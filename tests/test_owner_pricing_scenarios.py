@@ -105,3 +105,52 @@ def test_exact_grouped_amounts_and_explicit_discount():
 
 def test_conflicting_statement_before_scenario_blocks():
     assert evaluate_owner_scenario("התקנה אינה 900. " + MESSAGE, 3201, SCENARIO)["status"] == "blocked"
+
+
+def _cashflow_message(receipt_date="2026-12-24"):
+    return ("בדוק תרחיש תזרים: התחלה 2026-12-24; יתרת פתיחה 0; רזרבה 2000; "
+            "סכומים כולל מע״מ; תקבול " + receipt_date + " 95,000; "
+            "תשלום 2026-12-25 77,114; תשלום 2026-12-27 7,000")
+
+
+def test_owner_cashflow_reuses_finance_and_detects_intraweek_gap():
+    from services.business_events.departments import parse_owner_cashflow, cashflow_scenario
+    good = cashflow_scenario(parse_owner_cashflow(_cashflow_message()))
+    bad = cashflow_scenario(parse_owner_cashflow(_cashflow_message("2026-12-26")))
+    assert good["status"] == "covered_in_scenario" and good["funding_gap_agorot"] == 0
+    assert bad["status"] == "blocked_funding_gap"
+    assert bad["first_shortfall_date"] == "2026-12-25"
+    assert bad["funding_gap_agorot"] == 7_911_400
+    assert good["closing_balance_agorot"] == bad["closing_balance_agorot"] == 1_088_600
+    assert good["weekly_closing_agorot"] == bad["weekly_closing_agorot"]
+    assert not good["verified_forecast"] and not bad["verified_forecast"]
+
+
+@pytest.mark.parametrize("change", [
+    lambda s: s.replace("סכומים כולל מע״מ; ", ""),
+    lambda s: s.replace("77,114", "77,114–80,000"),
+    lambda s: s + "; תשלום 2026-12-25 77,114",
+    lambda s: s.replace("יתרת פתיחה 0; ", ""),
+])
+def test_owner_cashflow_rejects_missing_ambiguous_or_duplicate_input(change):
+    from services.business_events.departments import parse_owner_cashflow
+    assert parse_owner_cashflow(change(_cashflow_message())) is None
+
+
+def test_owner_cashflow_reply_is_read_only_and_never_model_or_dispatch():
+    from flask import Flask
+    from unittest.mock import patch
+    from api.routes import owner_chat
+    with Flask(__name__).app_context(), \
+            patch.object(owner_chat, "_model_answer") as model, \
+            patch.object(owner_chat, "_execute_plan") as execute:
+        for msg, expected in [(_cashflow_message(), "covered_in_scenario"),
+                              (_cashflow_message("2026-12-26"), "blocked_funding_gap"),
+                              (_cashflow_message().replace("רזרבה 2000; ", ""), "invalid_or_incomplete")]:
+            response, status = owner_chat._respond_context(
+                msg, {}, "fixture", {}, "ashbelos:owner-console")
+            data = response.get_json()["data"]
+            assert status == 200 and data["cashflow_status"] == expected
+            assert data["source_read_only"] is True
+        model.assert_not_called()
+        execute.assert_not_called()

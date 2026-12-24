@@ -489,7 +489,13 @@ def respond(text, state, *, source_ref=SOURCE_REF):
 
 def _domain_roles(message, item, requested):
     """Trusted minimum expertise for critical business domains; model choices supplement it."""
-    preferred = []
+    direct = re.match(r"^למחלקת ([^:\n]+):", message)
+    preferred = list({
+        "מכירות": ("sales",), "כספים": ("finance",),
+        "שיווק ואסטרטגיה": ("marketing", "strategy"),
+        "הנדסה ורכש": ("engineering", "procurement"),
+        "ביצוע": ("operations",), "לשכה וידע": ("pmo", "knowledge"),
+    }.get(direct.group(1), ())) if direct else []
     growth = re.search(r"שיווק|פרסום|מודעות|ממומן|פייסבוק|אינסטגרם|נוכחות ברשת|אתר אינטרנט|אסטרטגי|עוד (?:עבודות|פרויקטים|לקוחות|עסקאות)|להגדיל (?:את )?(?:המכירות|הצבר)|קמפיין|פוסטים?", message)
     if growth:
         preferred.extend(("marketing", "strategy", "finance", "sales"))
@@ -573,7 +579,7 @@ def _explicit_source_status(message, items):
 
 def _source_project_audit(message):
     """Explicit internal read-only diagnostic, not a substitute for AI."""
-    match = re.fullmatch(r"(?:בדוק פערי מפרט של|מה פערי המפרט של|בדוק מפרט ועלויות של) (.{1,80}?)\s*[?]?", message)
+    match = re.fullmatch(r"(?:בדוק פערי מפרט של|מה פערי המפרט של|בדוק מפרט ועלויות של|השווה הצעות ספקים של|השווה הצעות מחיר של) (.{1,80}?)\s*[?]?", message)
     if not match:
         return None
     from services.integrations.pricing_reference import audit_project_spec
@@ -595,6 +601,20 @@ def _source_project_audit(message):
                          + ", ".join(q["price_types"]) + ". לא עלות נוכחית מאומתת.")
         else:
             lines.append(f"{q['quote']}: סכום המקור לא תואם לבקרה; אין להשתמש בו.")
+    for comparison in report.get("quote_comparisons", []):
+        left, right = comparison["quotes"]
+        lines.append(f"השוואה {left} מול {right}: {comparison['matched_parts']} קבוצות פתחים "
+                     f"עם זהות תואמת; {comparison['exact_recorded_matches']} תואמות בשדות המתועדים בלבד, "
+                     f"{len(comparison['differences'])} עם פער/חסר, "
+                     f"{len(comparison['unmatched_parts'])} ללא התאמה. בסיסי המחיר ותכולת העבודה אינם מאומתים כשקולים.")
+        for row in comparison["differences"]:
+            lines.append(f"• פתח {row['part']}: {', '.join(row['issues'])}")
+        if comparison["reason"] in {"source_totals_unverified", "ambiguous_part_identity"}:
+            lines.append("השוואת המחיר חסומה מפני שסכום או זהות פתח לא אומתו.")
+        lines.append("אין לחשב הפרש מחיר, עלות מלאה או רווח מהצעות אלה. "
+                     "לבקש פנימית אימות מפרט שקול והפרדת ייצור/התקנה, מדידה, הובלה, אחריות ותשלום.")
+    if report.get("comparison_status") == "no_second_candidate":
+        lines.append("אין הצעת מקור נוספת להשוואה לפרויקט זה.")
     lines.append(f"פערים רשומים במקור: {len(report['recorded_gaps'])}.")
     for gap in report["recorded_gaps"]:
         lines.append(f"• {gap['part']}: {gap['gap']} — {gap['action']} ({gap['ref']})")
@@ -605,7 +625,9 @@ def _source_project_audit(message):
     detail = "\n".join(lines)
     detail = _URL.sub("[קישור הוסר]", _PRIVATE.sub("[פרטי קשר הוסרו]", detail))
     return _receipt({"intent": "owner_source_project_audit", "source_read_only": True,
-                     "pricing_source_version": report["pricing_source_version"]}, detail)
+                     "pricing_source_version": report["pricing_source_version"],
+                     "quote_comparisons": report.get("quote_comparisons", []),
+                     "procurement_routes": report.get("procurement_routes", {})}, detail)
 
 
 def _source_kpi_reply(message, context):
@@ -630,9 +652,72 @@ def _source_kpi_reply(message, context):
     return _receipt({"intent": "owner_source_kpi_only", "source_read_only": True}, detail)
 
 
+def _source_cashflow_reply(message):
+    """Use the existing finance calculator, without invoking AI or writing CRM."""
+    from services.business_events.departments import (
+        owner_cashflow_requested, parse_owner_cashflow, cashflow_scenario)
+    if not owner_cashflow_requested(message):
+        return None
+    scenario = parse_owner_cashflow(message)
+    result = cashflow_scenario(scenario)
+    if result["status"] == "invalid_or_incomplete":
+        return _receipt({"intent": "owner_cashflow_scenario", "source_read_only": True,
+                         "cashflow_status": "invalid_or_incomplete"},
+                        "התרחיש חסר או עמום. נדרשים מועד התחלה, יתרת פתיחה, רזרבה, "
+                        "סכומים כולל מע״מ ותאריך וסכום לכל תקבול ותשלום. "
+                        "לא חושבה יתרה ולא הונחו סכומים חסרים כאפס.")
+    gap = result["funding_gap_agorot"] / 100
+    minimum = result["minimum_balance_agorot"] / 100
+    closing = result["closing_balance_agorot"] / 100
+    detail = "בדיקת תזרים ממוחשבת ל־13 שבועות — תרחיש בלבד, ללא AI.\n"
+    if result["status"] == "blocked_funding_gap":
+        detail += (f"פער מימון מרבי כולל רזרבה: ₪{gap:,.2f}; "
+                   f"פער ראשון ביום {result['first_shortfall_date']}. "
+                   "אין להמליץ על התחייבות לפני שינוי תנאי התשלום ואימות הכיסוי.\n")
+    else:
+        detail += "התשלומים שהוזנו מכוסים בתרחיש לפי מועדיהם בלבד. אין אישור להתחייב.\n"
+    detail += (f"יתרת מינימום ₪{minimum:,.2f}; יתרת סיום ₪{closing:,.2f}. "
+               "לא אומתו גבייה, תנאי ספק, שלמות תשלומי מע״מ, יתר התחייבויות או רווח בפועל.")
+    return _receipt({"intent": "owner_cashflow_scenario", "source_read_only": True,
+                     "cashflow_status": result["status"], "cashflow_scenario": result}, detail)
+
+
 def _respond_context(message, state, source, context, source_ref):
     transport = {} if source_ref == SOURCE_REF else {"source_ref": source_ref}
     if source_ref == "ashbelos:owner-console":
+        # A bounded direct tool for explicit reconciliation of the existing
+        # event, not a general natural-language instruction to create/move one.
+        calendar_intent = re.fullmatch(
+            r"(?:בדוק|אמת|סנכרן) (?:את )?(?:קישור |אירוע |סנכרון )?ה?יומן (?:של |לליד )?([A-Za-z0-9_-]{6,70})[?.]?", message)
+        if calendar_intent:
+            from services.integrations.lead_writeback import reconcile_owner_lead_calendar
+            matches = [r for r in context.get("prospect_records", [])
+                       if r.get("id") == calendar_intent.group(1)]
+            if len(matches) != 1:
+                return _error("לא זוהה ליד ייחודי ב־CRM.", 422)
+            lead = matches[0]
+            receipt = reconcile_owner_lead_calendar(lead, context, source_ref=source_ref,
+                                                    allow_write=message.startswith("סנכרן "))
+            if receipt.get("status") != "verified":
+                return _error("קישור היומן לא אומת: " + str(receipt.get("reason") or "unknown")
+                              + ". לא נוצר או הוזז אירוע.", 409)
+            return _receipt({"intent": "owner_lead_calendar_verified",
+                             "crm_cell": receipt["crm_cell"]},
+                            f"אומת מול היומן וה־CRM: {lead['id']} | {receipt['start']} | אירוע {receipt['event_id']}. "
+                            + ("הקישור עודכן ונקרא בחזרה." if receipt.get("crm_written") or receipt.get("calendar_written")
+                               else "הקישור הקיים נשמר ללא כתיבה נוספת."), lead["name"])
+        cashflow = _source_cashflow_reply(message)
+        if cashflow is not None:
+            return cashflow
+        from services.business_events.ai_specialists import full_council_question, ROLES as COUNCIL_ROLES
+        if full_council_question(message):
+            # Read-only review on the existing source/queue, no classifier
+            # action or additional scheduler. The runtime gates model access.
+            data = _review(source, context, scope="portfolio", roles=COUNCIL_ROLES,
+                           question=message, source_ref=source_ref)
+            if not data:
+                return _error("סקירת ההנהלה טרם אומתה.", 503)
+            return _receipt(data, data["message"])
         kpi = _source_kpi_reply(message, context)
         if kpi is not None:
             return kpi
@@ -653,7 +738,8 @@ def _respond_context(message, state, source, context, source_ref):
                     view = overview(context, context["governing_spec"])
                 except ValueError:
                     return _error("אין אימות עדכני לנתוני ההנהלה.", 503)
-                return _receipt({"intent": "owner_source_marketing_only", "source_read_only": True},
+                return _receipt({"intent": "owner_source_marketing_only", "source_read_only": True,
+                                 "marketing_plan": view["marketing_plan"], "source_revision": view["revision"]},
                                 "בדיקה לפי כללי העסק, ללא הפעלת מומחים.\n" + view["marketing"] +
                                 "\n" + view["experiment"] + "\n" + view["measure"])
             continuing_tasks = (state.get("last_intent") == "owner_source_tasks_only" and
@@ -803,6 +889,12 @@ def _execute_plan(plan, source, context, items, item, state, message, *, source_
                                      scenario=plan.get("scenario"))
         if analysis["status"] != "reference_only":
             details = ", ".join(str(part.get("line")) for part in analysis.get("missing", []))
+            if analysis.get("reason") == "owner_opening_coverage_unverified":
+                return _receipt({"intent": "business_pricing", "pricing_status": "blocked",
+                                 "pricing_reason": analysis["reason"]},
+                                "לא אומתה התאמה בין כל הפתחים המפורשים לחילוץ המפרט. "
+                                "יש לברר את הסדרה, המידות והכמות לכל פתח לפני חישוב סכום. "
+                                "לא חושב מחיר חלקי כמחיר כולל.")
             return _receipt({"intent": "business_pricing", "pricing_status": "blocked",
                              "pricing_reason": analysis.get("reason")},
                             "אי אפשר לתמחר את כל הפתחים על סמך המחירון הנוכחי. "
@@ -830,7 +922,9 @@ def _execute_plan(plan, source, context, items, item, state, message, *, source_
         text += "\nלא ניתן לשלוח הצעה מחייבת.\nמקור: " + analysis["source"]
         return _receipt({"intent": "business_pricing", "pricing_status": "reference_only",
                          "scenario_status": (analysis.get("scenario") or {}).get("status"),
-                         "source_url": analysis["source"]}, text)
+                         "source_url": analysis["source"],
+                         "pricing_source_version": analysis["pricing_source_version"],
+                         "opening_evidence_scope": analysis["opening_evidence_scope"]}, text)
     if route == "external_action":
         return _error("כדי לפנות או להתחייב צריך אישור לפעולה המדויקת. אפשר להכין טיוטה כאן.", 403)
     if route == "call_brief":
@@ -964,6 +1058,7 @@ def _web_evidence(response, status, source, context):
     ids = list(dict.fromkeys([*(data.get("event_ids") or []),
                               *([data["event_id"]] if data.get("event_id") else [])]))
     advice = []
+    council_replacements = {}
     for eid in ids:
         event = runtime.get_event(eid) or {}
         if event.get("source") != source or event.get("source_ref") != "ashbelos:owner-console":
@@ -981,7 +1076,13 @@ def _web_evidence(response, status, source, context):
         source_refs = coverage.get("reviewed_refs") or []
         facts = event.get("facts") or {}
         declared_refs = facts.get("owner_review_refs") or []
-        required_roles = (facts.get("review_roles") or [])[:2]
+        # An expanded council must cover every explicitly requested role in its
+        # bounded batch; never present a partial batch as verified coverage.
+        from services.business_events.ai_specialists import full_council_requested, ROLES as COUNCIL_ROLES
+        full = full_council_requested(event)
+        blocked = coverage.get("blocked_roles") or {}
+        required_roles = ([r for r in COUNCIL_ROLES if r not in blocked] if full
+                          else (facts.get("review_roles") or [])[:4 if len(selected_roles) > 2 else 2])
         assurance = (bool(source_refs and coverage.get("record_digest") and selected_roles)
                      and coverage.get("record_scope") == "whole_selected_work_records_contact_redacted"
                      and set(declared_refs).issubset(source_refs)
@@ -994,12 +1095,18 @@ def _web_evidence(response, status, source, context):
                      and ai_qa.get("provider_response_id") not in provider_ids
                      and out.get("source_fingerprint") == context.get("snapshot_sha256")
                      and facts.get("spec_revision") == context["governing_spec"]["revision"])
+        if full:
+            assurance = (assurance and coverage.get("role_scope") == "full_existing_contracts"
+                         and set(coverage.get("requested_roles") or []) == set(COUNCIL_ROLES)
+                         and blocked == ({"marketing": "marketing_paused"} if context.get("marketing_paused") else {})
+                         and set(selected_roles) == set(required_roles)
+                         and ai.get("status") == "qa_verified_advice_only" and audit.get("passed") is True)
         run = {"event_id": eid, "trace_id": event.get("trace_id"),
                "status": event.get("status"),
                "deterministic_roles": sorted(out.get("departments", {})),
                "deterministic_qa": audit.get("passed") is True,
                "model_status": ai.get("status", "not_run"),
-               "model_qa": ai_qa.get("passed") is True and (not facts.get("ceo_draft_sha256") or assurance),
+               "model_qa": ai_qa.get("passed") is True and (not (facts.get("ceo_draft_sha256") or full) or assurance),
                "qa_task_id": ai_qa.get("task_id"),
                "qa_provider_response_id": ai_qa.get("provider_response_id"),
                "qa_model": ai_qa.get("model"),
@@ -1012,6 +1119,38 @@ def _web_evidence(response, status, source, context):
                "ceo_draft_reason": ai_qa.get("ceo_reason"),
                "source_and_role_assurance": assurance, "coverage": coverage,
                "specialists": []}
+        if full:
+            run["council_coverage"] = {
+                "requested": list(COUNCIL_ROLES), "selected": selected_roles,
+                "blocked": blocked, "verified": actual_roles if assurance and ai_qa.get("passed") is True else [],
+                "status": "reviewed_selected_records_only" if assurance and ai_qa.get("passed") is True else "not_verified",
+                "portfolio_complete": False}
+            if run["council_coverage"]["status"] == "not_verified":
+                data["message"] += "\n\nסקירת מומחים מלאה לא אומתה; אין להציג כיסוי מלא."
+            else:
+                data["message"] += ("\n\nנבדקו " + str(len(actual_roles)) + " מתוך " + str(len(COUNCIL_ROLES)) +
+                                    " תחומי המומחיות הקיימים, על הרשומות שנבחרו בלבד." +
+                                    (" שיווק מושהה ולא הופעל." if blocked else ""))
+        deliberation = ai.get("deliberation") or {}
+        proposal = deliberation.get("ceo_synthesis") or {}
+        proposal_message = proposal.get("message")
+        # Bind the replacement to the current event, original draft, source,
+        # specialist receipts, independent CEO invocation and separate QA.
+        if (assurance and audit.get("passed") is True and ai.get("status") == "qa_verified_advice_only"
+                and deliberation.get("status") == "qa_verified_ceo_synthesis"
+                and proposal.get("status") == "completed_proposal_only"
+                and ai_qa.get("passed") is True and ai_qa.get("ceo_passed") is True
+                and isinstance(proposal_message, str) and proposal_message
+                and proposal.get("proposal_sha256") == ai_qa.get("ceo_draft_sha256")
+                    == hashlib.sha256(proposal_message.encode()).hexdigest()
+                and proposal.get("task_id") and proposal.get("provider_response_id")
+                and proposal["task_id"] not in [ai_qa.get("task_id"), *[specialists[r]["task_id"] for r in actual_roles]]
+                and proposal["provider_response_id"] not in [ai_qa.get("provider_response_id"), *provider_ids]
+                and proposal.get("revision_task_ids") == {r: specialists[r]["task_id"] for r in actual_roles}
+                and facts.get("ceo_draft_sha256")):
+            council_replacements[eid] = (facts["ceo_draft_sha256"], proposal_message)
+            run["ceo_synthesis_task_id"] = proposal["task_id"]
+            run["ceo_synthesis_provider_response_id"] = proposal["provider_response_id"]
         for role, finding in (ai.get("specialists") or {}).items():
             run["specialists"].append({"role": role, "status": finding.get("status"),
                                        "task_id": finding.get("task_id"),
@@ -1025,6 +1164,31 @@ def _web_evidence(response, status, source, context):
                     and finding.get("status") == "completed_advice_only"):
                 run["specialists"][-1]["verified_next_action"] = finding.get("next_action", "")
                 advice.append(f"{role}: {finding.get('next_action', '')}")
+                # Department drill-down is restricted to independently verified,
+                # source-bound receipts. Never display model payloads on failure.
+                if assurance and audit.get("passed") is True:
+                    view = run["specialists"][-1]
+                    view["department_result"] = {
+                        "assessment": finding.get("assessment", ""),
+                        "next_action": finding.get("next_action", ""),
+                        "missing": finding.get("missing", []),
+                        "evidence_refs": finding.get("evidence_refs", []),
+                    }
+                    initial = (deliberation.get("initial") or {}).get(role) or {}
+                    revision = (deliberation.get("revisions") or {}).get(role) or {}
+                    if (deliberation.get("status") in {"qa_verified_two_pass", "qa_verified_ceo_synthesis"}
+                            and initial.get("status") == "completed_advice_only"
+                            and initial.get("task_id") and initial.get("provider_response_id")
+                            and initial["task_id"] not in [ai_qa.get("task_id"), *[specialists[r]["task_id"] for r in actual_roles]]
+                            and initial["provider_response_id"] not in [ai_qa.get("provider_response_id"), *provider_ids]
+                            and revision == finding and finding.get("revision_reason")
+                            and set(initial.get("evidence_refs") or []).issubset(source_refs)):
+                        view["department_result"]["initial"] = {
+                            "assessment": initial.get("assessment", ""),
+                            "next_action": initial.get("next_action", ""),
+                            "task_id": initial["task_id"],
+                        }
+                        view["department_result"]["revision_reason"] = finding["revision_reason"]
         evidence["runs"].append(run)
     if evidence["runs"] and all(r["deterministic_qa"] for r in evidence["runs"]):
         evidence["qa_scope"] = "deterministic_event_review"
@@ -1036,6 +1200,10 @@ def _web_evidence(response, status, source, context):
     if generated_reply:
         digest = hashlib.sha256(data["message"].encode()).hexdigest()
         draft_event_id = data.pop("draft_review_event_id", None)
+        replacement = council_replacements.get(draft_event_id)
+        if replacement and replacement[0] == digest and not data.get("verified_tool_receipts"):
+            data["message"] = replacement[1]
+            digest = hashlib.sha256(data["message"].encode()).hexdigest()
         draft_verified = any(r["event_id"] == draft_event_id and r["deterministic_qa"] and r["model_qa"]
                              and r["model_status"] == "qa_verified_advice_only"
                              and r["source_and_role_assurance"]

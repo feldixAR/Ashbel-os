@@ -53,7 +53,7 @@ BUSINESS_PROFILES: Dict[str, BusinessProfile] = {
         },
         outreach_channels=["whatsapp","email","sms"],
         avg_deal_size=15000,
-        site_url="https://ashbel-aluminum.co.il",
+        site_url="https://www.alumashbel.co.il/",
         site_keywords=["אלומיניום","חלונות אלומיניום","דלתות אלומיניום","פרגולה אלומיניום","קבלן אלומיניום"],
         service_areas=["תל אביב","רמת גן","הרצליה","נתניה","ירושלים","חיפה","ראשון לציון","רחובות","נס ציונה"],
         top_offers=["ייעוץ חינם","מדידה ללא עלות","אחריות 5 שנים","התקנה מקצועית כלולה"],

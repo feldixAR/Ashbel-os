@@ -265,6 +265,7 @@ def _business_review(runtime, source, context, item, review, source_ref, *, area
                   **({"areas": list(areas)} if areas else {}),
                   **({"review_roles": list(roles)} if roles is not None else {}),
                   **({"owner_question": owner_question} if owner_question else {}),
+                  **({"spec_revision": spec_revision} if source_ref == "ashbelos:owner-console" and spec_revision else {}),
                   **({"ceo_draft_sha256": draft_digest, "owner_review_refs": refs, "spec_revision": spec_revision} if draft_digest else {}),
                   **({"owner_defer_models": True} if defer_models else {})},
     })

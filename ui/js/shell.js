@@ -97,7 +97,47 @@ const Shell = (() => {
     const openDesk = document.getElementById('deskOpen');
     const nav = document.getElementById('deskNav');
     const body = document.getElementById('deskBody');
-    let generation = 0;
+    let generation = 0, latestEvidence = null;
+    const departmentRoles = {
+      'מכירות':['sales'], 'שיווק ואסטרטגיה':['marketing','strategy'],
+      'כספים':['finance'], 'הנדסה ורכש':['engineering','procurement','pricing'],
+      'ביצוע':['operations'], 'לשכה וידע':['pmo','knowledge']
+    };
+    const roleNames = {sales:'מכירות',marketing:'שיווק',strategy:'אסטרטגיה',
+      finance:'כספים',engineering:'הנדסה',procurement:'רכש',pricing:'תמחור',
+      operations:'ביצוע',pmo:'לשכה',knowledge:'ידע'};
+    function departmentResults(section, parent) {
+      add(parent,'h3','תוצרי מומחים מהתשובה האחרונה');
+      const roles = departmentRoles[section];
+      const runs = latestEvidence?.runs || [];
+      const results = runs.flatMap(r => (r.specialists || [])
+        .filter(x => !roles || roles.includes(x.role))
+        .map(x => ({...x, run:r})));
+      if (!results.length) {
+        add(parent,'p','אין תוצר מומחה מאומת בתשובה האחרונה למחלקה זו. אין כאן הפעלה חדשה.');
+        return;
+      }
+      for (const result of results) {
+        const card = add(parent,'section',null,'deskTile');
+        add(card,'b',roleNames[result.role] || result.role);
+        const verified = result.department_result;
+        if (!verified) {
+          add(card,'p','תוצר לא אומת — אין להסתמך עליו.');
+          continue;
+        }
+        add(card,'small','ייעוץ שנבדק ב־QA בעת התשובה, לא אישור ביצוע או נתון עדכני.');
+        if (verified.initial) {
+          add(card,'p','המלצה ראשונה: '+[verified.initial.assessment,verified.initial.next_action].filter(Boolean).join(' · '));
+          add(card,'p','עדכון בעקבות דיון: '+verified.revision_reason);
+        }
+        if (verified.assessment) add(card,'p',verified.assessment);
+        if (verified.next_action) add(card,'p','פעולה מומלצת: '+verified.next_action);
+        if (verified.missing?.length) add(card,'small','חסר: '+verified.missing.join(' · '));
+        add(card,'small','מקור במועד התשובה: '+(verified.evidence_refs || []).join(' · ')+
+          ' | גרסת מקור: '+(latestEvidence.source_version || 'לא ידועה'));
+        add(card,'small','מזהה בדיקה: '+(result.run.qa_task_id || 'לא זמין'));
+      }
+    }
     function add(parent, tag, text, cls) {
       const el = document.createElement(tag);
       if (cls) el.className = cls;
@@ -196,6 +236,17 @@ const Shell = (() => {
         add(body,'h3','טיוטה לבירור מול מפעל חלופי');
         add(body,'p','האם אתם מייצרים את הסדרה שבמפרט המצורף? נבקש אסמכתה להתאמה ומחיר לכל פתח לפי כמות, מידות, חלוקה, גוון, זיגוג, תריס ורשת. נא לפרט בנפרד מדידה, התקנה, הובלה, חריגים, הנחה ותוקף, מע״מ, אחריות, זמינות ותנאי תשלום.','deskNote');
       }
+      departmentResults(section, body);
+      if (departmentRoles[section]) {
+        const ask=add(body,'button','שאל את המחלקה'); ask.type='button';
+        ask.onclick=()=>{
+          if (pending || input.disabled || input.value.trim()) return;
+          desk.close();
+          input.value='למחלקת '+section+': ';
+          input.focus();
+        };
+        ask.disabled=Boolean(pending || input.value.trim());
+      }
       desk.scrollTop=0;
     }
     document.getElementById('deskClose').onclick = () => desk.close();
@@ -208,7 +259,7 @@ const Shell = (() => {
       if (!desk.open || generation!==token) return;
       if (res._status===401) { desk.close(); needLogin(); return; }
       if (!res.success || !res.data?.counts) { body.textContent=res.error || 'הנתונים לא אומתו'; return; }
-      for (const name of ['הנהלה','מכירות','שיווק ואסטרטגיה','כספים','הנדסה ורכש']) {
+      for (const name of ['הנהלה','מכירות','שיווק ואסטרטגיה','כספים','הנדסה ורכש','ביצוע','לשכה וידע']) {
         const button=add(nav,'button',name); button.type='button';
         button.onclick=()=>showDesk(res.data,name);
       }
@@ -231,6 +282,7 @@ const Shell = (() => {
       return item;
     }
     function showEvidence(evidence) {
+      latestEvidence = evidence || null;
       if (!evidence || !(evidence.spec_revision || evidence.document_sha256)) return;
       const details = document.createElement('details');
       details.className = 'chat-evidence';
@@ -243,12 +295,13 @@ const Shell = (() => {
       thread.appendChild(details);
     }
     function render(turns) {
+      latestEvidence = null;
       thread.replaceChildren();
       if (!turns.length) bubble('מה תרצה לקדם היום?');
       for (const turn of turns) { bubble(turn.user, true); bubble(turn.assistant); showEvidence(turn.evidence); }
     }
     function needLogin() {
-      remember(''); pending = null; thread.replaceChildren();
+      remember(''); pending = null; latestEvidence = null; thread.replaceChildren();
       document.getElementById('businessChat').hidden = true;
       _setupApiModal('החיבור פג. התחבר מחדש.');
     }
@@ -267,7 +320,7 @@ const Shell = (() => {
       busy(true);
       const res = await API.ownerLogout();
       if (res.success || res._status === 401) {
-        remember(''); pending = null; thread.replaceChildren();
+        remember(''); pending = null; latestEvidence = null; thread.replaceChildren();
         document.getElementById('businessChat').hidden = true;
         _setupApiModal('');
       } else status.textContent = res.error || 'ההתנתקות לא אומתה.';

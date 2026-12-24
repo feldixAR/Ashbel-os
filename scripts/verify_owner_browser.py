@@ -61,7 +61,8 @@ def fixture_event(eid):
                         "model": "fixture-model", "measured_usage": {"output_tokens": 10},
                         "ceo_passed": True, "ceo_draft_sha256": draft_digest},
                  "specialists": {"finance": {"status": "completed_advice_only", "task_id": "fixture-fin",
-                                              "next_action": "בדיקה פנימית", "model": "fixture-model",
+                                              "next_action": "בדיקה פנימית", "assessment": "חסרים נתוני גבייה",
+                                              "missing": ["אסמכתה"], "evidence_refs": ["A1"], "model": "fixture-model",
                                               "provider_response_id": "fixture-fin-response"}}}}}
     roles = list(review.kwargs["roles"])
     event["facts"]["review_roles"] = roles
@@ -149,6 +150,10 @@ with sync_playwright() as p:
     assert "3 חדשות" in page.locator("#deskBody").inner_text()
     assert "שיווק יזום מושהה" in page.locator("#deskBody").inner_text()
     page.get_by_role("button", name="כספים", exact=True).click()
+    assert "חסרים נתוני גבייה" in page.locator("#deskBody").inner_text()
+    assert "בדיקה פנימית" in page.locator("#deskBody").inner_text()
+    assert "fixture-crm" in page.locator("#deskBody").inner_text()
+    assert owner_chat._review.call_count == 5  # inspecting stored advice did not rerun it
     fields = page.locator("#deskBody input")
     for i, value in enumerate(["100000", "60000", "0", "15", "14000", "6000", "30000", "35000"]):
         fields.nth(i).fill(value)
@@ -157,6 +162,17 @@ with sync_playwright() as p:
     fields.nth(4).fill("")
     assert "29,000" not in page.locator("#deskBody").inner_text()
     assert page.evaluate("document.querySelector('#ownerDesk').scrollWidth <= document.querySelector('#ownerDesk').clientWidth+1")
+    page.get_by_role("button", name="שאל את המחלקה").click()
+    assert not page.locator("#ownerDesk").is_visible()
+    assert page.locator("#chatInput").input_value() == "למחלקת כספים: "
+    assert owner_chat._review.call_count == 5
+    message("למחלקת כספים: איזה נתון חסר כדי להעריך תרומה?")
+    assert owner_chat._review.call_args.kwargs["roles"][0] == "finance"
+    page.reload()
+    page.get_by_text("תשובת מנכ״ל: למחלקת כספים: איזה נתון חסר כדי להעריך תרומה?", exact=True).wait_for()
+    page.locator("#deskOpen").click()
+    page.get_by_role("button", name="כספים", exact=True).click()
+    assert "חסרים נתוני גבייה" in page.locator("#deskBody").inner_text()
     page.locator("#deskClose").click()
     from PIL import Image
     from io import BytesIO

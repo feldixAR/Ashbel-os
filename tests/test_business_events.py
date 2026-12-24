@@ -990,3 +990,90 @@ def test_qa_separately_rejects_false_ceo_dependency_without_rejecting_good_advic
     assert result["passed"] is True and result["ceo_passed"] is False
     assert result["ceo_draft_sha256"] == "digest"
     assert qa_model.call_args.kwargs["draft_review"] is True
+
+
+def test_native_coordination_retry_reuses_verified_completed_tasks_and_keeps_audit_gate():
+    eid = rt.ingest_event(envelope('native-council-retry'))['id']
+    clock = dt.datetime.now(dt.timezone.utc)
+    original = rt._run_role
+    first_failure = True
+
+    def dispatch(role, event, ctx, trace_id, previous=None):
+        nonlocal first_failure
+        if role == 'finance' and first_failure:
+            first_failure = False
+            raise RuntimeError("private exception must not be exposed")
+        return original(role, event, ctx, trace_id, previous)
+
+    with patch.object(rt, '_run_role', side_effect=dispatch) as invoke:
+        first = rt.process_event(eid, context=context(), clock=clock)
+        assert first['status'] == 'retry'
+        checkpoint = rt.get_event(eid)['output']['coordination_checkpoint']
+        completed = checkpoint['completed']
+        assert 'sales' in completed and 'finance' not in completed
+        assert 'private exception' not in json.dumps(checkpoint)
+        assert rt.get_event(eid)['output']['external_execution'] is False
+        invoke.reset_mock()
+        second = rt.process_event(eid, context=context(), clock=clock+dt.timedelta(minutes=10))
+        assert second['status'] == 'analyzed'
+        out = rt.get_event(eid)['output']
+        assert set(out['coordination']['reused_roles']) == set(completed)
+        assert all(out['departments'][r]['task_id'] == result['task_id']
+                   for r, result in completed.items())
+        assert not set(completed) & {c.args[0] for c in invoke.call_args_list}
+        assert out['independent_auditor']['passed'] is True
+        assert out['coordination']['ai_recommendations_revised'] is False
+        assert any(q['from_role'] == 'finance' and q['to_role'] == 'sales'
+                   for q in out['coordination']['consultations'])
+        assert out['external_execution'] is False
+
+
+def test_native_coordination_rejects_changed_context_checkpoint():
+    eid = rt.ingest_event(envelope('native-council-changed'))['id']
+    clock = dt.datetime.now(dt.timezone.utc)
+    original = rt._run_role
+
+    def fail_finance(role, event, ctx, trace_id, previous=None):
+        if role == 'finance':
+            raise RuntimeError("synthetic failure")
+        return original(role, event, ctx, trace_id, previous)
+
+    with patch.object(rt, '_run_role', side_effect=fail_finance):
+        assert rt.process_event(eid, context=context(), clock=clock)['status'] == 'retry'
+    saved = rt.get_event(eid)['output']['coordination_checkpoint']['completed']
+    changed = context()
+    changed['capacity_state'] = 'confirmed'
+    result = rt.process_event(eid, context=changed, clock=clock+dt.timedelta(minutes=10))
+    assert result['status'] == 'analyzed'
+    out = rt.get_event(eid)['output']
+    assert out['coordination']['reused_roles'] == []
+    assert all(out['departments'][r]['task_id'] != saved[r]['task_id'] for r in saved)
+
+
+@pytest.mark.parametrize("verified", [True, False])
+def test_ceo_result_carries_deliberation_handoff_without_claiming_new_decision(monkeypatch, verified):
+    from services.business_events import ai_specialists
+    status = "qa_verified_two_pass" if verified else "unresolved_peer_questions"
+    handoff = {"status": "ready_for_ceo" if verified else "blocked",
+               "revision_task_ids": ["revision1", "revision2"], "qa_task_id": "qa1",
+               "ceo_draft_verified": False}
+    monkeypatch.setattr(ai_specialists, "run_for_owner_review", lambda *args: {
+        "status": "qa_verified_advice_only" if verified else "unverified",
+        "specialists": {"sales": {"status": "completed_advice_only", "next_action": "fixture advice"}},
+        "deliberation": {"status": status, "ceo_handoff": handoff,
+                         "open_questions": [] if verified else ["question1"]},
+    })
+    source = context()
+    event = envelope("deliberation-handoff")
+    event.update(event_type="source.snapshot", source_ref="ashbelos:owner-console",
+                 facts={"review_scope": "portfolio", "snapshot_sha256": source["snapshot_sha256"]})
+    event_id = rt.ingest_event(event)["id"]
+    assert rt.process_event(event_id, context=source)["status"] == "analyzed"
+    output = rt.get_event(event_id)["output"]
+    decision = output["ceo_decision"]
+    assert decision["department_deliberation"] == {
+        "status": status, "handoff": handoff, "source_fingerprint": source["snapshot_sha256"],
+        "open_questions": [] if verified else ["question1"], "new_ceo_model_decision": False}
+    assert ("fixture advice" in decision["review_message"]) is verified
+    assert output["source_writeback"]["status"] == "not_attempted"
+    assert output["external_execution"] is False

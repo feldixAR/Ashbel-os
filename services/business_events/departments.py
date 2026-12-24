@@ -6,6 +6,7 @@ and checks the CEO decision against the role outputs and evidence.
 from agents.base.base_agent import BaseAgent
 from services.execution.executor import ExecutionResult
 from datetime import date, timedelta
+import re
 
 ROLES = ('sales', 'engineering', 'procurement', 'pricing', 'operations', 'finance', 'marketing',
          'strategy', 'pmo', 'knowledge', 'auditor')
@@ -125,6 +126,7 @@ def cashflow_scenario(scenario):
     entries.sort()  # date, then negative amounts first
     balance = minimum = opening
     first_failure = start.isoformat() if opening < 0 else None
+    funding_gap = reserve - opening if opening < 0 else 0
     weekly = []
     cursor = 0
     for week in range(13):
@@ -133,15 +135,88 @@ def cashflow_scenario(scenario):
             day, amount = entries[cursor]
             balance += amount
             minimum = min(minimum, balance)
-            if first_failure is None and (balance < 0 or (amount < 0 and balance < reserve)):
-                first_failure = day.isoformat()
+            if balance < 0 or (amount < 0 and balance < reserve):
+                funding_gap = max(funding_gap, reserve - balance)
+                if first_failure is None:
+                    first_failure = day.isoformat()
             cursor += 1
         weekly.append(balance)
     return {"status": "blocked_funding_gap" if first_failure else "covered_in_scenario",
             "mode": "scenario_only", "weekly_closing_agorot": weekly,
             "minimum_balance_agorot": minimum, "closing_balance_agorot": balance,
             "first_shortfall_date": first_failure,
+            "funding_gap_agorot": funding_gap,
             "verified_forecast": False}
+
+
+# Explicit scenario inputs in owner chat. This is a narrow read-only tool,
+# not the general conversation parser or a second cashflow calculation.
+_CASHFLOW_PREFIX = re.compile(r"^(?:בדוק|חשב) (?:תרחיש תזרים|תזרים תרחישי)\s*:\s*")
+_CF_MONEY = r"(?:0|[1-9]\d*|[1-9]\d{0,2}(?:,\d{3})+)(?:\.\d{1,2})?"
+_CF_DATE = r"\d{4}-\d{2}-\d{2}"
+_CF_FIELD = re.compile(r"(יתרת פתיחה|רזרבה)\s*[:=]?\s*(₪?\s*-?" + _CF_MONEY + r")\s*₪?")
+_CF_FLOW = re.compile(r'(תקבול|תשלום|תשלום מע[״"]מ)\s+(' + _CF_DATE + r")\s*[:=]?\s*₪?\s*(" + _CF_MONEY + r")\s*₪?")
+
+
+def owner_cashflow_requested(message):
+    return isinstance(message, str) and bool(_CASHFLOW_PREFIX.match(message.strip()))
+
+
+def _cash_agorot(value):
+    from decimal import Decimal
+    return int(Decimal(value.replace(",", "").replace("₪", "").strip()) * 100)
+
+
+def parse_owner_cashflow(message):
+    """Extract only explicit gross amounts and dates; refuse ambiguous clauses.
+
+    Input is a hypothetical list, never proof of receipts, supplier quotes,
+    VAT settlement or that all liabilities were provided.
+    """
+    if not owner_cashflow_requested(message) or len(message) > 6000:
+        return None
+    fields, flows, vat_basis = {}, [], False
+    body = _CASHFLOW_PREFIX.sub("", message.strip(), count=1)
+    try:
+        for clause in re.split(r"[;\n]+", body):
+            clause = clause.strip()
+            if not clause:
+                continue
+            if clause == "סכומים כולל מע״מ":
+                if vat_basis:
+                    return None
+                vat_basis = True
+                continue
+            start = re.fullmatch(r"התחלה\s*[:=]?\s*(" + _CF_DATE + r")", clause)
+            if start:
+                if "start_date" in fields:
+                    return None
+                fields["start_date"] = start.group(1)
+                continue
+            amount = _CF_FIELD.fullmatch(clause)
+            if amount:
+                key = "opening_balance_agorot" if amount.group(1) == "יתרת פתיחה" else "reserve_agorot"
+                if key in fields:
+                    return None
+                fields[key] = _cash_agorot(amount.group(2))
+                continue
+            flow = _CF_FLOW.fullmatch(clause)
+            if not flow:
+                return None
+            kind, day, number = flow.groups()
+            signed = _cash_agorot(number) * (1 if kind == "תקבול" else -1)
+            entry = {"date": day, "amount_agorot": signed}
+            # Ambiguous repeated clauses must not double a payment or receipt.
+            if entry in flows:
+                return None
+            flows.append(entry)
+        if (not vat_basis or set(fields) != {"start_date", "opening_balance_agorot", "reserve_agorot"}
+                or not any(f["amount_agorot"] > 0 for f in flows)
+                or not any(f["amount_agorot"] < 0 for f in flows)):
+            return None
+        return {**fields, "flows": flows}
+    except (ValueError, ArithmeticError, OverflowError):
+        return None
 
 
 class DepartmentExpert(BaseAgent):

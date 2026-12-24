@@ -81,7 +81,8 @@ def website_analysis():
         from engines.lead_acquisition_engine import run_website_analysis
         result = run_website_analysis(url=url, html=html)
         return jsonify({
-            "success":             True,
+            "success":             result.evidence["status"] == "page_markup_only",
+            "error":               None if result.audit_score is not None else "לא התקבל HTML של דף מרונדר; אין ציון אתר מאומת.",
             "url":                 result.url,
             "audit_score":         result.audit_score,
             "lead_capture_score":  result.lead_capture_score,
@@ -89,6 +90,7 @@ def website_analysis():
             "content_gaps":        result.content_gaps,
             "priority_plan":       result.priority_plan,
             "seo":                 result.seo,
+            "evidence":            result.evidence,
         })
     except Exception as e:
         log.error(f"[lead_ops/website] {e}", exc_info=True)

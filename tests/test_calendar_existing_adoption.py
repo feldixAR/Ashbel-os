@@ -167,3 +167,41 @@ def test_incomplete_calendar_search_blocks_without_creating():
         "https://www.googleapis.com/calendar/v3/calendars/test/events", item())
     assert found is None and reason == "calendar_existing_identity_ambiguous"
 
+
+
+def test_existing_stable_work_item_preserves_owner_time_and_complete_history(monkeypatch):
+    event = item()
+    stable_id = calendar.CalendarService._stable_event_id(event.task_id)
+    original = candidate(stable_id)
+    original["extendedProperties"] = {
+        "private": {"asif_crm_task_id": event.task_id, "other_key": "keep"}
+    }
+    original["description"] += "\n" + "היסטוריה שאסור למחוק " * 200
+    original["start"]["dateTime"] = "2026-12-15T09:30:00+02:00"
+    original["end"]["dateTime"] = "2026-12-15T09:45:00+02:00"
+    expected = json.loads(json.dumps(original))
+    calls = []
+    monkeypatch.setattr(calendar, "GOOGLE_CALENDAR_TOKEN", "TEST_TOKEN")
+    monkeypatch.setattr(calendar, "_calendar_authorization", lambda: ("TEST_TOKEN", CAL_ID))
+
+    def fake_urlopen(request, timeout):
+        assert request.full_url.endswith("/events/" + stable_id)
+        method = request.get_method()
+        calls.append(method)
+        if method == "PATCH":
+            patch = json.loads(request.data.decode())
+            assert set(patch) == {"description"}
+            original.update(patch)
+        else:
+            assert method == "GET"
+        return Reply(original)
+
+    monkeypatch.setattr(calendar.urllib.request, "urlopen", fake_urlopen)
+    first = calendar.calendar_service.create_event(event)
+    assert first.success and first.event_id == stable_id
+    assert original["description"] == expected["description"] + "\n\n" + event.notes
+    for key in expected.keys() - {"description"}:
+        assert original[key] == expected[key]
+    assert calls == ["GET", "PATCH", "GET"]
+    assert calendar.calendar_service.create_event(event).success
+    assert calls == ["GET", "PATCH", "GET", "GET", "GET"]

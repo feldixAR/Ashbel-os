@@ -7,6 +7,8 @@ costs must remain explicitly unknown. Never update the workbook here.
 """
 
 import json
+import hashlib
+from collections import Counter
 import logging
 import os
 import re
@@ -191,6 +193,78 @@ def evaluate_owner_scenario(message, reference_manufacturing, scenario):
     }
 
 
+# Evidence validation, not an intent router: an extracted opening must
+# correspond to one explicit, unambiguous owner clause. Never reuse a
+# quantity or package from another opening or silently omit a measured item.
+_DIMENSION_PAIR = re.compile(
+    r"(?<![\d.,+\-])(\d{2,5})\s*(?:×|x|X|\*|על|ב|/|-)\s*"
+    r"(\d{2,5})(?!\d|[.,]\d)"
+)
+_PACKAGE = re.compile(r"(?<!\w)(?:" + "|".join(
+    re.escape(p) for p in sorted(EXPECTED_PACKAGES, key=len, reverse=True)
+) + r")(?!\w)")
+_QUANTITY = re.compile(r"(?<!\d)(\d+)\s*(?:יחידות|חלונות|פתחים)(?!\w)|"
+                       r"כמות\s*[:=]?\s*(\d+)(?!\d)")
+_QTY_SUFFIX = re.compile(r"^\s*(?:×|x|X|\*)\s*(\d+)(?!\d|[.,]\d)")
+_CLAUSE_SPLIT = re.compile(r"[;\n]+|\.(?!\d)|\s+(?:וגם|ועוד)\s+|,\s*(?=(?:(?:סדרה|חלון|פתח|דלת)\s+)?(?:7000|4500)\s)")
+
+
+def _owner_opening_evidence(message):
+    records = []
+    # The owner's explicit VAT scenario may follow the specification; its
+    # amounts are not openings. Still check all dimensioned clauses so an
+    # extra opening appended after the economics cannot disappear.
+    for clause in _CLAUSE_SPLIT.split(message):
+        pairs = list(_DIMENSION_PAIR.finditer(clause))
+        normalized = " ".join(clause.split())
+        if not pairs:
+            if _PACKAGE.search(normalized) or re.match(
+                    r'^\s*(?:עוד\s+)?(?:חלון|דלת|ויטרינה|פתח|ממ[״"]ד)(?!\w)', clause):
+                return None
+            continue
+        packages = list(_PACKAGE.finditer(normalized))
+        if len(pairs) != 1 or len(packages) != 1:
+            return None
+        if re.search(r"(?<!\w)(?:לא|או|במקום|אינה|אינו|בערך)(?!\w)", clause):
+            return None
+        pair = pairs[0]
+        package = packages[0].group()
+        width, height = map(int, pair.groups())
+        suffix = clause[pair.end():]
+        # A range, a decimal or a partial dimension must never become a
+        # smaller exact number. The explicitly matched pair is whole.
+        if re.match(r"\s*(?:[-–—/]\s*\d|[.,]\d)", suffix):
+            return None
+        if re.search(r"\d[.,]\d+\s*(?:×|x|X|\*)", clause):
+            return None
+        if re.search(r"(?:[-+]|\d[.,])\d+\s*(?:יחידות|חלונות|פתחים)(?!\w)|"
+                     r"כמות\s*[:=]?\s*(?:[-+]|\d+[.,]\d)", clause):
+            return None
+        explicit = [int(m.group(1) or m.group(2)) for m in _QUANTITY.finditer(clause)]
+        multiplied = _QTY_SUFFIX.match(suffix)
+        if multiplied:
+            explicit.append(int(multiplied.group(1)))
+        elif re.match(r"\s*(?:×|x|X|\*)", suffix):
+            return None
+        if len(explicit) > 1 or any(not 1 <= q <= 30 for q in explicit):
+            return None
+        if re.search(r"(?<!\w)(?:שני|שתי|שלושה|שלוש|ארבעה|ארבע|כמה|מספר)\s+(?:חלונות|פתחים|יחידות)", clause):
+            return None
+        records.append((package, width, height, explicit[0] if explicit else 1))
+    return Counter(records) if records else None
+
+
+def _extracted_opening_evidence(openings):
+    records = []
+    for raw in openings:
+        if not isinstance(raw, dict):
+            return None
+        records.append((str(raw.get("package") or "").strip(),
+                        _num(raw.get("width_mm")), _num(raw.get("height_mm")),
+                        _num(raw.get("quantity", 1))))
+    return Counter(records)
+
+
 def evaluate_openings(message, openings, *, rows=None, scenario=None):
     """Exact supported source-row lookup, without arbitrary cost extrapolation.
 
@@ -202,6 +276,9 @@ def evaluate_openings(message, openings, *, rows=None, scenario=None):
         return _error("missing_or_ambiguous_specification")
     if len(message) > 1800:
         return _error("specification_too_long")
+    owner_evidence = _owner_opening_evidence(message)
+    if owner_evidence is None or owner_evidence != _extracted_opening_evidence(openings):
+        return _error("owner_opening_coverage_unverified")
     if rows is None:
         try:
             rows = _load_rows()
@@ -224,30 +301,6 @@ def evaluate_openings(message, openings, *, rows=None, scenario=None):
                 or quantity is None or not 200 <= width <= 9000
                 or not 200 <= height <= 9000 or not 1 <= quantity <= 30):
             missing.append({"line": index, "reason": "package_or_dimensions_unverified"})
-            continue
-        # The model must not infer a more expensive/cheaper product variant.
-        # Require its material features in the owner's actual message.
-        required_features = {
-            "7000 מונובלוק בידודית": ("מונובלוק", "בידודית"),
-            "4500 קיפ בידודית חלבית": ("קיפ", "בידודית", "חלבי"),
-            "7000 ללא תריס": ("ללא תריס",),
-            "7000 מונובלוק טריפלקס": ("מונובלוק", "טריפלקס"),
-            "7000 מונובלוק קבוע תחתון": ("מונובלוק", "קבוע תחתון"),
-        }
-        if not all(feature in message for feature in required_features[package]):
-            missing.append({"line": index, "reason": "package_features_not_in_owner_message"})
-            continue
-        if quantity > 1 and not re.search(
-                r"(?:×|x|\*)\s*" + str(quantity) + r"(?=\D|$)|"
-                + str(quantity) + r"\s*(?:יחידות|חלונות|פתחים)",
-                message):
-            missing.append({"line": index, "reason": "quantity_not_in_owner_message"})
-            continue
-        # Both dimensions must have been given as one pair by the owner.
-        dimensions = re.compile(r"(?<!\d)" + str(width) + r"\s*(?:×|x|X|\*|על|ב|/|-)\s*"
-                                + str(height) + r"(?!\d)")
-        if not dimensions.search(message) or not str(package.split()[0]) in message:
-            missing.append({"line": index, "reason": "dimensions_not_in_owner_message"})
             continue
         prices = {}
         for row in rows[1:]:
@@ -277,10 +330,13 @@ def evaluate_openings(message, openings, *, rows=None, scenario=None):
                 "source": WORKBOOK_URL}
 
     reference_total = sum(item["reference_subtotal_ils_ex_vat"] for item in matched)
+    source_version = hashlib.sha256(json.dumps(rows, ensure_ascii=False, separators=(",", ":")).encode()).hexdigest()
     return {
         "status": "reference_only",
         "openings": matched,
         "reference_manufacturing_ils_ex_vat": reference_total,
+        "pricing_source_version": source_version,
+        "opening_evidence_scope": "explicit_dimensioned_owner_clauses_only",
         "scenario": evaluate_owner_scenario(message, reference_total, scenario) if scenario is not None else None,
         "total_cost_ils": None, "selling_price_ils": None, "profit_ils": None,
         "missing": ["התקנה מאומתת", "הובלה ומדידות", "יתר עלויות ורזרבה",
@@ -402,6 +458,89 @@ def _quote_control(quote_id, quotes, controls):
             "not_current_cost": True}
 
 
+# Quote-to-quote comparison is deliberately narrower than certification.
+# The existing workbook does not have a validated manufacturing/installation
+# scope for each component, so even equal recorded fields cannot authorize a
+# supplier choice, a net cost or an inferred margin.
+_COMPARISON_FIELDS = {
+    5: "רוחב", 6: "גובה", 7: "ארגז", 8: "כמות", 9: "סדרה",
+    10: "פתיחה ורשת", 11: "זיגוג", 12: "תריס ומנוע",
+}
+
+
+def _comparison_price_basis(rows):
+    types = {r[16] for _, r in rows}
+    if types == {"אור זיו — ייצור בלבד לפי הבעלים"}:
+        return "manufacturing_owner_reported"
+    if types == {"הצעת מתחרה ללקוח"}:
+        return "competitor_customer_reference"
+    return "bundle_or_scope_unverified"
+
+
+def _quote_opening_index(rows):
+    by_part, seen_parts = {}, set()
+    for n, r in rows:
+        parts = [re.sub(r"^א(?=\d)", "", part.strip()) for part in r[4].split(",") if part.strip()]
+        if (not parts or len(set(parts)) != len(parts) or seen_parts.intersection(parts)
+                or (len(parts) > 1 and _num(r[8]) != len(parts))):
+            return None
+        seen_parts.update(parts)
+        by_part[tuple(sorted(parts))] = (n, r)
+    return by_part
+
+
+def _compare_quote_candidates(quotes, controls):
+    from itertools import combinations
+    by_id = {q["quote"]: q for q in controls}
+    groups = {}
+    for n, r in quotes:
+        if r[15] == "1":
+            groups.setdefault(r[1], []).append((n, r))
+    # An unexpectedly large ambiguous portfolio is not a comparison.
+    if len(groups) > 10:
+        return [], "too_many_quote_candidates"
+    comparisons = []
+    for left, right in combinations(sorted(groups), 2):
+        a, b = groups[left], groups[right]
+        item = {"quotes": [left, right],
+                "price_bases": [_comparison_price_basis(a), _comparison_price_basis(b)],
+                "status": "blocked", "exact_recorded_matches": 0, "matched_parts": 0,
+                "differences": [], "unmatched_parts": [],
+                "comparable_full_cost_ils": None, "price_difference_ils": None,
+                "profit_ils": None, "binding_quote": False,
+                "missing_commercial_scope": ["מדידה", "התקנה", "הובלה ופריקה",
+                    "פרזול, גימור ומפרט יצרן", "אחריות וזמינות", "תנאי תשלום", "רזרבה ויתר עלויות"]}
+        comparisons.append(item)
+        if any(by_id[q]["arithmetic"] != "source_total_reconciled" for q in (left, right)):
+            item["reason"] = "source_totals_unverified"
+            continue
+        ai, bi = _quote_opening_index(a), _quote_opening_index(b)
+        if ai is None or bi is None:
+            item["reason"] = "ambiguous_part_identity"
+            continue
+        common = set(ai) & set(bi)
+        item["matched_parts"] = len(common)
+        item["unmatched_parts"] = [", ".join(p) for p in sorted(set(ai) ^ set(bi))]
+        for part in sorted(common):
+            an, ar = ai[part]
+            bn, br = bi[part]
+            issues = []
+            for i, label in _COMPARISON_FIELDS.items():
+                if not ar[i] or not br[i]:
+                    issues.append(label + " חסר")
+                elif ar[i] != br[i]:
+                    issues.append(label + " שונה")
+            if issues:
+                item["differences"].append({"part": ", ".join(part), "issues": issues,
+                    "refs": [f"מחירי מקור!A{an}:T{an}", f"מחירי מקור!A{bn}:T{bn}"]})
+            else:
+                item["exact_recorded_matches"] += 1
+        item["reason"] = ("specifications_differ_or_incomplete"
+                          if item["differences"] or item["unmatched_parts"]
+                          else "commercial_and_technical_scope_unverified")
+    return comparisons, "compared_recorded_fields_only" if comparisons else "no_second_candidate"
+
+
 def audit_project_spec(project, *, tables=None):
     """Diagnose the existing project, without certifying source PDF or supplier cost.
 
@@ -476,11 +615,18 @@ def audit_project_spec(project, *, tables=None):
                             "plan_ref": f"פתחים בתכנון!A{n}:N{n}", "quote_ref": quote_ref})
         controls = [_quote_control(qid, quotes, data["controls"])
                     for qid in sorted({r[1] for _, r in quotes if r[1]})]
+        comparisons, comparison_status = _compare_quote_candidates(quotes, controls)
         snapshot = hashlib.sha256(json.dumps(tables, ensure_ascii=False, sort_keys=True,
                                                separators=(",", ":")).encode()).hexdigest()
         return {"status": "review_required", "project": plans[0][1][0],
                 "source": WORKBOOK_URL, "pricing_source_version": "sha256:" + snapshot,
                 "openings": results, "quote_candidates": controls,
+                "quote_comparisons": comparisons, "comparison_status": comparison_status,
+                "procurement_routes": {
+                    "manufacturing_only": "requires_current_equivalent_quote_and_installation",
+                    "manufacturing_and_installation": "requires_verified_full_scope_quote",
+                    "installation_only": "requires_matched_product_and_installer_quote",
+                },
                 "recorded_gaps": [{"part": r[1], "gap": r[3], "action": r[4],
                                    "ref": f"פערי מפרט!A{n}:G{n}"} for n, r in gap_rows],
                 "supplier_price_verified": False, "full_cost_ils": None, "profit_ils": None,
