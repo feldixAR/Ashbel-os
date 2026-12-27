@@ -251,7 +251,40 @@ def register_reply_review(result, workbook, ingest_event, get_event):
         return {**result,"review_event_status":"unverified","review_event_readback_verified":False}
 
 
-def canonical_whatsapp_intake(data, *, reply=False, gmail=False):
+def prepare_reply_approval(receipt, lead_id, draft_body, rows, event):
+    """Bind an approval to the audited reply, exact recipient and exact draft.
+
+    This prepares a draft only. A future sending capability must independently
+    verify approval, Meta account binding and the current recipient again.
+    """
+    if (not isinstance(draft_body,str) or not 1<=len(draft_body.strip())<=3000
+            or any(ord(c)<32 and c not in "\n\t" for c in draft_body)):
+        return blocked("reply_draft_invalid")
+    target=reply_target(rows,receipt,lead_id)
+    if target["status"]!="matched":
+        return target
+    marker="[ashbel-wa-reply:"+hashlib.sha256(receipt["id"].encode()).hexdigest()+"]"
+    facts=(event or {}).get("facts") or {}
+    output=(event or {}).get("output") or {}
+    decision=output.get("ceo_decision") or {}
+    linked=(decision.get("next_action") or {}).get("verified_reply_lead") or {}
+    if (not event or event.get("source")!="canonical_whatsapp_reply"
+            or event.get("source_event_id")!=marker or event.get("status")!="analyzed"
+            or facts.get("lead_id")!=lead_id or facts.get("reply_marker")!=marker
+            or str(target["note"]).count(marker)!=1
+            or output.get("external_execution") is not False
+            or (output.get("independent_auditor") or {}).get("passed") is not True
+            or decision.get("requires_owner_approval") is not True
+            or linked.get("lead_id")!=lead_id or linked.get("receipt")!=marker):
+        return blocked("reply_review_or_receipt_unverified")
+    return {"status":"draft_ready","sent_outreach":False,"crm_written":False,
+            "details":{"lead_id":lead_id,"channel":"whatsapp","phone":phone(receipt["sender"]),
+                       "business_phone":BUSINESS_PHONE,"draft_body":draft_body,
+                       "draft_sha256":hashlib.sha256(draft_body.encode()).hexdigest(),
+                       "reply_event_id":event["id"],"reply_marker":marker}}
+
+
+def canonical_whatsapp_intake(data, *, reply=False, gmail=False, draft=False):
     """Existing canonical intake route for reviewed inbound provider receipts."""
 
     import datetime as dt
@@ -270,7 +303,7 @@ def canonical_whatsapp_intake(data, *, reply=False, gmail=False):
         from services.integrations.whatsapp_client import WHATSAPP_API_URL
         from services.storage.db import get_session
         from services.storage.models.message import MessageModel
-        from services.business_events.runtime import ingest_event, get_event
+        from services.business_events.runtime import ingest_event, get_event, get_source_event
         from services.integrations.business_source import load_business_context
         from services.integrations.governing_spec import load_governing_spec
         from google.oauth2.service_account import Credentials
@@ -364,6 +397,16 @@ def canonical_whatsapp_intake(data, *, reply=False, gmail=False):
                 locked=connection.execute(text("SELECT pg_try_advisory_xact_lock(41926357)")).scalar()
                 if not locked:
                     return blocked("crm_intake_busy_retry_readback")
+                if reply and draft:
+                    from services.storage.repositories.approval_repo import ApprovalRepository
+                    marker="[ashbel-wa-reply:"+hashlib.sha256(receipt["id"].encode()).hexdigest()+"]"
+                    prepared=prepare_reply_approval(receipt,data.get("lead_id"),data.get("draft_body"),
+                                                    read_rows(),get_source_event("canonical_whatsapp_reply",marker))
+                    if prepared["status"]!="draft_ready":
+                        return prepared
+                    approval=ApprovalRepository().create_canonical_reply_draft(prepared["details"])
+                    return {"status":"draft_ready","approval_id":approval.id,"approval_status":approval.status,
+                            "approval_required":approval.status!="approved","crm_written":False,"sent_outreach":False}
                 if reply:
                     from services.integrations.lead_writeback import _replace_cell
                     metadata=session.get(url,params={"fields":"sheets.properties(sheetId,title)"},

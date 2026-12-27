@@ -1168,6 +1168,16 @@ def test_canonical_reply_note_to_existing_department_review_and_audit():
     with get_session() as session:
         tasks=session.query(TaskModel).filter_by(trace_id=result["trace_id"]).all()
         assert {t.action for t in tasks} == set(out["departments"]) | {"auditor"}
+    from services.integrations.verified_lead_intake import prepare_reply_approval
+    from services.storage.repositories.approval_repo import ApprovalRepository
+    draft=prepare_reply_approval(receipt,row[12],"טיוטה לידיעת הבעלים",rows,rt.get_event(first["review_event_id"]))
+    assert draft["status"]=="draft_ready" and not draft["sent_outreach"]
+    repo=ApprovalRepository()
+    approval=repo.create_canonical_reply_draft(draft["details"])
+    assert repo.create_canonical_reply_draft(draft["details"]).id==approval.id
+    assert approval.status=="pending"
+    approved=repo.resolve(approval.id,status="approved",resolved_by="synthetic_owner")
+    assert approved.status=="approved" and approved.details["draft_body"]==draft["details"]["draft_body"]
     # The independent reviewer must reject a source from which the marker vanished.
     from services.business_events.departments import DepartmentExpert
     context["prospect_records"][0].pop("reply_receipts")

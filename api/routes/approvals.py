@@ -41,6 +41,8 @@ def create_approval():
     """Create a pending approval — used by DraftModal and other UI surfaces."""
     body = request.get_json(silent=True) or {}
     action     = (body.get("action") or "send_outreach").strip()
+    if action == "canonical_whatsapp_reply_draft":
+        return _error("canonical reply drafts require verified receipt review",400)
     risk_level = int(body.get("risk_level") or 2)
     lead_id    = body.get("lead_id") or ""
     details    = {
@@ -89,6 +91,9 @@ def resolve_approval(approval_id: str):
     if not result:
         return _error(f"approval '{approval_id}' not found or already resolved", 404)
 
+    if result.action == "canonical_whatsapp_reply_draft":
+        return ok({"approval":_serialize(result),"outreach_execution":{"executed":False,
+                   "sent_outreach":False,"mode":"draft_only"}})
     event_type = ET.APPROVAL_GRANTED if action == "approve" else ET.APPROVAL_DENIED
     event_bus.publish(event_type, payload={
         "approval_id": approval_id,
@@ -210,6 +215,8 @@ def _resolve_approval(approval_id: str, action: str, source: str = "api") -> str
     if not result:
         return f"❌ אישור `{approval_id[:8]}` לא נמצא או כבר טופל"
 
+    if result.action == "canonical_whatsapp_reply_draft":
+        return "Canonical reply draft resolved; no message sent"
     event_type = ET.APPROVAL_GRANTED if action == "approve" else ET.APPROVAL_DENIED
     event_bus.publish(event_type, payload={
         "approval_id": approval_id,
@@ -313,3 +320,4 @@ def _serialize(a) -> dict:
         "created_at":  str(a.created_at) if a.created_at else None,
         "details":     a.details or {},   # includes outreach_task when present
     }
+

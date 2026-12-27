@@ -116,11 +116,13 @@ def process_inbound():
     data = request.get_json(silent=True) or {}
     if not isinstance(data, dict):
         return jsonify({"success": False, "error": "invalid inbound request"}), 400
-    if data.get("mode") in {"canonical_whatsapp", "canonical_whatsapp_reply", "canonical_gmail"}:
+    if data.get("mode") in ("canonical_whatsapp", "canonical_whatsapp_reply", "canonical_gmail", "canonical_whatsapp_reply_draft"):
         from services.integrations.verified_lead_intake import canonical_whatsapp_intake
-        result = canonical_whatsapp_intake(data, reply=data.get("mode") == "canonical_whatsapp_reply",
-                                           gmail=data.get("mode") == "canonical_gmail")
-        return jsonify({"success": result["status"] == "verified", **result}), 200 if result["status"] == "verified" else 409
+        result = canonical_whatsapp_intake(data, reply=data.get("mode") in ("canonical_whatsapp_reply","canonical_whatsapp_reply_draft"),
+                                           gmail=data.get("mode") == "canonical_gmail",
+                                           draft=data.get("mode") == "canonical_whatsapp_reply_draft")
+        success=result["status"] in ("verified","draft_ready")
+        return jsonify({"success": success, **result}), 200 if success else 409
     if not data.get("name") and not data.get("phone"):
         return jsonify({"success": False, "error": "name or phone required"}), 400
     try:
@@ -521,6 +523,9 @@ def execute_outreach(approval_id: str):
             return jsonify({"success": False,
                             "error": "approval not found or already resolved"}), 404
 
+        if result.action == "canonical_whatsapp_reply_draft":
+            return jsonify({"success":True,"approval_id":approval_id,"status":status,
+                            "sent_outreach":False,"mode":"draft_only"})
         # Emit APPROVAL_GRANTED/DENIED (canonical event for audit trail)
         event_type = ET.APPROVAL_GRANTED if action == "approve" else ET.APPROVAL_DENIED
         event_bus.publish(event_type, payload={

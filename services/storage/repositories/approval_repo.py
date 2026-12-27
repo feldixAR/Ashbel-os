@@ -20,6 +20,31 @@ class ApprovalRepository(BaseRepository[ApprovalModel]):
             s.add(approval)
         return approval
 
+    def create_canonical_reply_draft(self, details: dict) -> ApprovalModel:
+        """Use the existing approvals table; exact repeat has one approval ID."""
+        import uuid
+        from sqlalchemy.exc import IntegrityError
+        key="ashbel:canonical_reply_draft:"+details["reply_event_id"]+":"+details["draft_sha256"]
+        approval_id=str(uuid.uuid5(uuid.NAMESPACE_URL,key))
+        try:
+            with get_session() as s:
+                existing=s.get(ApprovalModel,approval_id)
+                if existing:
+                    if existing.action!="canonical_whatsapp_reply_draft" or existing.details!=details:
+                        raise ValueError("approval_identity_conflict")
+                    return existing
+                row=ApprovalModel(id=approval_id,action="canonical_whatsapp_reply_draft",details=details,
+                                  risk_level=2,requested_by="canonical_reply_review",status="pending")
+                s.add(row)
+                s.flush()
+            return row
+        except IntegrityError:
+            with get_session() as s:
+                existing=s.get(ApprovalModel,approval_id)
+                if not existing or existing.action!="canonical_whatsapp_reply_draft" or existing.details!=details:
+                    raise ValueError("approval_identity_conflict")
+                return existing
+
     def resolve(self, approval_id: str, status: str,
                  resolved_by: str = "owner", note: str = "") -> Optional[ApprovalModel]:
         with get_session() as s:
@@ -46,3 +71,4 @@ class ApprovalRepository(BaseRepository[ApprovalModel]):
                     .order_by(ApprovalModel.resolved_at.desc())
                     .limit(limit)
                     .all())
+

@@ -83,3 +83,21 @@ class TestVerifiedLeadReply(unittest.TestCase):
         result=self.call(replace=changed)
         self.assertIsNone(result["crm_written"])
         self.assertEqual(result["status"],"blocked")
+
+    def test_draft_requires_audited_event_and_exact_current_recipient(self):
+        from services.integrations.verified_lead_intake import prepare_reply_approval
+        saved=self.call()
+        event={"id":"synthetic-event","source":"canonical_whatsapp_reply","source_event_id":saved["marker"],
+               "status":"analyzed","facts":{"lead_id":saved["lead_id"],"reply_marker":saved["marker"]},
+               "output":{"external_execution":False,"independent_auditor":{"passed":True},
+                         "ceo_decision":{"requires_owner_approval":True,"next_action":{"verified_reply_lead":{
+                             "lead_id":saved["lead_id"],"receipt":saved["marker"]}}}}}
+        draft=prepare_reply_approval(self.receipt,saved["lead_id"],"טיוטה לבדיקה",self.rows,event)
+        self.assertEqual(draft["status"],"draft_ready")
+        self.assertEqual(draft["details"]["phone"],self.receipt["sender"])
+        self.assertEqual(draft["details"]["business_phone"],BUSINESS_PHONE)
+        self.assertFalse(draft["sent_outreach"])
+        self.assertEqual(prepare_reply_approval(self.receipt,saved["lead_id"],"text",self.rows,
+                                               {**event,"status":"pending"})["status"],"blocked")
+        self.rows[1][15]="0500000003"
+        self.assertEqual(prepare_reply_approval(self.receipt,saved["lead_id"],"text",self.rows,event)["status"],"blocked")
