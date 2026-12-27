@@ -296,9 +296,13 @@ with sync_playwright() as p:
     prior_calls=owner_chat._review.call_count
     page.set_viewport_size({"width":393,"height":740})
     page.locator("#chatReset").click()
+    # The old conversation may still have the same welcome bubble while
+    # openNew() awaits the API. Wait for cleared history AND enabled composer.
+    page.wait_for_function("""()=>!document.querySelector('#chatSend').disabled &&
+               !document.querySelector('#chatThread .business-chat-message.owner')""")
     page.get_by_text("מה תרצה לקדם היום?",exact=True).wait_for()
-    for question in ("מה חסר כדי לסגור אצל משפחת בדיקה?", "הוא שילם?", "נחתם?", "אפשר להתחיל ייצור?", "כמה נכנס?"):
-        count=page.locator("#chatThread .business-chat-message.owner").count()
+    questions=("מה חסר כדי לסגור אצל משפחת בדיקה?", "הוא שילם?", "נחתם?", "אפשר להתחיל ייצור?", "כמה נכנס?")
+    for index,question in enumerate(questions,1):
         page.locator("#chatInput").fill(question)
         with page.expect_response(lambda response: "/api/owner/conversations/" in response.url
                                   and response.url.endswith("/messages") and response.request.method=="POST") as pending:
@@ -307,14 +311,17 @@ with sync_playwright() as p:
         assert response.status==200, (question,response.status,response.text()[:500])
         receipt=response.json()["data"]
         assert receipt["evidence"]["lifecycle"]["lead_id"]=="SYNTHETIC-CASE", (question,receipt)
-        page.wait_for_function("""(n)=>Array.from(document.querySelectorAll('#chatThread .business-chat-message:not(.owner)'))
-             .filter(el=>el.textContent.includes('גבייה ורווח בפועל לא אומתו')).length===n+1""",arg=count)
+        page.wait_for_function("""(expected)=>!document.querySelector('#chatSend').disabled &&
+             Array.from(document.querySelectorAll('#chatThread .business-chat-message:not(.owner)')).at(-1)?.textContent===expected""",
+             arg=receipt["message"])
+        assert page.locator("#chatThread .business-chat-message.owner").count()==index
         assert "גבייה ורווח בפועל לא אומתו" in page.locator("#chatThread .business-chat-message").last.inner_text()
         assert "הצעד הבא" in page.locator("#chatThread .business-chat-message").last.inner_text()
         assert "64000" not in page.locator("#chatThread .business-chat-message").last.inner_text()
     assert owner_chat._review.call_count==prior_calls
     page.reload()
     page.get_by_text("גבייה ורווח בפועל לא אומתו",exact=False).last.wait_for()
+    assert page.locator("#chatThread .business-chat-message.owner").count()==len(questions)
     assert page.evaluate("document.documentElement.scrollWidth <= innerWidth+1")
     assert not errors, errors
     print("PASS: short owner lifecycle questions, source receipt, context and reload, without provider invocation.")
