@@ -209,6 +209,162 @@ def screen_existing_prospects(records, areas=()):
             "external_search": False, "outreach_authorized": False}
 
 
+
+def public_opportunity_areas(areas):
+    """Bound explicit areas; no free-form customer or CRM data in research queries."""
+    import re
+    if (not isinstance(areas, list) or not 1 <= len(areas) <= 18
+            or any(not isinstance(a, str) or not re.fullmatch(
+                r"[א-תA-Za-z][א-תA-Za-z \-]{1,39}", a.strip()) for a in areas)):
+        raise ValueError("invalid_research_areas")
+    return list(dict.fromkeys(a.strip() for a in areas))
+
+
+def public_opportunity_url(value):
+    """Normalize a public HTTPS citation, never fetch it or transmit credentials."""
+    import re
+    from urllib.parse import urlsplit, urlunsplit
+    if not isinstance(value, str) or len(value) > 500 or any(c.isspace() for c in value):
+        raise ValueError("invalid_source_url")
+    u = urlsplit(value)
+    host = u.hostname or ""
+    if (u.scheme != "https" or u.username or u.password or u.port
+            or not re.fullmatch(r"[a-z0-9-]+(?:\.[a-z0-9-]+)+", host)
+            or not re.search(r"[a-z]{2,}$", host) or u.query or u.fragment):
+        raise ValueError("invalid_source_url")
+    return urlunsplit(("https", host, u.path.rstrip("/") or "/", "", ""))
+
+
+def review_public_opportunities(context, signals, areas, *, today=None, consulted_urls=None):
+    """Bounded evidence screening against the canonical CRM, strictly read-only.
+
+    A provided excerpt or provider consultation is NOT independent confirmation
+    of a live RFQ. Never create local leads, call a model, or send messages here.
+    """
+    import re
+    import unicodedata
+    from zoneinfo import ZoneInfo
+    from skills.lead_intelligence import normalize, enrich, score_lead
+    from skills.outreach_intelligence import draft_project_interest
+
+    today = today or datetime.datetime.now(ZoneInfo("Asia/Jerusalem")).date()
+    areas = public_opportunity_areas(areas)
+    spec = context.get("governing_spec") or {}
+    records = context.get("prospect_records")
+    if (context.get("health") != "read_ok"
+            or context.get("source_freshness") != "verified_same_version"
+            or not context.get("source_coverage") or not context.get("snapshot_sha256")
+            or spec.get("health") != "read_ok" or not spec.get("revision")
+            or not isinstance(records, list)
+            or context.get("lead_review", {}).get("identified_records") != len(records)
+            or any(not isinstance(row, dict) or not row.get("id") or not row.get("name") for row in records)):
+        return {"status": "blocked", "reason": "canonical_crm_or_policy_unverified",
+                "outreach_authorized": False, "crm_written": False, "sent_outreach": False}
+
+    if not isinstance(signals, list) or len(signals) > 10:
+        raise ValueError("invalid_research_batch")
+
+    def key(value):
+        return "".join(c for c in unicodedata.normalize("NFKC", value).casefold() if c.isalnum())
+
+    def date(value):
+        if not isinstance(value, str) or not re.fullmatch(r"\d{4}-\d{2}-\d{2}", value):
+            raise ValueError("invalid_source_date")
+        return datetime.date.fromisoformat(value)
+
+    def field(signal, name, maximum):
+        value = signal.get(name)
+        if not isinstance(value, str) or not value.strip() or len(value) > maximum:
+            raise ValueError("invalid_" + name)
+        return " ".join(value.split())
+
+    allowed = {key(a) for a in areas}
+    known_names = {key(row["name"]) for row in records}
+    known_urls = set()
+    for row in records:
+        try:
+            known_urls.add(public_opportunity_url(row.get("source_url")))
+        except (TypeError, ValueError):
+            pass
+
+    seen, seen_urls, qualified, rejected = set(), set(), [], []
+    for index, signal in enumerate(signals):
+        try:
+            if not isinstance(signal, dict):
+                raise ValueError("invalid_signal")
+            url = public_opportunity_url(signal.get("source_url"))
+            if consulted_urls is not None and url not in consulted_urls:
+                raise ValueError("source_not_consulted")
+            name = field(signal, "project_name", 100)
+            city = field(signal, "city", 40)
+            stage = field(signal, "project_stage", 80)
+            excerpt = field(signal, "evidence_text", 1200)
+            if key(city) not in allowed:
+                raise ValueError("outside_selected_areas")
+            if re.search(r"[\w.+-]+@[\w.-]+\.[A-Za-z]{2,}|(?:\+?972|0)[-\s]?\d(?:[-\s]?\d){7,9}", excerpt + " " + name):
+                raise ValueError("contact_data_not_allowed")
+            if not re.search(r"מגורים|דירות|בית פרטי|residential|apartments|private home", excerpt, re.I):
+                raise ValueError("residential_scope_not_evidenced")
+            if key(city) not in key(excerpt) or key(stage) not in key(excerpt):
+                raise ValueError("location_or_stage_not_evidenced")
+            published, observed = date(signal.get("published_date")), date(signal.get("observed_date"))
+            if not published <= observed <= today or (today - observed).days > 7 or (today - published).days > 90:
+                raise ValueError("stale_or_future_source")
+            opportunity = signal.get("kind")
+            deadline = None
+            if opportunity == "aluminum_rfq":
+                deadline = date(signal.get("deadline"))
+                if deadline <= today or deadline < published:
+                    raise ValueError("expired_or_same_day_deadline")
+                if not (re.search(r"אלומיניום|aluminium|aluminum", excerpt, re.I)
+                        and re.search(r"מכרז|הצעות מחיר|הגשת הצעות|בקשת הצעה|tender|rfq", excerpt, re.I)
+                        and any(d in excerpt for d in (deadline.isoformat(),
+                                         deadline.strftime("%d.%m.%Y"), deadline.strftime("%d/%m/%Y")))):
+                    raise ValueError("rfq_scope_or_deadline_not_evidenced")
+                category = "rfq_needs_verification"
+            elif opportunity == "residential_project":
+                category = "research_prospect"
+            else:
+                raise ValueError("invalid_opportunity_kind")
+            identity = (key(name), key(city))
+            if not identity[0] or not identity[1] or key(name) in known_names or url in known_urls:
+                raise ValueError("possible_existing_crm_record")
+            if identity in seen or url in seen_urls:
+                raise ValueError("batch_duplicate")
+            # Reuse the current deterministic qualification skill, no learning
+            # calls or false private contact/estimated-budget fields.
+            lead = normalize({"name": name, "city": city, "project_stage": stage,
+                              "work_type": "אלומיניום" if opportunity == "aluminum_rfq" else "",
+                              "role": "יזם", "description": excerpt,
+                              "source_type": "public_opportunity", "source_url": url})
+            score = score_lead(enrich(lead), use_learning=False)
+            draft = draft_project_interest(name, city)
+            qualified.append({
+                "project_name": name, "city": city, "project_stage": stage,
+                "category": category, "source_url": url, "published_date": published.isoformat(),
+                "observed_date": observed.isoformat(), "deadline": deadline.isoformat() if deadline else None,
+                "evidence_status": "provider_consulted_unverified" if consulted_urls is not None else "supplied_unverified",
+                "score": score.score, "dedup_status": "no_exact_name_or_url_match_review_required",
+                "next_action": "אמת מקור, זהות פרויקט, זמינות עבודות אלומיניום וערוץ פנייה מורשה.",
+                "approval_draft": draft.body, "approval_required": True,
+            })
+            seen.add(identity)
+            seen_urls.add(url)
+        except (TypeError, ValueError) as exc:
+            # Never return untrusted text, credentials or private contact data.
+            reason = str(exc)
+            if not re.fullmatch(r"[a-z_]{1,80}", reason):
+                reason = "invalid_evidence"
+            rejected.append({"signal_index": index, "reason": reason})
+
+    return {"status": "screened_read_only", "canonical_snapshot_sha256": context["snapshot_sha256"],
+            "source_revision": spec["revision"], "crm_records_checked": len(records),
+            "input_count": len(signals), "rejected": rejected,
+            "candidates": sorted(qualified, key=lambda a: (a["category"] != "rfq_needs_verification", -a["score"])),
+            "verified_new_leads": 0, "verified_open_rfqs": 0,
+            "outreach_authorized": False, "crm_written": False, "sent_outreach": False}
+
+
 def process_inbound(lead_data: dict[str, Any], session: Any = None) -> str:
     """
     Process an inbound lead (from form, Telegram, WhatsApp).

@@ -196,6 +196,20 @@ def draft_first_contact(lead: dict[str, Any], profile: dict[str, Any] | None = N
     )
 
 
+
+def draft_project_interest(project_name: str, city: str) -> MessageDraft:
+    """Plain approval-only inquiry: never infer a tender, recipient or commitment."""
+    return MessageDraft(
+        subject=f"בירור עבודות אלומיניום — {project_name}",
+        body=(f"שלום,\nאשבל אלומיניום מתעניינת בפרויקט {project_name} ב{city}. "
+              "נשמח לברר האם עבודות האלומיניום בפרויקט עדיין פתוחות לספקים, "
+              "ולמי נכון לפנות לקבלת פרטים. תודה, אשבל אלומיניום."),
+        language="he", channel="manual", action_type="project_interest",
+        tone="professional", requires_approval=True,
+        notes=["טיוטה בלבד. יש לאמת ערוץ פנייה, זהות והרשאה לפני שליחה."],
+    )
+
+
 def draft_followup(lead: dict[str, Any], previous: dict[str, Any] | None = None) -> MessageDraft:
     name    = lead.get("name") or "שלום"
     days    = previous.get("days_since") or 3 if previous else 3

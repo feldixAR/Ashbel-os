@@ -23,11 +23,68 @@ log = logging.getLogger(__name__)
 bp = Blueprint("lead_ops", __name__)
 
 
+def _source_evidence_discovery(data, mode, *, client_factory=None):
+    """Read-only review using live canonical CRM and explicit public evidence."""
+    from engines.lead_acquisition_engine import review_public_opportunities, public_opportunity_areas
+    from services.integrations.business_source import load_business_context
+    from services.integrations.governing_spec import load_governing_spec
+    try:
+        areas = public_opportunity_areas(data.get("areas"))
+        context = {**load_business_context(), "governing_spec": load_governing_spec()}
+        # Block before any model tool when the live source or policy is not verified.
+        check = review_public_opportunities(context, [], areas)
+        if check["status"] == "blocked":
+            return jsonify({"success": False, **check}), 503
+        if mode == "authorized_research":
+            import datetime
+            from zoneinfo import ZoneInfo
+            from services.business_events.openai_responses import (
+                research_public_opportunities, ProviderResponseError)
+            from routing.provider_access import ProviderAccessBlocked
+            try:
+                today = datetime.datetime.now(ZoneInfo("Asia/Jerusalem")).date()
+                research = research_public_opportunities(areas, today, client_factory=client_factory)
+                result = review_public_opportunities(
+                    context, research["signals"], areas, today=today,
+                    consulted_urls=research["consulted_urls"])
+                result["research"] = {"search_calls": research["search_calls"],
+                                      "consulted_sources": len(research["consulted_urls"]),
+                                      "provider_trace": research["provider_trace"]}
+            except ProviderAccessBlocked:
+                return jsonify({"success": False, "status": "blocked",
+                                "reason": "openai_research_access_not_authorized",
+                                "sent_outreach": False, "crm_written": False}), 503
+            except ProviderResponseError:
+                return jsonify({"success": False, "status": "blocked",
+                                "reason": "openai_source_receipt_unverified",
+                                "sent_outreach": False, "crm_written": False}), 503
+        else:
+            result = review_public_opportunities(context, data.get("signals", []), areas)
+        return jsonify({"success": result["status"] == "screened_read_only", **result}), 200
+    except ValueError:
+        return jsonify({"success": False, "reason": "invalid_research_input",
+                        "sent_outreach": False, "crm_written": False}), 400
+    except Exception as exc:
+        log.warning("public research blocked: %s", type(exc).__name__)
+        return jsonify({"success": False, "status": "blocked",
+                        "reason": "research_source_unavailable",
+                        "sent_outreach": False, "crm_written": False}), 503
+
+
 @bp.route("/lead_ops/discover", methods=["POST"])
 @require_api_key
 def discover_leads():
     """Run lead acquisition pipeline from a business goal."""
     data    = request.get_json(silent=True) or {}
+    if not isinstance(data, dict):
+        return jsonify({"success": False, "error": "invalid discovery request"}), 400
+    mode = data.get("mode", "legacy")
+    if mode in ("source_evidence", "authorized_research"):
+        # No call-site provides a paid OpenAI transport while authorization
+        # is pending. This route never enables legacy persistence.
+        return _source_evidence_discovery(data, mode)
+    if mode != "legacy":
+        return jsonify({"success": False, "error": "unsupported discovery mode"}), 400
     goal    = data.get("goal") or ""
     signals = data.get("signals") or []
 

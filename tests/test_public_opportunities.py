@@ -1,0 +1,129 @@
+"""Bounded source-evidence sales review, no CRM writes or billable provider calls."""
+import datetime as dt
+import json
+import unittest
+from unittest.mock import patch, MagicMock
+from types import SimpleNamespace as NS
+
+from engines.lead_acquisition_engine import review_public_opportunities
+from services.business_events.openai_responses import research_public_opportunities
+from routing.provider_access import ProviderAccessBlocked
+
+
+TODAY = dt.date(2026, 12, 27)
+AREA = ["פתח תקווה"]
+SIGNAL = {
+    "kind": "residential_project", "project_name": "פרויקט בדיקה",
+    "city": AREA[0], "project_stage": "חפירת מרתף",
+    "source_url": "https://example.test/project", "published_date": "2026-12-02",
+    "observed_date": "2026-12-27", "deadline": "",
+    "evidence_text": "פרויקט מגורים בפתח תקווה בשלב חפירת מרתף",
+}
+
+
+def context(rows=()):
+    return {"health": "read_ok", "source_freshness": "verified_same_version",
+            "source_coverage": {"לידים": {"rows": 10}}, "snapshot_sha256": "a" * 64,
+            "governing_spec": {"health": "read_ok", "revision": "fixture"},
+            "prospect_records": list(rows), "lead_review": {"identified_records": len(rows)}}
+
+
+class PublicOpportunityTest(unittest.TestCase):
+    def test_one_prospect_is_not_an_rfq_or_written(self):
+        result = review_public_opportunities(context(), [SIGNAL], AREA, today=TODAY)
+        self.assertEqual(result["status"], "screened_read_only")
+        self.assertEqual(result["verified_new_leads"], 0)
+        self.assertEqual(result["verified_open_rfqs"], 0)
+        self.assertFalse(result["crm_written"])
+        self.assertFalse(result["sent_outreach"])
+        self.assertFalse(result["outreach_authorized"])
+        candidate = result["candidates"][0]
+        self.assertEqual(candidate["category"], "research_prospect")
+        self.assertTrue(candidate["approval_required"])
+        self.assertIn("האם עבודות האלומיניום", candidate["approval_draft"])
+
+    def test_existing_name_and_duplicate_batch(self):
+        row = {"id": "fixture", "name": "פרויקט-בדיקה"}
+        r = review_public_opportunities(context([row]), [SIGNAL], AREA, today=TODAY)
+        self.assertEqual(r["rejected"][0]["reason"], "possible_existing_crm_record")
+        r = review_public_opportunities(context(), [SIGNAL, SIGNAL], AREA, today=TODAY)
+        self.assertEqual(len(r["candidates"]), 1)
+        self.assertEqual(r["rejected"][0]["reason"], "batch_duplicate")
+
+    def test_rfq_expired_and_explicit_open_candidate(self):
+        rfq = {**SIGNAL, "kind": "aluminum_rfq", "deadline": "2027-01-05",
+               "evidence_text": SIGNAL["evidence_text"] + " מכרז אלומיניום הגשת הצעות 05.01.2027"}
+        result = review_public_opportunities(context(), [rfq], AREA, today=TODAY)
+        self.assertEqual(result["candidates"][0]["category"], "rfq_needs_verification")
+        self.assertEqual(result["verified_open_rfqs"], 0)
+        closed = {**rfq, "deadline": "2026-12-26"}
+        result = review_public_opportunities(context(), [closed], AREA, today=TODAY)
+        self.assertEqual(result["rejected"][0]["reason"], "expired_or_same_day_deadline")
+
+    def test_evidence_and_source_policy_fail_closed(self):
+        variants = [{**SIGNAL, "evidence_text": "משרד בפתח תקווה בשלב חפירת מרתף"},
+                    {**SIGNAL, "published_date": "2026-01-01"},
+                    {**SIGNAL, "source_url": "http://example.test"},
+                    {**SIGNAL, "evidence_text": SIGNAL["evidence_text"] + " fake@example.test"},
+                    {**SIGNAL, "city": "רעננה"}]
+        r = review_public_opportunities(context(), variants, AREA, today=TODAY)
+        self.assertEqual(len(r["rejected"]), len(variants))
+        self.assertEqual(r["candidates"], [])
+        for changed in [{"source_freshness": "not_verified"}, {"governing_spec": {}},
+                        {"lead_review": {"identified_records": 8}}]:
+            r = review_public_opportunities({**context(), **changed}, [SIGNAL], AREA, today=TODAY)
+            self.assertEqual(r["status"], "blocked")
+
+    def test_provider_requires_authorized_injected_transport(self):
+        with self.assertRaises(ProviderAccessBlocked):
+            research_public_opportunities(AREA, TODAY)
+        response = NS(status="completed", id="fixture_response", model="fixture_model", usage=NS(),
+                      output_text=json.dumps({"signals": [SIGNAL]}),
+                      output=[NS(type="web_search_call", status="completed",
+                                 action=NS(sources=[NS(url=SIGNAL["source_url"])]))])
+        factory = MagicMock()
+        create = factory.return_value.__enter__.return_value.responses.create
+        create.return_value = response
+        opts = {"ASHBEL_AI_SPECIALISTS_ENABLED": "true", "ASHBEL_SPECIALIST_PROVIDER": "openai",
+                "ASHBEL_OPENAI_SPECIALIST_MODEL": "fixture_model", "OPENAI_API_KEY": "fixture_only",
+                "ASHBEL_OPPORTUNITY_ALLOWED_DOMAINS": "example.test"}
+        with patch.dict("os.environ", opts, clear=False):
+            research = research_public_opportunities(AREA, TODAY, client_factory=factory)
+        kwargs = create.call_args.kwargs
+        self.assertEqual(kwargs["max_tool_calls"], 2)
+        self.assertFalse(kwargs["store"])
+        self.assertEqual(kwargs["tools"], [{"type": "web_search", "filters": {"allowed_domains": ["example.test"]}}])
+        r = review_public_opportunities(context(), research["signals"], AREA, today=TODAY,
+                                        consulted_urls=research["consulted_urls"])
+        self.assertEqual(r["candidates"][0]["evidence_status"], "provider_consulted_unverified")
+        r = review_public_opportunities(context(), [SIGNAL], AREA, today=TODAY,
+                                        consulted_urls={"https://example.test/other"})
+        self.assertEqual(r["rejected"][0]["reason"], "source_not_consulted")
+
+    def test_authenticated_route_source_evidence_no_paid_transport(self):
+        try:
+            from flask import Flask
+        except ImportError:
+            self.skipTest("Flask not installed")
+        from api.routes.lead_ops import bp
+        app = Flask(__name__)
+        app.register_blueprint(bp, url_prefix="/api")
+        test = app.test_client()
+        from zoneinfo import ZoneInfo
+        day = dt.datetime.now(ZoneInfo("Asia/Jerusalem")).date().isoformat()
+        signal = {**SIGNAL, "published_date": day, "observed_date": day}
+        with patch.dict("os.environ", {"OS_API_KEY": "fixture_api_key"}, clear=False), \
+             patch("services.integrations.business_source.load_business_context", return_value=context()), \
+             patch("services.integrations.governing_spec.load_governing_spec", return_value=context()["governing_spec"]), \
+             patch("engines.lead_acquisition_engine.run_acquisition", side_effect=AssertionError("legacy write path")):
+            payload = {"mode": "source_evidence", "signals": [signal], "areas": AREA}
+            self.assertEqual(test.post("/api/lead_ops/discover", json=payload).status_code, 401)
+            auth = {"X-API-Key": "fixture_api_key"}
+            r = test.post("/api/lead_ops/discover", json=payload, headers=auth)
+            self.assertEqual(r.status_code, 200)
+            self.assertEqual(r.json["candidates"][0]["category"], "research_prospect")
+            self.assertFalse(r.json["crm_written"])
+            r = test.post("/api/lead_ops/discover",
+                          json={"mode": "authorized_research", "areas": AREA}, headers=auth)
+            self.assertEqual(r.status_code, 503)
+            self.assertEqual(r.json["reason"], "openai_research_access_not_authorized")
