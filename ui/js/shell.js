@@ -230,12 +230,14 @@ const Shell = (() => {
             info.textContent='התוצאה לא אומתה. אין לשלוח שוב; רענן כדי לבדוק אסמכתה.';
             return;
           }
-          if (action!=='send') { await replyApprovals(); return; }
+          if (action==='approve' || action==='deny') { await replyApprovals(); return; }
           const status=result.data?.status;
           info.textContent=status==='accepted'
             ? (result.data.delivery_verified?'המסירה אומתה.':'Meta קיבלה את ההודעה; מסירה טרם אומתה.')
             : status==='blocked'?'השליחה נחסמה: '+(result.data.reason || 'תנאי סף חסרים')
             : 'תוצאה לא ודאית — אין לשלוח מחדש; נדרש בירור אסמכתה.';
+          if (status==='accepted') info.textContent+=' '+(result.data.crm_note_status==='verified'
+            ? 'תיעוד CRM אומת בקריאה חוזרת.' : 'תיעוד CRM טרם אומת; ניתן לבדוק שוב ללא שליחה.');
         }
         if (item.status==='pending') {
           const approve=add(card,'button','אשר טיוטה בלבד'); approve.type='button'; buttons.push(approve);
@@ -247,6 +249,11 @@ const Shell = (() => {
             failed:'הספק דיווח על כשל; אין לשלוח מחדש',send_claimed:'תוצאה בבירור; אין לשלוח מחדש',
             send_unknown:'תוצאה לא ודאית; אין לשלוח מחדש'};
           add(card,'p',states[item.attempt_status] || 'תוצאה לא אומתה; אין לשלוח מחדש.');
+          if (item.crm_note_verified) add(card,'small','תיעוד CRM אומת בעת הפעולה.');
+          else if (item.can_reconcile) {
+            const reconcile=add(card,'button','אמת תיעוד CRM ללא שליחה');reconcile.type='button';buttons.push(reconcile);
+            reconcile.onclick=()=>act('reconcile',{provider_message_id:item.provider_message_id});
+          }
         } else if (item.can_request_send) {
           const label=add(card,'label',null);
           const consent=add(label,'input');consent.type='checkbox';

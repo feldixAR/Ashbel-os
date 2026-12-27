@@ -185,6 +185,11 @@ def record_reply(receipt, requested_id, summary, read_rows, replace_note):
     marker = "[ashbel-wa-reply:" + hashlib.sha256(receipt["id"].encode()).hexdigest() + "]"
     digest = hashlib.sha256(receipt["body"].encode()).hexdigest()
     line = marker + " אסמכתת WhatsApp נכנסת; תקציר שנבדק: " + summary.strip() + " | sha256:" + digest
+    return _record_evidence_note(receipt, requested_id, marker, line, read_rows, replace_note)
+
+
+def _record_evidence_note(receipt, requested_id, marker, line, read_rows, replace_note):
+    """Reuse the same identity/CAS/readback rule for inbound and outbound notes."""
     attempted = False
     try:
         rows = read_rows()
@@ -222,6 +227,32 @@ def record_reply(receipt, requested_id, summary, read_rows, replace_note):
         return {**blocked("reply_note_outcome_unverified"), "crm_written": None}
     except Exception:
         return {**blocked("reply_source_or_readback_unverified"), "crm_written": None if attempted else False}
+
+
+def record_accepted_reply(receipt, result, read_rows, replace_note):
+    """Record actual provider acceptance, not delivery, in the existing CRM.
+
+    Never infer success from a claimed attempt or a missing provider receipt.
+    Outbound and inbound evidence markers are distinct. Reconciliation may
+    repeat the note read/write/readback but cannot repeat the provider POST.
+    """
+    if (result.get("status") != "accepted" or result.get("sent_outreach") is not True
+            or not literal(result.get("lead_id"), 36)
+            or not isinstance(result.get("message_record_id"), str)
+            or not re.fullmatch(r"[a-f0-9-]{36}", result["message_record_id"])
+            or not isinstance(result.get("provider_message_id"), str)
+            or not re.fullmatch(r"wamid\.[A-Za-z0-9_+/=.-]{1,114}", result["provider_message_id"])
+            or not isinstance(result.get("draft_sha256"), str)
+            or not re.fullmatch(r"[a-f0-9]{64}", result["draft_sha256"])):
+        return {**result, "crm_note_status":"not_verified"}
+    marker = "[ashbel-wa-out:" + hashlib.sha256(result["provider_message_id"].encode()).hexdigest() + "]"
+    line = (marker + " Meta קיבלה תשובת WhatsApp שאושרה; אין בכך ראיית מסירה."
+            + " | message:" + result["message_record_id"] + " | sha256:" + result["draft_sha256"])
+    note = _record_evidence_note(receipt, result["lead_id"], marker, line, read_rows, replace_note)
+    return {**result, "crm_written": note.get("crm_written"),
+            "crm_note_status": "verified" if note["status"] == "verified" else "unverified",
+            "crm_note_marker": marker, "crm_note_reason": note.get("reason"),
+            "next_action": "verify_delivery_and_followup"}
 
 
 def register_reply_review(result, workbook, ingest_event, get_event):
@@ -304,8 +335,10 @@ def execute_verified_reply(data, receipt, rows, event, phone_id, send_text, *, n
     clock = now or time.time
     approval_id = data.get("approval_id")
     digest = data.get("draft_sha256")
-    if (data.get("action") != "send" or data.get("confirm_send") is not True
-            or data.get("confirm_customer_consent") is not True
+    action = data.get("action")
+    if (action not in ("send", "reconcile")
+            or (action == "send" and (data.get("confirm_send") is not True
+                                      or data.get("confirm_customer_consent") is not True))
             or not isinstance(approval_id, str) or not re.fullmatch(r"[a-f0-9-]{36}", approval_id)
             or not isinstance(digest, str) or not re.fullmatch(r"[a-f0-9]{64}", digest)):
         return blocked("exact_send_and_customer_consent_confirmation_required")
@@ -344,13 +377,19 @@ def execute_verified_reply(data, receipt, rows, event, phone_id, send_text, *, n
                "delivery_verified": False, "crm_written": False}
 
     def result_for(row):
+        try:
+            stored_meta = json.loads(row.raw_payload or "{}")
+        except (ValueError, TypeError):
+            stored_meta = {}
         if (row.channel != "whatsapp" or row.direction != "outbound"
                 or row.lead_id != details["lead_id"] or row.body != details["draft_body"]
-                or row.raw_payload != raw):
+                or not isinstance(stored_meta, dict)
+                or {k:v for k,v in stored_meta.items() if k not in ("crm_note_status","crm_note_marker")} != metadata):
             return {**unknown, "reason": "reply_already_claimed_by_different_draft"}
         if row.status in ("sent", "delivered", "read") and row.provider_message_id:
             return {"status": "accepted", "message_record_id": message_id,
                     "provider_message_id": row.provider_message_id, "provider_status": row.status,
+                    "lead_id": details["lead_id"], "draft_sha256": digest,
                     "sent_outreach": True, "delivery_verified": row.status in ("delivered", "read"),
                     "crm_written": False}
         if row.status == "failed" and row.provider_message_id:
@@ -368,6 +407,8 @@ def execute_verified_reply(data, receipt, rows, event, phone_id, send_text, *, n
             existing = db.get(MessageModel, message_id)
             if existing:
                 return result_for(existing)
+            if action == "reconcile":
+                return blocked("no_existing_outbound_receipt_to_reconcile")
             if not within_window():
                 return blocked("signed_provider_timestamp_missing_or_reply_window_closed")
             db.add(MessageModel(id=message_id, lead_id=details["lead_id"], channel="whatsapp",
@@ -423,9 +464,10 @@ def canonical_whatsapp_intake(data, *, reply=False, gmail=False, draft=False, se
     from zoneinfo import ZoneInfo
     if not isinstance(data,dict):
         return blocked("invalid_intake_request")
-    if send and (not reply or gmail or draft or data.get("action") != "send"
-                 or data.get("confirm_send") is not True or data.get("confirm_customer_consent") is not True
-                 or os.getenv("ASHBEL_CANONICAL_WHATSAPP_SEND_ENABLED", "").lower() != "true"):
+    if send and (not reply or gmail or draft or data.get("action") not in ("send","reconcile")
+                 or (data.get("action") == "send" and (data.get("confirm_send") is not True
+                     or data.get("confirm_customer_consent") is not True
+                     or os.getenv("ASHBEL_CANONICAL_WHATSAPP_SEND_ENABLED", "").lower() != "true"))):
         return blocked("canonical_send_disabled_or_confirmation_required")
     if (data.get("reviewed") is not True
             or os.getenv("ASHBEL_CRM_WRITEBACK_ENABLED", "").lower() != "true"):
@@ -522,12 +564,6 @@ def canonical_whatsapp_intake(data, *, reply=False, gmail=False, draft=False, se
                 locked=connection.execute(text("SELECT pg_try_advisory_xact_lock(41926357)")).scalar()
                 if not locked:
                     return blocked("crm_intake_busy_retry_readback")
-                if reply and send:
-                    from services.integrations.whatsapp_client import send_verified_reply_text
-                    marker="[ashbel-wa-reply:"+hashlib.sha256(receipt["id"].encode()).hexdigest()+"]"
-                    return execute_verified_reply(data, receipt, read_rows(),
-                        get_source_event("canonical_whatsapp_reply",marker), phone_id,
-                        lambda recipient, body: send_verified_reply_text(phone_id, a or b, recipient, body))
                 if reply and draft:
                     from services.storage.repositories.approval_repo import ApprovalRepository
                     marker="[ashbel-wa-reply:"+hashlib.sha256(receipt["id"].encode()).hexdigest()+"]"
@@ -538,7 +574,7 @@ def canonical_whatsapp_intake(data, *, reply=False, gmail=False, draft=False, se
                     approval=ApprovalRepository().create_canonical_reply_draft(prepared["details"])
                     return {"status":"draft_ready","approval_id":approval.id,"approval_status":approval.status,
                             "approval_required":approval.status!="approved","crm_written":False,"sent_outreach":False}
-                if reply:
+                def note_writer():
                     from services.integrations.lead_writeback import _replace_cell
                     metadata=session.get(url,params={"fields":"sheets.properties(sheetId,title)"},
                                          timeout=(5,15),allow_redirects=False)
@@ -546,7 +582,7 @@ def canonical_whatsapp_intake(data, *, reply=False, gmail=False, draft=False, se
                     targets=[x["properties"]["sheetId"] for x in metadata.json().get("sheets",[])
                              if x.get("properties",{}).get("title")=="לידים"]
                     if len(targets)!=1 or type(targets[0]) is not int:
-                        return blocked("lead_sheet_not_unique")
+                        raise ValueError("lead_sheet_not_unique")
                     def replace_note(row,old,new,expected):
                         # Reuse the calendar writer's bounded empty-cell pattern:
                         # FORMULA read rejects a hidden formula, and a fresh
@@ -582,7 +618,41 @@ def canonical_whatsapp_intake(data, *, reply=False, gmail=False, draft=False, se
                             replies=r.json().get("replies") or [{}]
                             return replies[0].get("findReplace",{}).get("occurrencesChanged",0)
                         return _replace_cell(replace,targets[0],row,11,old,new)
-                    recorded=record_reply(receipt,data.get("lead_id"),data.get("summary"),read_rows,replace_note)
+                    return replace_note
+                if reply and send:
+                    from services.integrations.whatsapp_client import send_verified_reply_text
+                    marker="[ashbel-wa-reply:"+hashlib.sha256(receipt["id"].encode()).hexdigest()+"]"
+                    result=execute_verified_reply(data, receipt, read_rows(),
+                        get_source_event("canonical_whatsapp_reply",marker), phone_id,
+                        lambda recipient, body: send_verified_reply_text(phone_id, a or b, recipient, body))
+                    if result["status"]!="accepted":
+                        return result
+                    try:
+                        tracked=record_accepted_reply(receipt,result,read_rows,note_writer())
+                        if tracked.get("crm_note_status")=="verified":
+                            # Record proof of the already verified CRM note in
+                            # the existing outbound receipt for owner readback.
+                            with get_session() as db:
+                                message=db.get(MessageModel,tracked["message_record_id"])
+                                if (message and message.provider_message_id==tracked["provider_message_id"]
+                                        and message.status in ("sent","delivered","read")):
+                                    meta=json.loads(message.raw_payload or "{}")
+                                    if meta.get("approval_id")==data.get("approval_id"):
+                                        meta.update(crm_note_status="verified",crm_note_marker=tracked["crm_note_marker"])
+                                        message.raw_payload=json.dumps(meta,sort_keys=True,separators=(",",":"))
+                        return tracked
+                    except Exception:
+                        # Acceptance was already verified in the existing message
+                        # store. Never erase that fact because CRM is unavailable.
+                        return {**result,"crm_written":None,"crm_note_status":"unverified"}
+                if reply:
+                    try:
+                        writer=note_writer()
+                    except ValueError as exc:
+                        if str(exc)=="lead_sheet_not_unique":
+                            return blocked("lead_sheet_not_unique")
+                        raise
+                    recorded=record_reply(receipt,data.get("lead_id"),data.get("summary"),read_rows,writer)
                     return register_reply_review(recorded,workbook,ingest_event,get_event)
                 return intake(candidate,read_rows,append_row,claim)
     except Exception:

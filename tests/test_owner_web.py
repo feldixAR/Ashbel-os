@@ -900,3 +900,8 @@ def test_owner_reply_approval_uses_existing_session_exact_digest_and_separate_se
     result=client.post(action_url,base_url=BASE,headers=csrf,json=send_data)
     assert result.json["data"]["status"]=="blocked"
     send_mock.assert_called_once_with({**send_data,"approval_id":ident,"reviewed":True},reply=True,send=True)
+    send_mock.reset_mock()
+    reconcile_data={"action":"reconcile","draft_sha256":digest,"provider_message_id":"wamid.synthetic"}
+    result=client.post(action_url,base_url=BASE,headers=csrf,json=reconcile_data)
+    assert result.json["data"]["status"]=="blocked"
+    send_mock.assert_called_once_with({**reconcile_data,"approval_id":ident,"reviewed":True},reply=True,send=True)

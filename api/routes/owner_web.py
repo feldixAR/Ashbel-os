@@ -359,6 +359,7 @@ def owner_reply_approvals():
             # Bounded, recent receipt lookup for existing approvals which predate
             # provider IDs in UI. Do not mint or alter receipts on this read.
             receipts = {}
+            fresh_markers = set()
             if approvals:
                 for message in (session.query(MessageModel)
                                 .filter_by(channel="whatsapp", direction="inbound", status="received")
@@ -372,10 +373,10 @@ def owner_reply_approvals():
                     if meta.get("display_phone") != BUSINESS_PHONE:
                         continue
                     timestamp = meta.get("provider_timestamp")
-                    if type(timestamp) is not int or not 0 <= _now() - timestamp < 86340:
-                        continue
                     marker = "[ashbel-wa-reply:" + _digest(message.provider_message_id) + "]"
                     receipts[marker] = message.provider_message_id
+                    if type(timestamp) is int and 0 <= _now() - timestamp < 86340:
+                        fresh_markers.add(marker)
             items = []
             for approval in approvals:
                 details = approval.details or {}
@@ -386,14 +387,21 @@ def owner_reply_approvals():
                     continue
                 message_id = str(uuid.uuid5(uuid.NAMESPACE_URL, "ashbel:whatsapp:outbound-reply:" + marker))
                 prior = session.get(MessageModel, message_id)
+                prior_meta = json.loads(prior.raw_payload or "{}") if prior else {}
+                crm_verified = (prior_meta.get("approval_id")==approval.id
+                                and prior_meta.get("crm_note_status")=="verified")
                 items.append({"id": approval.id, "status": approval.status,
                               "lead_id": details.get("lead_id"), "phone": details.get("phone"),
                               "business_phone": details.get("business_phone"),
                               "draft_body": details.get("draft_body"), "draft_sha256": details.get("draft_sha256"),
                               "provider_message_id": receipts.get(marker),
                               "attempt_status": prior.status if prior else None,
+                              "crm_note_verified": crm_verified,
+                              "can_reconcile": bool(prior and prior.status in ("sent","delivered","read")
+                                                    and prior_meta.get("approval_id")==approval.id
+                                                    and not crm_verified and marker in receipts),
                               "can_request_send": bool(enabled and approval.status == "approved"
-                                                       and marker in receipts and not prior)})
+                                                       and marker in fresh_markers and not prior)})
             return _response({"approvals": items, "send_enabled": enabled})
     except Exception:
         return _failure("לא ניתן לאמת את האישורים כרגע.", 503)
@@ -406,7 +414,7 @@ def owner_reply_approval(approval_id):
         if not _auth(mutate=True):
             return _failure("נדרשת התחברות.", 401)
         data = request.get_json(silent=True)
-        if not isinstance(data, dict) or data.get("action") not in ("approve", "deny", "send"):
+        if not isinstance(data, dict) or data.get("action") not in ("approve", "deny", "send", "reconcile"):
             return _failure("בקשת אישור לא תקינה.", 400)
         from services.storage.db import get_session
         from services.storage.models.approval import ApprovalModel
@@ -421,7 +429,9 @@ def owner_reply_approval(approval_id):
             if data["action"] == "send" and (approval.status != "approved"
                     or data.get("confirm_send") is not True or data.get("confirm_customer_consent") is not True):
                 return _failure("נדרש אישור טיוטה ואישור שליחה והסכמה מפורשים.", 409)
-        if data["action"] == "send":
+            if data["action"] == "reconcile" and approval.status != "approved":
+                return _failure("אין אישור מתאים לתיעוד.", 409)
+        if data["action"] in ("send","reconcile"):
             from services.integrations.verified_lead_intake import canonical_whatsapp_intake
             result = canonical_whatsapp_intake({**data, "approval_id": approval_id, "reviewed": True},
                                                reply=True, send=True)

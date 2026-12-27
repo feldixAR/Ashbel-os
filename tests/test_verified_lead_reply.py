@@ -103,6 +103,51 @@ class TestVerifiedLeadReply(unittest.TestCase):
         self.assertEqual(prepare_reply_approval(self.receipt,saved["lead_id"],"text",self.rows,event)["status"],"blocked")
 
 
+class TestOutboundCRMNote(unittest.TestCase):
+    setUp=TestVerifiedLeadReply.setUp
+    replace=TestVerifiedLeadReply.replace
+    call=TestVerifiedLeadReply.call
+
+    def accepted(self):
+        return {"status":"accepted","sent_outreach":True,"delivery_verified":False,
+                "lead_id":"BIL-TEST-001","message_record_id":"11111111-1111-1111-1111-111111111111",
+                "provider_message_id":"wamid.synthetic-outbound","draft_sha256":"a"*64,
+                "crm_written":False}
+
+    def test_only_accepted_provider_result_recorded_once_in_existing_note(self):
+        from services.integrations.verified_lead_intake import record_accepted_reply
+        self.call()
+        before=list(self.rows[1])
+        accepted=self.accepted()
+        call=lambda result:record_accepted_reply(self.receipt,result,lambda:self.rows,self.replace)
+        self.assertEqual(call({**accepted,"status":"outcome_unverified","sent_outreach":None})["crm_note_status"],"not_verified")
+        self.assertEqual(self.writes,1)
+        result=call(accepted)
+        self.assertTrue(result["sent_outreach"])
+        self.assertFalse(result["delivery_verified"])
+        self.assertTrue(result["crm_written"])
+        self.assertEqual(result["crm_note_status"],"verified")
+        self.assertIn("Meta קיבלה",self.rows[1][11])
+        self.assertEqual(self.rows[1][:11],before[:11])
+        self.assertEqual(self.rows[1][12:],before[12:])
+        self.assertEqual(call(accepted)["crm_note_status"],"verified")
+        self.assertEqual(self.writes,2)
+
+    def test_lost_note_response_readback_and_failed_note_preserve_provider_acceptance(self):
+        from services.integrations.verified_lead_intake import record_accepted_reply
+        self.call()
+        result=record_accepted_reply(self.receipt,self.accepted(),lambda:self.rows,lambda *args:False)
+        self.assertTrue(result["sent_outreach"])
+        self.assertIsNone(result["crm_written"])
+        self.assertEqual(result["crm_note_status"],"unverified")
+        def lost(row,old,new,expected):
+            self.replace(row,old,new,expected)
+            raise TimeoutError()
+        result=record_accepted_reply(self.receipt,self.accepted(),lambda:self.rows,lost)
+        self.assertEqual(result["crm_note_status"],"verified")
+        self.assertEqual(self.writes,2)
+
+
 class TestApprovedReplyExecution(unittest.TestCase):
     def setUp(self):
         import hashlib
@@ -223,3 +268,20 @@ class TestApprovedReplyExecution(unittest.TestCase):
         with patch.dict("os.environ",{"ASHBEL_CANONICAL_WHATSAPP_SEND_ENABLED":""}):
             self.assertEqual(canonical_whatsapp_intake({**self.data,"reviewed":True},reply=True,send=True)["reason"],
                              "canonical_send_disabled_or_confirmation_required")
+
+    def test_reconcile_has_no_send_path_and_reuses_metadata_after_crm_readback(self):
+        import json
+        reconciliation={**self.data,"action":"reconcile"}
+        self.assertEqual(self.execute(data=reconciliation)["reason"],"no_existing_outbound_receipt_to_reconcile")
+        self.assertEqual(self.calls,[])
+        result=self.execute()
+        with self.db() as session:
+            row=session.query(self.message).one()
+            meta=json.loads(row.raw_payload)
+            meta.update(crm_note_status="verified",crm_note_marker="[fixture-proof]")
+            row.raw_payload=json.dumps(meta)
+        # Reconciliation is still read-only with respect to Meta even when the
+        # original provider timestamp has now expired.
+        self.now+=90000
+        self.assertEqual(self.execute(data=reconciliation),result)
+        self.assertEqual(len(self.calls),1)
