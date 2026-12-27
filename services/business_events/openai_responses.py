@@ -54,31 +54,40 @@ def invoke(role, system, prompt, *, max_tokens, timeout, client_factory=None, ou
     # Existing role aliases are retained for the legacy provider; OpenAI model
     # identifiers must be configured explicitly, never guessed or silently changed.
     is_qa = role == "claude_sonnet"
+    is_owner = role == "owner_ceo"
+    if is_owner and client_factory is None:
+        # An API key is not authorization to spend against a ChatGPT plan.
+        raise ProviderAccessBlocked("openai_plan_access_pending")
     model = os.getenv("ASHBEL_OPENAI_QA_MODEL" if is_qa else
                       "ASHBEL_OPENAI_SPECIALIST_MODEL", "").strip()
     key = os.getenv("OPENAI_API_KEY", "").strip()
     if not key or not model:
         raise RuntimeError("openai_provider_not_configured")
-    if not 1 <= max_tokens <= 800 or len(prompt) > 24000 or len(system) > 4000:
+    output_limit, prompt_limit, system_limit = (1200, 32000, 64000) if is_owner else (800, 24000, 4000)
+    if not 1 <= max_tokens <= output_limit or len(prompt) > prompt_limit or len(system) > system_limit:
         raise ValueError("openai_request_budget_exceeded")
     if client_factory is None:
         # The existing API-key adapter is not a ChatGPT plan transport.
         # Owner authorization excludes separately billed API usage.
         raise ProviderAccessBlocked("openai_plan_access_pending")
+    if is_owner and output_schema is None:
+        raise ValueError("owner_plan_requires_schema")
     schema = output_schema if output_schema is not None else (QA_SCHEMA if is_qa else SPECIALIST_SCHEMA)
+    schema_name = "ashbel_owner_plan" if is_owner else ("ashbel_qa" if is_qa else "ashbel_specialist")
     with client_factory(api_key=key, max_retries=0, timeout=timeout) as client:
         response = client.responses.create(
             model=model, instructions=system, input=prompt, store=False,
             max_output_tokens=max_tokens,
             text={"format": {"type": "json_schema",
-                             "name": "ashbel_qa" if is_qa else "ashbel_specialist",
+                             "name": schema_name,
                              "strict": True, "schema": schema}},
         )
     if (getattr(response, "status", None) != "completed"
             or not isinstance(getattr(response, "output_text", None), str)
             or not response.output_text.strip()
             or not isinstance(getattr(response, "model", None), str)
-            or not response.model):
+            or not response.model
+            or (is_owner and not getattr(response, "id", None))):
         raise ProviderResponseError({
             "model": getattr(response, "model", None), "provider": "openai",
             "provider_response_id": getattr(response, "id", None),
@@ -89,6 +98,13 @@ def invoke(role, system, prompt, *, max_tokens, timeout, client_factory=None, ou
     text.provider_response_id = getattr(response, "id", None)
     text.measured_usage = _metadata(response)
     return text
+
+
+
+def invoke_owner(system, prompt, *, max_tokens, timeout, output_schema, client_factory=None):
+    """CEO planning shares the existing provider boundary; no implicit paid transport."""
+    return invoke("owner_ceo", system, prompt, max_tokens=max_tokens, timeout=timeout,
+                  output_schema=output_schema, client_factory=client_factory)
 
 
 PUBLIC_RESEARCH_FIELDS = ("kind", "project_name", "city", "project_stage", "source_url",
@@ -184,3 +200,4 @@ def research_public_opportunities(areas, today, *, client_factory=None):
         raise ProviderResponseError(trace) from None
     return {"signals": signals, "consulted_urls": consulted,
             "search_calls": searches, "provider_trace": trace}
+

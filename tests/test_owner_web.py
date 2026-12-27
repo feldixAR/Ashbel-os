@@ -264,9 +264,9 @@ def test_strict_claim_cas_and_expired_conversation(app, monkeypatch):
 def test_freeform_owner_followup_uses_provider_json_contract(monkeypatch):
     import time
     from unittest.mock import Mock
-    from routing.model_router import model_router
+    from services.business_events import openai_responses
     model = Mock(return_value='{"intent":"answer","answer":"העסקאות נפרדות","areas":["S2","S5"]}')
-    monkeypatch.setattr(model_router, "call_model", model)
+    monkeypatch.setattr(openai_responses, "invoke_owner", model)
     response = owner_chat._model_answer("ומה לגבי העסקה האחרת?", {},
                 {"owner_model_deadline": time.monotonic() + 90}, [], None)
     assert response["answer"] == "העסקאות נפרדות"
@@ -274,6 +274,71 @@ def test_freeform_owner_followup_uses_provider_json_contract(monkeypatch):
     assert "evidence_refs" not in owner_chat._OWNER_PLAN_SCHEMA["properties"]
     assert model.call_args.kwargs["output_schema"] == owner_chat._OWNER_PLAN_SCHEMA
     assert "investigate" in owner_chat._OWNER_PLAN_SCHEMA["properties"]["intent"]["enum"]
+
+
+def test_owner_openai_plan_with_live_sized_policy_and_provider_receipt(monkeypatch):
+    """Exercise the real adapter with an isolated fixture, never actual paid transport."""
+    from types import SimpleNamespace
+    import json
+    from services.business_events import openai_responses
+    from routing.provider_access import ProviderAccessBlocked
+    import time
+
+    monkeypatch.setenv("OPENAI_API_KEY", "fixture-only-key")
+    monkeypatch.setenv("ASHBEL_OPENAI_SPECIALIST_MODEL", "fixture-openai-model")
+    invoke = openai_responses.invoke_owner
+    with pytest.raises(ProviderAccessBlocked, match="openai_plan_access_pending"):
+        invoke("policy", "input", max_tokens=1200, timeout=1,
+               output_schema=owner_chat._OWNER_PLAN_SCHEMA)
+
+    plan = {"intent": "answer", "subject": None, "areas": ["S2"], "departments": [],
+            "answer": "השלב הבא הוא בדיקת הרשומה", "steps": [],
+            "contact_ids": None, "only_previous": None, "fact": None,
+            "openings": None, "scenario": None}
+    client = Mock()
+    client.__enter__ = Mock(return_value=client)
+    client.__exit__ = Mock(return_value=False)
+    client.responses.create.return_value = SimpleNamespace(
+        status="completed", model="fixture-openai-model", id="fixture-owner-response",
+        output_text=json.dumps(plan), usage=SimpleNamespace(input_tokens=100,
+            output_tokens=20, total_tokens=120))
+    factory = Mock(return_value=client)
+    monkeypatch.setattr(openai_responses, "invoke_owner",
+        lambda *args, **kwargs: invoke(*args, **kwargs, client_factory=factory))
+    context = {"owner_model_deadline": time.monotonic() + 90,
+               "governing_spec": {"health": "read_ok", "text": "ה" * 44000}}
+    result = owner_chat._model_answer("מה השלב הבא?", {}, context, [], None)
+    assert result["answer"] == plan["answer"]
+    assert context["owner_planner_receipts"] == [{
+        "provider": "openai", "model": "fixture-openai-model",
+        "provider_response_id": "fixture-owner-response",
+        "measured_usage": {"input_tokens": 100, "output_tokens": 20, "total_tokens": 120}}]
+    assert factory.call_args.kwargs["max_retries"] == 0
+    client.responses.create.assert_called_once()
+    request = client.responses.create.call_args.kwargs
+    assert request["store"] is False and "tools" not in request
+    assert len(request["instructions"]) > 44000
+    schema = request["text"]["format"]["schema"]
+
+    def strict_objects(node):
+        if isinstance(node, dict):
+            if node.get("type") == "object":
+                assert set(node["required"]) == set(node["properties"])
+                assert node["additionalProperties"] is False
+            for val in node.values():
+                strict_objects(val)
+        elif isinstance(node, list):
+            for val in node:
+                strict_objects(val)
+    strict_objects(schema)
+    assert owner_chat._without_null_fields({"scenario": {"procurement_discount_pct": None,
+            "sale_ils_ex_vat": 100}, "openings": [{"quantity": 1}]}) == {
+                "scenario": {"sale_ils_ex_vat": 100}, "openings": [{"quantity": 1}]}
+
+    client.responses.create.return_value.id = None
+    with pytest.raises(openai_responses.ProviderResponseError):
+        invoke("policy", "input", max_tokens=1200, timeout=1,
+               output_schema=owner_chat._OWNER_PLAN_SCHEMA, client_factory=factory)
 
 
 def test_supplier_domain_coverage_overrides_model_sales_guess(monkeypatch):
@@ -467,12 +532,12 @@ def test_unavailable_model_fallback_requires_explicit_bounded_record(app, monkey
 
 def test_billing_rejection_does_not_retry_or_log_provider_message(monkeypatch, caplog):
     import time
-    from routing.model_router import model_router
+    from services.business_events import openai_responses
 
     class BadRequestError(Exception):
         body = {"error": {"message": "Your credit balance is too low. private-fixture-value"}}
     model = Mock(side_effect=BadRequestError())
-    monkeypatch.setattr(model_router, "call_model", model)
+    monkeypatch.setattr(openai_responses, "invoke_owner", model)
     result = owner_chat._model_answer("בדיקה", {}, {"owner_model_deadline": time.monotonic() + 90}, [], None)
     assert result is None and model.call_count == 1
     assert "provider_credit_or_billing" in caplog.text
@@ -787,3 +852,4 @@ def test_owner_console_routes_explicit_lead_calendar_check_without_model(app, mo
     tool.return_value = {"status": "blocked", "reason": "calendar_not_connected"}
     assert send(client, csrf, cid, "אמת יומן של FIXTURE-LEAD-001").status_code == 409
     model.assert_not_called()
+

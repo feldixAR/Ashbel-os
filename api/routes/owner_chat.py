@@ -46,7 +46,28 @@ _PLAN_FIELDS = {
     "only_previous": {"type": "boolean"}, "fact": {"type": "string"},
     "openings": {"type": "array", "items": _OPENING_SCHEMA}, "scenario": _SCENARIO_SCHEMA,
 }
-_OWNER_PLAN_SCHEMA = _object_schema({
+def _strict_plan_schema(schema):
+    """OpenAI strict object schemas require every key; optional keys are nullable."""
+    if schema.get("type") == "object":
+        required = set(schema["required"])
+        fields = {key: _strict_plan_schema(value) for key, value in schema["properties"].items()}
+        fields = {key: value if key in required else {"anyOf": [value, {"type": "null"}]}
+                  for key, value in fields.items()}
+        return _object_schema(fields, list(fields))
+    if schema.get("type") == "array":
+        return {**schema, "items": _strict_plan_schema(schema["items"])}
+    return schema
+
+
+def _without_null_fields(value):
+    if isinstance(value, dict):
+        return {key: _without_null_fields(item) for key, item in value.items() if item is not None}
+    if isinstance(value, list):
+        return [_without_null_fields(item) for item in value]
+    return value
+
+
+_OWNER_PLAN_SCHEMA = _strict_plan_schema(_object_schema({
     **_PLAN_FIELDS,
     "intent": {"type": "string", "enum": sorted(_ACTION_TOOLS | _RESPONSE_TOOLS | {"investigate"})},
     "answer": {"type": "string"},
@@ -54,7 +75,7 @@ _OWNER_PLAN_SCHEMA = _object_schema({
         **_PLAN_FIELDS,
         "intent": {"type": "string", "enum": sorted(_INVESTIGATION_TOOLS)},
     }, ["intent", "subject", "areas", "departments"])},
-}, ["intent", "subject", "areas", "departments", "answer", "steps"])
+}, ["intent", "subject", "areas", "departments", "answer", "steps"]))
 
 # Conversation requirements from the unified AshbelOS specification, §2–5.
 _OPERATING_RULES = (
@@ -249,8 +270,8 @@ def _model_error_category(exc):
 
 
 def _model_answer(message, state, context, candidates, item, *, tool_results=None):
-    from routing.model_registry import get_model
-    from routing.model_router import model_router, bounded_timeout
+    from routing.model_router import bounded_timeout
+    from services.business_events.openai_responses import invoke_owner
 
     links = set()
     evidence = []
@@ -346,24 +367,30 @@ def _model_answer(message, state, context, candidates, item, *, tool_results=Non
         "ציין subject רק אם זו בדיוק רשומה אחת מ־known_projects שהבקשה עוסקת בה. "
         "ל־update החזר fact שהוא ציטוט רציף ומדויק של עובדה מדווחת בהודעה הנוכחית. "
         "החזר JSON בלבד: intent, subject (מחרוזת או null), areas (רשימת מחרוזות), contact_ids (מזהי הרשומות שנבחרו), only_previous, steps, fact, openings, scenario, answer. "
-        "שדות נדרשים שאינם רלוונטיים: subject=null, areas=[], departments=[], steps=[], answer=\"\". השמט scenario אם אין כל הנתונים. "
+        "שדות נדרשים שאינם רלוונטיים: subject=null, areas=[], departments=[], steps=[], answer=\"\". שדות אופציונליים שאינם רלוונטיים יהיו null, ובפרט scenario אם אין כל הנתונים. "
         "מלא answer רק עבור answer, research, draft או revision, עד 1000 תווים, או 1800 אם ביקש להרחיב. בתשובה חופשית בלבד השתמש בשדה areas (שאינו משמש למיקום במסלול זה) לעד שלוש שורות row מדויקות מתוך crm שעליהן נשענות העובדות; אם אין ראיה מספקת, ציין חוסר ולא מסקנה. בחר procurement לבדיקת ספק ולא sales כברירת מחדל."
     )
     user_prompt = _PRIVATE.sub("[פרטי קשר הוסרו]", prompt)
     deadline = context.get("owner_model_deadline")
-    choices = (("claude_sonnet", 24), ("claude_haiku", 15)) if deadline is not None else (
-        ("claude_sonnet", 18), ("claude_haiku", 12))
-    for model_key, timeout in choices:
+    # Exactly one bounded OpenAI attempt: no legacy provider or surprise retry.
+    for model_key, timeout in (("openai_owner", 24 if deadline is not None else 18),):
         try:
-            payload = model_router.call_model(get_model(model_key), system, user_prompt, 900,
-                                              use_cache=bool(live_rules),
-                                              timeout=bounded_timeout(timeout, deadline),
-                                              **({"output_schema": _OWNER_PLAN_SCHEMA} if deadline is not None else {}))
+            payload = invoke_owner(system, user_prompt, max_tokens=1200,
+                                   timeout=bounded_timeout(timeout, deadline),
+                                   output_schema=_OWNER_PLAN_SCHEMA)
+            if (getattr(payload, "provider", None) == "openai"
+                    and getattr(payload, "actual_model", None)
+                    and getattr(payload, "provider_response_id", None)):
+                context.setdefault("owner_planner_receipts", []).append({
+                    "provider": "openai", "model": payload.actual_model,
+                    "provider_response_id": payload.provider_response_id,
+                    "measured_usage": payload.measured_usage,
+                })
             if getattr(payload, "stop_reason", None) in {"max_tokens", "refusal"}:
                 log.warning("Owner conversation output incomplete: %s %s", model_key, payload.stop_reason)
                 continue
             payload = payload.strip().removeprefix("```json").removesuffix("```").strip()
-            result = json.loads(payload)
+            result = _without_null_fields(json.loads(payload))
             intent = result.get("intent")
             if not isinstance(intent, str):
                 continue
@@ -435,7 +462,7 @@ def _refresh_owner_context(previous):
         return None
     if previous.get("governing_spec"):
         fresh = {**fresh, "governing_spec": previous["governing_spec"]}
-    for key in ("owner_model_deadline", "owner_review_delivery_id"):
+    for key in ("owner_model_deadline", "owner_review_delivery_id", "owner_planner_receipts"):
         if key in previous:
             fresh[key] = previous[key]
     return fresh
@@ -481,7 +508,7 @@ def respond(text, state, *, source_ref=SOURCE_REF):
         # the 120-second web worker. Every explicit owner message gets its own
         # read-only review receipt; a transport replay retains the same ID.
         context = {**context, "owner_model_deadline": deadline,
-                   "owner_review_delivery_id": state.get("delivery_id")}
+                   "owner_review_delivery_id": state.get("delivery_id"), "owner_planner_receipts": []}
         response, status = _respond_context(message, state, source, context, source_ref)
         return _web_evidence(response, status, source, context)
     return _respond_context(message, state, source, context, source_ref)
@@ -1053,6 +1080,8 @@ def _web_evidence(response, status, source, context):
         "qa_scope": "not_verified",
         "runs": [],
     }
+    if context.get("owner_planner_receipts"):
+        evidence["planner_calls"] = list(context["owner_planner_receipts"])
     if data.get("pricing_source_version"):
         evidence["pricing_source_version"] = data["pricing_source_version"]
     ids = list(dict.fromkeys([*(data.get("event_ids") or []),
@@ -1230,3 +1259,4 @@ def _web_evidence(response, status, source, context):
     data.pop("verified_tool_receipts", None)
     data["evidence"] = evidence
     return ok(data)
+
