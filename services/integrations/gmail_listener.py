@@ -50,28 +50,69 @@ def _review(service, max_results):
             "leads_skipped":len(refs)-len(candidates),"candidate_count":len(candidates),
             "candidate_message_ids":candidates,"crm_written":False,"sent_outreach":False}
 
+def _authorized_service():
+    """Use the existing user OAuth grant only; never request or refresh scopes."""
+    raw=os.getenv("GMAIL_CREDENTIALS_JSON","")
+    if not raw:
+        return None,"gmail_server_authorization_unavailable"
+    info=json.loads(raw)
+    if info.get("type")!="authorized_user" or not info.get("refresh_token"):
+        return None,"gmail_existing_user_oauth_required"
+    scopes=info.get("scopes")
+    if isinstance(scopes,str):
+        scopes=scopes.split()
+    if not isinstance(scopes,list) or set(scopes)!={SCOPE}:
+        return None,"gmail_readonly_scope_not_verified"
+    from google.oauth2.credentials import Credentials
+    from googleapiclient.discovery import build
+    creds=Credentials.from_authorized_user_info(info,scopes=[SCOPE])
+    return build("gmail","v1",credentials=creds,cache_discovery=False),None
+
+def _message_receipt(service, message_id):
+    """Exact incoming message from the verified business mailbox; no sending."""
+    from email.utils import parseaddr
+    from services.integrations.verified_lead_intake import phone
+    if not isinstance(message_id,str) or not re.fullmatch(r"[A-Za-z0-9_-]{1,120}",message_id):
+        return _blocked("gmail_message_identity_invalid")
+    profile=service.users().getProfile(userId="me").execute()
+    if str(profile.get("emailAddress","")).strip().lower()!=BUSINESS_ACCOUNT:
+        return _blocked("gmail_business_mailbox_mismatch")
+    msg=service.users().messages().get(userId="me",id=message_id,format="full").execute()
+    labels=msg.get("labelIds") or []
+    if (msg.get("id")!=message_id or "INBOX" not in labels
+            or any(label in labels for label in ("SENT","DRAFT","SPAM","TRASH"))):
+        return _blocked("gmail_inbound_receipt_unverified")
+    headers=msg.get("payload",{}).get("headers") or []
+    senders=[h.get("value","") for h in headers if h.get("name","").lower()=="from"]
+    if len(senders)!=1:
+        return _blocked("gmail_sender_ambiguous")
+    _,address=parseaddr(senders[0])
+    address=address.strip().lower()
+    if (not re.fullmatch(r"[A-Za-z0-9.!#$%&'*+/=?^_`{|}~-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}",address)
+            or address==BUSINESS_ACCOUNT or len(address)>200):
+        return _blocked("gmail_sender_unverified")
+    snippet=msg.get("snippet","")
+    if not isinstance(snippet,str) or not snippet or len(snippet)>10000:
+        return _blocked("gmail_content_unverified")
+    phones={p for value in re.findall(r"(?<![0-9])(?:0[1-9]|\+972[1-9])[- ]?[0-9](?:[- ]?[0-9]){7}(?![0-9])",snippet)
+            if (p:=phone(value))}
+    return {"status":"verified","channel":"gmail","id":message_id,"email":address,
+            "phone":next(iter(phones)) if len(phones)==1 else "",
+            "account":BUSINESS_ACCOUNT,"verified":True}
+
+def read_verified_message(message_id):
+    try:
+        service,reason=_authorized_service()
+        return _blocked(reason) if reason else _message_receipt(service,message_id)
+    except Exception:
+        return _blocked("gmail_read_or_authorization_unverified")
+
 def scan_inbox(max_results=20):
     """Existing scanner entry point; no new scheduler, scopes or permissions."""
     if type(max_results) is not int or not 1<=max_results<=50:
         return _blocked("gmail_scan_limit_invalid")
-    raw=os.getenv("GMAIL_CREDENTIALS_JSON","")
-    if not raw:
-        return _blocked("gmail_server_authorization_unavailable")
     try:
-        info=json.loads(raw)
-        # A personal Gmail account requires an existing user OAuth authorization;
-        # a service-account JSON is not proof that it owns the business inbox.
-        if info.get("type")!="authorized_user" or not info.get("refresh_token"):
-            return _blocked("gmail_existing_user_oauth_required")
-        scopes=info.get("scopes")
-        if isinstance(scopes,str):
-            scopes=scopes.split()
-        if not isinstance(scopes,list) or set(scopes)!={SCOPE}:
-            return _blocked("gmail_readonly_scope_not_verified")
-        from google.oauth2.credentials import Credentials
-        from googleapiclient.discovery import build
-        creds=Credentials.from_authorized_user_info(info,scopes=[SCOPE])
-        service=build("gmail","v1",credentials=creds,cache_discovery=False)
-        return _review(service,max_results)
+        service,reason=_authorized_service()
+        return _blocked(reason) if reason else _review(service,max_results)
     except Exception:
         return _blocked("gmail_read_or_authorization_unverified")

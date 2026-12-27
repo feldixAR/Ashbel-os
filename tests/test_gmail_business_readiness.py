@@ -33,3 +33,29 @@ class TestGmailBusinessReadiness(unittest.TestCase):
             self.assertEqual(scan_inbox()["reason"],"gmail_server_authorization_unavailable")
         with patch.dict(os.environ,{"GMAIL_CREDENTIALS_JSON":'{"type":"service_account"}'}):
             self.assertEqual(scan_inbox()["reason"],"gmail_existing_user_oauth_required")
+
+    def test_exact_inbound_message_only(self):
+        from services.integrations.gmail_listener import _message_receipt
+        service=MagicMock()
+        users=service.users.return_value
+        users.getProfile.return_value.execute.return_value={"emailAddress":BUSINESS_ACCOUNT}
+        messages=users.messages.return_value
+        msg={"id":"test1","labelIds":["INBOX"],"snippet":"בקשת מחיר 050-000-0001",
+             "payload":{"headers":[{"name":"From","value":"Synthetic <test@example.com>"}]}}
+        messages.get.return_value.execute.return_value=msg
+        result=_message_receipt(service,"test1")
+        self.assertEqual(result["status"],"verified")
+        self.assertEqual(result["email"],"test@example.com")
+        self.assertEqual(result["phone"],"972500000001")
+        messages.send.assert_not_called()
+        messages.modify.assert_not_called()
+        msg["labelIds"]=["SENT"]
+        self.assertEqual(_message_receipt(service,"test1")["reason"],"gmail_inbound_receipt_unverified")
+
+    def test_wrong_profile_blocks_receipt_before_get(self):
+        from services.integrations.gmail_listener import _message_receipt
+        service=MagicMock()
+        users=service.users.return_value
+        users.getProfile.return_value.execute.return_value={"emailAddress":"other@example.com"}
+        self.assertEqual(_message_receipt(service,"test1")["reason"],"gmail_business_mailbox_mismatch")
+        users.messages.assert_not_called()

@@ -71,3 +71,39 @@ class TestVerifiedLeadIntake(unittest.TestCase):
 
 if __name__=="__main__":
     unittest.main()
+
+class TestGmailCanonicalIntake(unittest.TestCase):
+    def candidate(self, **kwargs):
+        from services.integrations.verified_lead_intake import prepare_gmail
+        return prepare_gmail({"channel":"gmail","id":"synthetic-mail-1","account":"ashbeloffice@gmail.com",
+                              "email":"test@example.com","verified":True,"phone":"972500000001",**kwargs},
+                             "Synthetic Gmail","Synthetic City","בקשת מחיר",datetime.date(2026,12,27))
+
+    def test_same_gmail_and_whatsapp_phone_never_create_two_rows(self):
+        from services.integrations.verified_lead_intake import inspect
+        first=TestVerifiedLeadIntake()
+        first.setUp()
+        first.rows.append(first.candidate["row"])
+        result=inspect(first.rows,self.candidate())
+        self.assertEqual(result["status"],"blocked")
+
+    def test_email_only_and_replay(self):
+        from services.integrations.verified_lead_intake import inspect
+        candidate=self.candidate(phone="")
+        rows=[list(HEADERS)]
+        claims=set()
+        def claim(c):
+            identity=c["identity"]
+            if identity in claims: return False
+            claims.add(identity); return True
+        result=intake(candidate,lambda:rows,lambda r:rows.append(r),claim)
+        self.assertTrue(result["crm_written"])
+        self.assertEqual(len(rows),2)
+        self.assertTrue(intake(candidate,lambda:rows,lambda r:rows.append(r),claim)["replayed"])
+        second=self.candidate(id="another-id",phone="")
+        self.assertEqual(inspect(rows,second)["status"],"blocked")
+        self.assertEqual(len(rows),2)
+
+    def test_wrong_mailbox_rejected(self):
+        with self.assertRaises(ValueError):
+            self.candidate(account="other@example.com")

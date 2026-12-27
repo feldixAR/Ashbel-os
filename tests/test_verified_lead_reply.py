@@ -11,7 +11,8 @@ class TestVerifiedLeadReply(unittest.TestCase):
         row[12]="BIL-TEST-001"; row[15]="0500000001"; row[22]="הצעה נשלחה"
         self.writes=0
 
-    def replace(self,row,old,new):
+    def replace(self,row,old,new,expected):
+        self.assertEqual(self.rows[row-1],expected)
         self.assertEqual(self.rows[row-1][11],old)
         self.rows[row-1][11]=new
         self.writes+=1
@@ -39,8 +40,8 @@ class TestVerifiedLeadReply(unittest.TestCase):
         self.assertEqual(self.writes,0)
 
     def test_lost_provider_response_recovers_by_readback(self):
-        def lost(row,old,new):
-            self.replace(row,old,new)
+        def lost(row,old,new,expected):
+            self.replace(row,old,new,expected)
             raise TimeoutError()
         self.assertEqual(self.call(replace=lost)["status"],"verified")
         self.assertTrue(self.call()["replayed"])
@@ -64,3 +65,21 @@ class TestVerifiedLeadReply(unittest.TestCase):
         self.rows.append(other)
         self.assertEqual(self.call(lead_id="BIL-TEST-002")["reason"],"reply_receipt_already_linked_elsewhere")
         self.assertEqual(self.writes,1)
+
+    def test_blank_note_uses_same_identity_bound_write(self):
+        self.rows[1][11]=""
+        before=list(self.rows[1])
+        result=self.call()
+        self.assertEqual(result["status"],"verified")
+        self.assertEqual(self.rows[1][:11],before[:11])
+        self.assertEqual(self.rows[1][12:],before[12:])
+        self.assertTrue(self.call()["replayed"])
+        self.assertEqual(self.writes,1)
+
+    def test_other_row_change_after_write_is_not_verified(self):
+        def changed(row,old,new,expected):
+            self.replace(row,old,new,expected)
+            self.rows[row-1][3]="changed independently"
+        result=self.call(replace=changed)
+        self.assertIsNone(result["crm_written"])
+        self.assertEqual(result["status"],"blocked")

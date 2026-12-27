@@ -61,6 +61,33 @@ def prepare(receipt, name, city, need, day):
     for i,v in fields.items(): row[i]=v
     return {"row":row,"identity":identity,"source_key":source_key,"lead_id":lead_id}
 
+def prepare_gmail(receipt,name,city,need,day):
+    """Create a canonical candidate only from the verified mailbox receipt."""
+    from services.integrations.gmail_listener import BUSINESS_ACCOUNT
+    address=receipt.get("email")
+    if (receipt.get("channel")!="gmail" or receipt.get("account")!=BUSINESS_ACCOUNT
+            or receipt.get("verified") is not True or not literal(receipt.get("id"),120)
+            or not isinstance(address,str) or not re.fullmatch(r"[^@\s]+@[^@\s]+\.[^@\s]+",address)
+            or address.casefold()==BUSINESS_ACCOUNT or not literal(name,160)
+            or not literal(city,160) or not literal(need,1000)):
+        raise ValueError("unverified_gmail_intake")
+    address=address.strip().casefold()
+    sender=phone(receipt.get("phone"))
+    if sender==BUSINESS_PHONE:
+        sender=""
+    source_key="gmail:"+hashlib.sha256(receipt["id"].encode()).hexdigest()
+    identity=hashlib.sha256((sender or "email:"+address).encode()).hexdigest()
+    lead_id="ASH-IN-"+identity[:24]
+    row=[""]*len(HEADERS)
+    fields={1:"חדש",5:city.strip(),6:need.strip(),7:name.strip(),10:"בדיקת התאמה והמשך פנימי",
+            11:"פנייה נכנסת; ללא פנייה חוזרת או התחייבות",12:lead_id,14:name.strip(),
+            15:"0"+sender[3:] if sender else "",16:address,29:city.strip(),30:name.strip(),
+            31:"לקוח",32:"Gmail נכנס",33:day.isoformat(),38:"נדרש אישור לפנייה",
+            39:"אסמכתת Gmail נכנסת; פרטי ליד נבדקו",41:source_key}
+    for i,v in fields.items(): row[i]=v
+    return {"row":row,"identity":identity,"source_key":source_key,"lead_id":lead_id}
+
+
 def inspect(rows, candidate):
     if not isinstance(rows, list) or not rows or tuple(rows[0]) != HEADERS:
         return blocked("crm_schema_unverified")
@@ -73,12 +100,15 @@ def inspect(rows, candidate):
         if row[41] == candidate["source_key"] or row[12] == candidate["lead_id"]:
             exact.append((number,row))
         elif ((phone(row[15]) and phone(row[15]) == phone(proposed[15]))
+              or (norm(row[16]) and norm(row[16]) == norm(proposed[16]))
               or (norm(row[7]) == norm(proposed[7]) and norm(proposed[5]) in {norm(row[5]),norm(row[29])})):
             matches.append((number,row))
     if len(exact)==1 and not matches:
         n,r=exact[0]
         if (r[41] == candidate["source_key"] and r[12] == candidate["lead_id"]
-                and phone(r[15]) == phone(proposed[15]) and norm(r[7])==norm(proposed[7])
+                and phone(r[15]) == phone(proposed[15])
+                and (not proposed[16] or norm(r[16])==norm(proposed[16]))
+                and norm(r[7])==norm(proposed[7])
                 and norm(r[5])==norm(proposed[5])):
             return {"status":"verified","lead_id":r[12],"row":n,"crm_written":False,
                     "sent_outreach":False,"replayed":True}
@@ -138,7 +168,7 @@ def reply_target(rows, receipt, requested_id):
     if row[12] != requested_id or not row[7] or sum(
             len(r) > 12 and r[12] == requested_id for r in rows[1:]) != 1:
         return blocked("reply_lead_identity_unverified")
-    return {"status": "matched", "row": number, "lead_id": requested_id, "note": row[11]}
+    return {"status": "matched", "row": number, "lead_id": requested_id, "note": row[11], "cells": row}
 
 
 def record_reply(receipt, requested_id, summary, read_rows, replace_note):
@@ -165,7 +195,7 @@ def record_reply(receipt, requested_id, summary, read_rows, replace_note):
                for n,r in enumerate(rows[1:],2)):
             return blocked("reply_receipt_already_linked_elsewhere")
         old = target["note"]
-        if not isinstance(old, str) or not old or old.lstrip().startswith("="):
+        if not isinstance(old, str) or old.lstrip().startswith("="):
             return blocked("reply_note_not_safe_for_cas")
         if marker in old:
             if old.count(marker) == 1 and line in old.splitlines():
@@ -173,18 +203,19 @@ def record_reply(receipt, requested_id, summary, read_rows, replace_note):
                         "replayed": True, "crm_written": False, "sent_outreach": False,
                         "marker": marker, "next_action": "review_reply_internally"}
             return blocked("reply_receipt_conflict")
-        if sum(len(r)>11 and r[11]==old for r in rows[1:]) != 1:
+        if old and sum(len(r)>11 and r[11]==old for r in rows[1:]) != 1:
             return blocked("reply_note_identity_ambiguous")
-        updated = old + "\n" + line
+        updated = old + "\n" + line if old else line
         if len(updated) > 36000:
             return blocked("reply_note_limit")
         attempted = True
         try:
-            replace_note(target["row"], old, updated)
+            replace_note(target["row"], old, updated, target["cells"])
         except Exception:
             pass  # possible committed write; independent readback is decisive
         actual = reply_target(read_rows(), receipt, requested_id)
-        if (actual["status"] == "matched" and actual["note"] == updated):
+        expected = list(target["cells"]); expected[11] = updated
+        if (actual["status"] == "matched" and actual["cells"] == expected):
             return {"status": "verified", "lead_id": requested_id, "row": actual["row"],
                     "replayed": False, "crm_written": True, "sent_outreach": False,
                     "marker": marker, "next_action": "review_reply_internally"}
@@ -220,8 +251,9 @@ def register_reply_review(result, workbook, ingest_event, get_event):
         return {**result,"review_event_status":"unverified","review_event_readback_verified":False}
 
 
-def canonical_whatsapp_intake(data, *, reply=False):
-    """Internal authenticated API path, no new permission or provider call that sends."""
+def canonical_whatsapp_intake(data, *, reply=False, gmail=False):
+    """Existing canonical intake route for reviewed inbound provider receipts."""
+
     import datetime as dt
     import json
     import os
@@ -245,39 +277,48 @@ def canonical_whatsapp_intake(data, *, reply=False):
         from google.auth.transport.requests import AuthorizedSession
         import requests
 
-        msg_id = data.get("provider_message_id")
-        if not literal(msg_id,120) or not signed_webhook_ready() or _configured_display_phone()!=BUSINESS_PHONE:
-            return blocked("signed_business_receipt_required")
-        phone_id = _configured_phone()
-        local_id = str(uuid.uuid5(uuid.NAMESPACE_URL,"ashbel:whatsapp:inbound:"+msg_id))
-        with get_session() as session:
-            record = session.get(MessageModel,local_id)
-            if (record is None or record.channel!="whatsapp" or record.direction!="inbound"
-                    or record.status!="received" or record.provider_message_id!=msg_id
-                    or not record.body or len(record.body)>65536):
-                return blocked("signed_business_receipt_required")
-            meta=json.loads(record.raw_payload or "{}")
-            source_body=record.body
-            if meta.get("phone_id")!=phone_id or meta.get("display_phone")!=BUSINESS_PHONE:
-                return blocked("signed_business_receipt_scope_unverified")
-        # Independent read against Meta using the existing token. No migration,
-        # update, messaging or configuration change; do not expose credentials.
-        a=os.getenv("WA_ACCESS_TOKEN","").strip()
-        b=os.getenv("WHATSAPP_ACCESS_TOKEN","").strip()
-        if not (a or b) or (a and b and a!=b):
-            return blocked("meta_read_access_unavailable")
-        response=requests.get(WHATSAPP_API_URL+"/"+phone_id,
-                              params={"fields":"id,display_phone_number"},
-                              headers={"Authorization":"Bearer "+(a or b)},
-                              timeout=(5,12),allow_redirects=False)
-        response.raise_for_status()
-        mapping=response.json()
-        if mapping.get("id")!=phone_id or phone(mapping.get("display_phone_number"))!=BUSINESS_PHONE:
-            return blocked("meta_phone_binding_unverified")
         today=dt.datetime.now(ZoneInfo("Asia/Jerusalem")).date()
-        receipt={"id":msg_id,"sender":meta.get("sender"),"channel":"whatsapp",
-                 "display_phone":BUSINESS_PHONE,"verified":True,"body":source_body}
-        candidate=None if reply else prepare(receipt,data.get("name"),data.get("city"),data.get("need"),today)
+        if gmail:
+            if reply:
+                return blocked("unsupported_gmail_reply_mode")
+            from services.integrations.gmail_listener import read_verified_message
+            receipt=read_verified_message(data.get("provider_message_id"))
+            if receipt.get("status")!="verified":
+                return blocked(receipt.get("reason") or "gmail_receipt_unverified")
+            candidate=prepare_gmail(receipt,data.get("name"),data.get("city"),data.get("need"),today)
+        else:
+            msg_id = data.get("provider_message_id")
+            if not literal(msg_id,120) or not signed_webhook_ready() or _configured_display_phone()!=BUSINESS_PHONE:
+                return blocked("signed_business_receipt_required")
+            phone_id = _configured_phone()
+            local_id = str(uuid.uuid5(uuid.NAMESPACE_URL,"ashbel:whatsapp:inbound:"+msg_id))
+            with get_session() as session:
+                record = session.get(MessageModel,local_id)
+                if (record is None or record.channel!="whatsapp" or record.direction!="inbound"
+                        or record.status!="received" or record.provider_message_id!=msg_id
+                        or not record.body or len(record.body)>65536):
+                    return blocked("signed_business_receipt_required")
+                meta=json.loads(record.raw_payload or "{}")
+                source_body=record.body
+                if meta.get("phone_id")!=phone_id or meta.get("display_phone")!=BUSINESS_PHONE:
+                    return blocked("signed_business_receipt_scope_unverified")
+            # Independent read against Meta using the existing token. No migration,
+            # update, messaging or configuration change; do not expose credentials.
+            a=os.getenv("WA_ACCESS_TOKEN","").strip()
+            b=os.getenv("WHATSAPP_ACCESS_TOKEN","").strip()
+            if not (a or b) or (a and b and a!=b):
+                return blocked("meta_read_access_unavailable")
+            response=requests.get(WHATSAPP_API_URL+"/"+phone_id,
+                                  params={"fields":"id,display_phone_number"},
+                                  headers={"Authorization":"Bearer "+(a or b)},
+                                  timeout=(5,12),allow_redirects=False)
+            response.raise_for_status()
+            mapping=response.json()
+            if mapping.get("id")!=phone_id or phone(mapping.get("display_phone_number"))!=BUSINESS_PHONE:
+                return blocked("meta_phone_binding_unverified")
+            receipt={"id":msg_id,"sender":meta.get("sender"),"channel":"whatsapp",
+                     "display_phone":BUSINESS_PHONE,"verified":True,"body":source_body}
+            candidate=None if reply else prepare(receipt,data.get("name"),data.get("city"),data.get("need"),today)
         context=load_business_context()
         policy=load_governing_spec()
         workbook=os.getenv("ASHBEL_SOURCE_SPREADSHEET_ID","")
@@ -332,7 +373,34 @@ def canonical_whatsapp_intake(data, *, reply=False):
                              if x.get("properties",{}).get("title")=="לידים"]
                     if len(targets)!=1 or type(targets[0]) is not int:
                         return blocked("lead_sheet_not_unique")
-                    def replace_note(row,old,new):
+                    def replace_note(row,old,new,expected):
+                        # Reuse the calendar writer's bounded empty-cell pattern:
+                        # FORMULA read rejects a hidden formula, and a fresh
+                        # full-row comparison verifies all fields before update.
+                        row_url=url+"/values/"+quote(f"'לידים'!A{row}:AR{row}",safe="")
+                        def read_one(mode):
+                            r=session.get(row_url,params={"valueRenderOption":mode},
+                                          timeout=(5,15),allow_redirects=False)
+                            r.raise_for_status()
+                            rows=r.json().get("values") or []
+                            if len(rows)!=1 or len(rows[0])>len(HEADERS):
+                                return None
+                            return rows[0]+[""]*(len(HEADERS)-len(rows[0]))
+                        formatted=read_one("FORMATTED_VALUE")
+                        raw=read_one("FORMULA")
+                        if formatted!=expected or raw is None or raw[11]!=old or raw[12]!=expected[12]:
+                            return False
+                        if old=="":
+                            # No findReplace on an empty cell. The existing app
+                            # lock serializes writers; the caller verifies the
+                            # entire row after this single field update.
+                            r=session.post(url+":batchUpdate",json={"requests":[{"updateCells":{
+                                "range":{"sheetId":targets[0],"startRowIndex":row-1,"endRowIndex":row,
+                                         "startColumnIndex":11,"endColumnIndex":12},
+                                "rows":[{"values":[{"userEnteredValue":{"stringValue":new}}]}],
+                                "fields":"userEnteredValue"}}]},timeout=(5,15),allow_redirects=False)
+                            r.raise_for_status()
+                            return True
                         def replace(request):
                             r=session.post(url+":batchUpdate",json={"requests":[{"findReplace":request}]},
                                            timeout=(5,15),allow_redirects=False)

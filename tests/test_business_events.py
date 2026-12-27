@@ -1138,7 +1138,8 @@ def test_canonical_reply_note_to_existing_department_review_and_audit():
     receipt={"id":"synthetic-signed-reply","sender":"972500000001","channel":"whatsapp",
              "display_phone":BUSINESS_PHONE,"verified":True,"body":"synthetic reply requesting plans"}
     writes=[]
-    def replace(n,old,new):
+    def replace(n,old,new,expected):
+        assert rows[n-1]==expected
         assert rows[n-1][11]==old
         rows[n-1][11]=new
         writes.append(n)
