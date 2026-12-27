@@ -50,6 +50,42 @@ class PublicOpportunityTest(unittest.TestCase):
         self.assertEqual(len(r["candidates"]), 1)
         self.assertEqual(r["rejected"][0]["reason"], "batch_duplicate")
 
+    def test_shared_url_distinct_evidenced_lots_in_either_order(self):
+        a = {**SIGNAL, "project_name": "יזם בדיקה מגרש 200",
+             "evidence_text": "פרויקט מגורים בפתח תקווה בשלב חפירת מרתף מגרש 200"}
+        b = {**SIGNAL, "project_name": "יזם בדיקה מגרש 3",
+             "evidence_text": "פרויקט מגורים בפתח תקווה בשלב חפירת מרתף מגרש 3"}
+        for batch in ([a, b, a], [b, a, b]):
+            r = review_public_opportunities(context(), batch, AREA, today=TODAY)
+            self.assertEqual({v["project_name"] for v in r["candidates"]},
+                             {a["project_name"], b["project_name"]})
+            self.assertEqual(r["rejected"], [{"signal_index": 2, "reason": "batch_duplicate"}])
+            self.assertFalse(r["crm_written"])
+            self.assertEqual(r["verified_new_leads"], 0)
+        row = {"id": "existing", "name": b["project_name"], "city": b["city"],
+               "source_url": b["source_url"]}
+        for batch in ([a, b], [b, a]):
+            r = review_public_opportunities(context([row]), batch, AREA, today=TODAY)
+            self.assertEqual([v["project_name"] for v in r["candidates"]], [a["project_name"]])
+            self.assertEqual(r["rejected"][0]["reason"], "possible_existing_crm_record")
+
+    def test_shared_url_ambiguous_or_same_lot_stays_blocked(self):
+        a = {**SIGNAL, "project_name": "יזם בדיקה מגרש 3",
+             "evidence_text": SIGNAL["evidence_text"] + " מגרש 3"}
+        alias = {**a, "project_name": "שם חלופי מגרש 3"}
+        unknown = {**SIGNAL, "project_name": "פרויקט בלי זיהוי"}
+        mismatch = {**a, "project_name": "יזם בדיקה מגרש 200"}
+        for second in (alias, unknown):
+            r = review_public_opportunities(context(), [a, second], AREA, today=TODAY)
+            self.assertEqual(len(r["candidates"]), 1)
+            self.assertEqual(r["rejected"][0]["reason"], "batch_duplicate")
+        row = {"id": "existing", "name": "פרויקט בלי זיהוי", "city": a["city"],
+               "source_url": a["source_url"]}
+        r = review_public_opportunities(context([row]), [a], AREA, today=TODAY)
+        self.assertEqual(r["rejected"][0]["reason"], "possible_existing_crm_record")
+        r = review_public_opportunities(context(), [mismatch], AREA, today=TODAY)
+        self.assertEqual(r["rejected"][0]["reason"], "project_lot_not_evidenced")
+
     def test_rfq_expired_and_explicit_open_candidate(self):
         rfq = {**SIGNAL, "kind": "aluminum_rfq", "deadline": "2027-01-05",
                "evidence_text": SIGNAL["evidence_text"] + " מכרז אלומיניום הגשת הצעות 05.01.2027"}

@@ -434,6 +434,7 @@ def interpret_snapshot(payload: dict, spreadsheet_id: str, fetched_at: str) -> d
          "status": row["סטטוס"], "stage": row.get("שלב בנייה", ""),
          "work_type": row.get("סוג עבודה שזוהה", ""),
          "relevance": row.get("דירוג רלוונטיות", ""),
+         "source_url": row.get("קישור למקור", ""),
          "range": f"'לידים'!A{row['_row']}:AE{row['_row']}"}
         for row in leads if row["מזהה ליד"] and row["שם הלקוח"]
     ]

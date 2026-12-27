@@ -279,15 +279,30 @@ def review_public_opportunities(context, signals, areas, *, today=None, consulte
         return " ".join(value.split())
 
     allowed = {key(a) for a in areas}
-    known_names = {key(row["name"]) for row in records}
-    known_urls = set()
+    # A URL may describe an entire development, not a single opportunity.
+    # Only explicitly evidenced, distinct single-lot identities may bypass
+    # a shared URL; ambiguous or conflicting names remain blocked for review.
+    def lot(value):
+        matches = set(re.findall(r"(?:מגרש|\blot)\s*[-:#]?\s*([0-9]{1,8})(?![0-9A-Za-z+])",
+                                 unicodedata.normalize("NFKC", value).casefold()))
+        return next(iter(matches)) if len(matches) == 1 else None
+
+    known_names = {(key(row["name"]), key(str(row.get("city") or ""))) for row in records}
+    known_urls = {}
     for row in records:
         try:
-            known_urls.add(public_opportunity_url(row.get("source_url")))
+            url = public_opportunity_url(row.get("source_url"))
         except (TypeError, ValueError):
-            pass
+            continue
+        known_urls.setdefault(url, []).append((lot(row["name"]), key(str(row.get("city") or ""))))
 
-    seen, seen_urls, qualified, rejected = set(), set(), [], []
+    def url_conflict(identities, candidate_lot, candidate_city):
+        # Missing identity for either record cannot establish distinctness.
+        return any(not old_lot or not candidate_lot or old_lot == candidate_lot
+                   or not old_city or old_city != candidate_city
+                   for old_lot, old_city in identities)
+
+    seen, seen_urls, qualified, rejected = set(), {}, [], []
     for index, signal in enumerate(signals):
         try:
             if not isinstance(signal, dict):
@@ -327,9 +342,14 @@ def review_public_opportunities(context, signals, areas, *, today=None, consulte
             else:
                 raise ValueError("invalid_opportunity_kind")
             identity = (key(name), key(city))
-            if not identity[0] or not identity[1] or key(name) in known_names or url in known_urls:
+            candidate_lot = lot(name)
+            if candidate_lot and candidate_lot != lot(excerpt):
+                raise ValueError("project_lot_not_evidenced")
+            if (not identity[0] or not identity[1] or identity in known_names
+                    or (identity[0], "") in known_names
+                    or url_conflict(known_urls.get(url, ()), candidate_lot, identity[1])):
                 raise ValueError("possible_existing_crm_record")
-            if identity in seen or url in seen_urls:
+            if identity in seen or url_conflict(seen_urls.get(url, ()), candidate_lot, identity[1]):
                 raise ValueError("batch_duplicate")
             # Reuse the current deterministic qualification skill, no learning
             # calls or false private contact/estimated-budget fields.
@@ -344,12 +364,12 @@ def review_public_opportunities(context, signals, areas, *, today=None, consulte
                 "category": category, "source_url": url, "published_date": published.isoformat(),
                 "observed_date": observed.isoformat(), "deadline": deadline.isoformat() if deadline else None,
                 "evidence_status": "provider_consulted_unverified" if consulted_urls is not None else "supplied_unverified",
-                "score": score.score, "dedup_status": "no_exact_name_or_url_match_review_required",
+                "score": score.score, "dedup_status": "no_exact_project_identity_match_review_required",
                 "next_action": "אמת מקור, זהות פרויקט, זמינות עבודות אלומיניום וערוץ פנייה מורשה.",
                 "approval_draft": draft.body, "approval_required": True,
             })
             seen.add(identity)
-            seen_urls.add(url)
+            seen_urls.setdefault(url, []).append((candidate_lot, identity[1]))
         except (TypeError, ValueError) as exc:
             # Never return untrusted text, credentials or private contact data.
             reason = str(exc)
