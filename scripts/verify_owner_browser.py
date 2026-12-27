@@ -17,14 +17,28 @@ os.environ.update(ENV="test", ENVIRONMENT="test", DATABASE_URL="sqlite:///:memor
 from api.routes import owner_web, owner_chat
 from services.storage import db
 from services.storage.models.memory import MemoryModel
+from services.storage.models.approval import ApprovalModel
+from services.storage.models.message import MessageModel
+import hashlib
+import uuid
 from services.integrations import governing_spec
 
 root = Path.cwd()
 BASE = "https://owner.test"
 calls = []
 engine = create_engine("sqlite://", poolclass=StaticPool, connect_args={"check_same_thread": False})
-MemoryModel.__table__.create(engine)
+for table in (MemoryModel, ApprovalModel, MessageModel):
+    table.__table__.create(engine)
 db.SessionLocal = sessionmaker(bind=engine, expire_on_commit=False)
+os.environ["ASHBEL_CANONICAL_WHATSAPP_SEND_ENABLED"]=""
+fixture_digest=hashlib.sha256("תשובה סינתטית לבדיקה בלבד".encode()).hexdigest()
+fixture_approval=str(uuid.uuid5(uuid.NAMESPACE_URL,"ashbel:canonical_reply_draft:fixture:"+fixture_digest))
+with db.get_session() as session:
+    session.add(ApprovalModel(id=fixture_approval, action="canonical_whatsapp_reply_draft",
+        requested_by="canonical_reply_review",risk_level=2,status="pending",
+        details={"lead_id":"SYNTHETIC","phone":"972500000001","business_phone":"972552523454",
+                 "draft_body":"תשובה סינתטית לבדיקה בלבד","draft_sha256":fixture_digest,
+                 "reply_marker":"[fixture-marker]","reply_event_id":"fixture"}))
 app = Flask(__name__)
 app.register_blueprint(owner_web.bp, url_prefix="/api")
 client = app.test_client(use_cookies=False)
@@ -227,6 +241,15 @@ with sync_playwright() as p:
     assert "המלצה ראשונה finance" in page.locator("#deskBody").inner_text()
     assert "ממצא משותף" in page.locator("#deskBody").inner_text()
     assert owner_chat._review.call_count == review_count + 1
+    page.get_by_role("button", name="אישורי תשובות", exact=True).click()
+    page.get_by_text("תשובה סינתטית לבדיקה בלבד", exact=True).wait_for()
+    assert "השליחה החיצונית כבויה" in page.locator("#deskBody").inner_text()
+    page.get_by_role("button", name="אשר טיוטה בלבד", exact=True).click()
+    page.get_by_text("טיוטה מאושרת", exact=True).wait_for()
+    assert page.get_by_role("button", name="שלח את התשובה המאושרת", exact=True).count()==0
+    with db.get_session() as session:
+        assert session.get(ApprovalModel,fixture_approval).status=="approved"
+        assert session.query(MessageModel).count()==0
     page.locator("#deskClose").click()
     from PIL import Image
     from io import BytesIO
@@ -251,6 +274,9 @@ with sync_playwright() as p:
     page.locator("#deskOpen").click()
     page.get_by_role("button", name="הנדסה ורכש", exact=True).click()
     assert "מפעל חלופי" in page.locator("#deskBody").inner_text()
+    page.get_by_role("button", name="אישורי תשובות", exact=True).click()
+    page.get_by_text("טיוטה מאושרת", exact=True).wait_for()
+    assert page.get_by_role("button", name="שלח את התשובה המאושרת", exact=True).count()==0
     page.locator("#deskClose").click()
     assert page.evaluate("document.documentElement.scrollWidth <= innerWidth+1")
     assert not errors, errors

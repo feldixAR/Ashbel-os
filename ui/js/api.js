@@ -49,6 +49,8 @@ const API = (() => {
     hasKey() { return !!legacyKey; },
     isRemembered() { return false; },
     ownerOverview: () => request('GET', '/owner/overview'),
+    ownerReplyApprovals: () => request('GET', '/owner/reply-approvals'),
+    ownerReplyApproval: (id, data) => request('POST', '/owner/reply-approvals/' + encodeURIComponent(id), data),
     ownerSession: () => session('GET'),
     ownerLogin: key => session('POST', key),
     ownerLogout: () => session('DELETE'),

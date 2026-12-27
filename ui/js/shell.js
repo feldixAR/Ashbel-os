@@ -200,7 +200,69 @@ const Shell = (() => {
       }
       fields.forEach(f => f.oninput = compute); compute();
     }
+    async function replyApprovals() {
+      const token=++generation;
+      body.replaceChildren();
+      for (const b of nav.children) b.setAttribute('aria-pressed', String(b.textContent === 'אישורי תשובות'));
+      add(body,'h3','תשובות WhatsApp לאישור');
+      add(body,'small','אישור טיוטה אינו שולח הודעה. שליחה דורשת אישור נוסף והסכמה מתועדת.');
+      const res=await API.ownerReplyApprovals();
+      if (!desk.open || token!==generation) return;
+      if (res._status===401) { desk.close(); needLogin(); return; }
+      if (!res.success) { add(body,'p',res.error || 'האישורים לא אומתו.'); return; }
+      if (!res.data.send_enabled) add(body,'p','השליחה החיצונית כבויה כרגע. ניתן לבדוק ולאשר טיוטות בלבד.','deskNote');
+      if (!res.data.approvals?.length) add(body,'p','אין תשובות קנוניות ממתינות או מאושרות.');
+      for (const item of res.data.approvals || []) {
+        const card=add(body,'section',null,'deskTile');
+        add(card,'b','ליד '+(item.lead_id || 'לא אומת'));
+        add(card,'p','אל: '+(item.phone || 'לא אומת')+' · מהמספר '+(item.business_phone || 'לא אומת'));
+        const draft=add(card,'p',item.draft_body || 'טיוטה חסרה');
+        draft.style.whiteSpace='pre-wrap'; draft.style.overflowWrap='anywhere';
+        add(card,'small',item.status==='approved' ? 'טיוטה מאושרת' : 'ממתינה לאישור');
+        const info=add(card,'p','');
+        const buttons=[];
+        async function act(action, extra={}) {
+          buttons.forEach(b=>b.disabled=true);
+          info.textContent='בודק את הפעולה…';
+          const result=await API.ownerReplyApproval(item.id,{action,draft_sha256:item.draft_sha256,...extra});
+          if (!desk.open || token!==generation) return;
+          if (!result.success) {
+            info.textContent='התוצאה לא אומתה. אין לשלוח שוב; רענן כדי לבדוק אסמכתה.';
+            return;
+          }
+          if (action!=='send') { await replyApprovals(); return; }
+          const status=result.data?.status;
+          info.textContent=status==='accepted'
+            ? (result.data.delivery_verified?'המסירה אומתה.':'Meta קיבלה את ההודעה; מסירה טרם אומתה.')
+            : status==='blocked'?'השליחה נחסמה: '+(result.data.reason || 'תנאי סף חסרים')
+            : 'תוצאה לא ודאית — אין לשלוח מחדש; נדרש בירור אסמכתה.';
+        }
+        if (item.status==='pending') {
+          const approve=add(card,'button','אשר טיוטה בלבד'); approve.type='button'; buttons.push(approve);
+          approve.onclick=()=>act('approve');
+          const deny=add(card,'button','דחה'); deny.type='button';buttons.push(deny);
+          deny.onclick=()=>act('deny');
+        } else if (item.attempt_status) {
+          const states={sent:'Meta קיבלה; מסירה טרם אומתה',delivered:'מסירה אומתה',read:'קריאה אומתה',
+            failed:'הספק דיווח על כשל; אין לשלוח מחדש',send_claimed:'תוצאה בבירור; אין לשלוח מחדש',
+            send_unknown:'תוצאה לא ודאית; אין לשלוח מחדש'};
+          add(card,'p',states[item.attempt_status] || 'תוצאה לא אומתה; אין לשלוח מחדש.');
+        } else if (item.can_request_send) {
+          const label=add(card,'label',null);
+          const consent=add(label,'input');consent.type='checkbox';
+          label.append(document.createTextNode(' אימתתי הסכמת הלקוח לתשובה המדויקת הזאת'));
+          const send=add(card,'button','שלח את התשובה המאושרת');send.type='button';send.disabled=true;buttons.push(send);
+          consent.onchange=()=>send.disabled=!consent.checked;
+          send.onclick=()=>{
+            if (!consent.checked) return;
+            consent.disabled=true;
+            act('send',{provider_message_id:item.provider_message_id,confirm_send:true,confirm_customer_consent:true});
+          };
+        } else add(card,'small','שליחה אינה זמינה: נדרשים שער הפעלה ואסמכתת הודעה חתומה בתוקף.');
+      }
+    }
     function showDesk(data, section) {
+      generation++;
       body.replaceChildren();
       for (const b of nav.children) b.setAttribute('aria-pressed', String(b.textContent === section));
       const c=data.counts;
@@ -279,6 +341,7 @@ const Shell = (() => {
         const button=add(nav,'button',name); button.type='button';
         button.onclick=()=>showDesk(res.data,name);
       }
+      const replies=add(nav,'button','אישורי תשובות'); replies.type='button'; replies.onclick=replyApprovals;
       showDesk(res.data,'הנהלה');
     };
     const storageKey = 'ashbel_owner_conversation';

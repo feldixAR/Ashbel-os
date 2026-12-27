@@ -336,3 +336,103 @@ def owner_overview():
         return _response(overview(load_business_context(), load_governing_spec()))
     except Exception:
         return _failure("לא ניתן לאמת את נתוני ההנהלה או את סעיף 10ג. נסה לרענן.", 503)
+
+
+@bp.get("/owner/reply-approvals")
+def owner_reply_approvals():
+    """Read only the existing canonical reply approvals and message receipts."""
+    try:
+        if not _auth():
+            return _failure("נדרשת התחברות.", 401)
+        import json
+        from services.storage.db import get_session
+        from services.storage.models.approval import ApprovalModel
+        from services.storage.models.message import MessageModel
+        from services.integrations.verified_lead_intake import BUSINESS_PHONE
+        enabled = (os.getenv("ASHBEL_CANONICAL_WHATSAPP_SEND_ENABLED", "").lower() == "true"
+                   and os.getenv("ASHBEL_CRM_WRITEBACK_ENABLED", "").lower() == "true")
+        with get_session() as session:
+            approvals = (session.query(ApprovalModel)
+                         .filter_by(action="canonical_whatsapp_reply_draft", requested_by="canonical_reply_review")
+                         .filter(ApprovalModel.status.in_(["pending", "approved"]))
+                         .order_by(ApprovalModel.created_at.desc()).limit(50).all())
+            # Bounded, recent receipt lookup for existing approvals which predate
+            # provider IDs in UI. Do not mint or alter receipts on this read.
+            receipts = {}
+            if approvals:
+                for message in (session.query(MessageModel)
+                                .filter_by(channel="whatsapp", direction="inbound", status="received")
+                                .order_by(MessageModel.created_at.desc()).limit(200).all()):
+                    if not message.provider_message_id:
+                        continue
+                    if message.id != str(uuid.uuid5(uuid.NAMESPACE_URL,
+                                          "ashbel:whatsapp:inbound:" + message.provider_message_id)):
+                        continue
+                    meta = json.loads(message.raw_payload or "{}")
+                    if meta.get("display_phone") != BUSINESS_PHONE:
+                        continue
+                    timestamp = meta.get("provider_timestamp")
+                    if type(timestamp) is not int or not 0 <= _now() - timestamp < 86340:
+                        continue
+                    marker = "[ashbel-wa-reply:" + _digest(message.provider_message_id) + "]"
+                    receipts[marker] = message.provider_message_id
+            items = []
+            for approval in approvals:
+                details = approval.details or {}
+                if not isinstance(details, dict):
+                    continue
+                marker = details.get("reply_marker", "")
+                if not isinstance(marker, str) or not marker:
+                    continue
+                message_id = str(uuid.uuid5(uuid.NAMESPACE_URL, "ashbel:whatsapp:outbound-reply:" + marker))
+                prior = session.get(MessageModel, message_id)
+                items.append({"id": approval.id, "status": approval.status,
+                              "lead_id": details.get("lead_id"), "phone": details.get("phone"),
+                              "business_phone": details.get("business_phone"),
+                              "draft_body": details.get("draft_body"), "draft_sha256": details.get("draft_sha256"),
+                              "provider_message_id": receipts.get(marker),
+                              "attempt_status": prior.status if prior else None,
+                              "can_request_send": bool(enabled and approval.status == "approved"
+                                                       and marker in receipts and not prior)})
+            return _response({"approvals": items, "send_enabled": enabled})
+    except Exception:
+        return _failure("לא ניתן לאמת את האישורים כרגע.", 503)
+
+
+@bp.post("/owner/reply-approvals/<approval_id>")
+def owner_reply_approval(approval_id):
+    """Owner session + CSRF; reviewing a draft never executes it."""
+    try:
+        if not _auth(mutate=True):
+            return _failure("נדרשת התחברות.", 401)
+        data = request.get_json(silent=True)
+        if not isinstance(data, dict) or data.get("action") not in ("approve", "deny", "send"):
+            return _failure("בקשת אישור לא תקינה.", 400)
+        from services.storage.db import get_session
+        from services.storage.models.approval import ApprovalModel
+        with get_session() as db:
+            approval = db.get(ApprovalModel, approval_id)
+            if (not approval or approval.action != "canonical_whatsapp_reply_draft"
+                    or approval.requested_by != "canonical_reply_review"
+                    or not isinstance(approval.details, dict)
+                    or not data.get("draft_sha256")
+                    or data["draft_sha256"] != approval.details.get("draft_sha256")):
+                return _failure("הטיוטה המדויקת לא אומתה.", 409)
+            if data["action"] == "send" and (approval.status != "approved"
+                    or data.get("confirm_send") is not True or data.get("confirm_customer_consent") is not True):
+                return _failure("נדרש אישור טיוטה ואישור שליחה והסכמה מפורשים.", 409)
+        if data["action"] == "send":
+            from services.integrations.verified_lead_intake import canonical_whatsapp_intake
+            result = canonical_whatsapp_intake({**data, "approval_id": approval_id, "reviewed": True},
+                                               reply=True, send=True)
+            # Return observed status even when unverified; the UI must never
+            # turn a lost response into an automatic second send.
+            return _response(result)
+        from services.storage.repositories.approval_repo import ApprovalRepository
+        status = "approved" if data["action"] == "approve" else "denied"
+        result = ApprovalRepository().resolve(approval_id, status=status, resolved_by="owner")
+        if not result:
+            return _failure("האישור כבר טופל או לא נמצא.", 409)
+        return _response({"status": status, "sent_outreach": False, "mode": "draft_only"})
+    except Exception:
+        return _failure("התוצאה לא אומתה. אין לנסות לשלוח שוב; בדוק את האסמכתה.", 503)

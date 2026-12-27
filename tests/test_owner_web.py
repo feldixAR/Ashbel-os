@@ -857,3 +857,46 @@ def test_owner_console_routes_explicit_lead_calendar_check_without_model(app, mo
     model.assert_not_called()
 
 
+
+
+def test_owner_reply_approval_uses_existing_session_exact_digest_and_separate_send(app, monkeypatch):
+    import hashlib
+    from services.storage.models.approval import ApprovalModel
+    from services.storage.models.message import MessageModel
+    from services.integrations import verified_lead_intake
+    # Existing test DB only, no provider or customer data.
+    for model in (ApprovalModel, MessageModel):
+        model.__table__.create(db.SessionLocal.kw["bind"])
+    digest = hashlib.sha256("synthetic draft".encode()).hexdigest()
+    marker = "[ashbel-wa-reply:" + hashlib.sha256(b"wamid.synthetic").hexdigest() + "]"
+    ident = str(uuid.uuid5(uuid.NAMESPACE_URL,"ashbel:canonical_reply_draft:fixture:"+digest))
+    with db.get_session() as session:
+        session.add(ApprovalModel(id=ident, action="canonical_whatsapp_reply_draft",
+            requested_by="canonical_reply_review",risk_level=2,status="pending",details={
+                "lead_id":"SYNTHETIC","phone":"972500000001","business_phone":"972552523454",
+                "draft_body":"synthetic draft","draft_sha256":digest,"reply_marker":marker,
+                "reply_event_id":"fixture"}))
+    monkeypatch.setenv("ASHBEL_CANONICAL_WHATSAPP_SEND_ENABLED", "")
+    send_mock = Mock(return_value={"status":"blocked","reason":"canonical_send_disabled_or_confirmation_required"})
+    monkeypatch.setattr(verified_lead_intake,"canonical_whatsapp_intake",send_mock)
+    client = app.test_client()
+    url="/api/owner/reply-approvals"
+    action_url=url+"/"+ident
+    assert client.get(url,base_url=BASE).status_code==401
+    csrf=login(client)
+    response=client.get(url,base_url=BASE).json["data"]
+    assert response["approvals"][0]["draft_body"]=="synthetic draft"
+    assert not response["send_enabled"] and not response["approvals"][0]["can_request_send"]
+    assert client.post(action_url,base_url=BASE,json={"action":"approve","draft_sha256":digest}).status_code==401
+    assert client.post(action_url,base_url=BASE,headers=csrf,json={"action":"approve","draft_sha256":"wrong"}).status_code==409
+    send_data={"action":"send","draft_sha256":digest,"confirm_send":True,"confirm_customer_consent":True,
+               "provider_message_id":"wamid.synthetic"}
+    assert client.post(action_url,base_url=BASE,headers=csrf,json=send_data).status_code==409
+    result=client.post(action_url,base_url=BASE,headers=csrf,json={"action":"approve","draft_sha256":digest})
+    assert result.json["data"]=={"status":"approved","mode":"draft_only","sent_outreach":False}
+    send_mock.assert_not_called()
+    assert client.post(action_url,base_url=BASE,headers=csrf,json={**send_data,"confirm_customer_consent":False}).status_code==409
+    send_mock.assert_not_called()
+    result=client.post(action_url,base_url=BASE,headers=csrf,json=send_data)
+    assert result.json["data"]["status"]=="blocked"
+    send_mock.assert_called_once_with({**send_data,"approval_id":ident,"reviewed":True},reply=True,send=True)
