@@ -435,6 +435,8 @@ def interpret_snapshot(payload: dict, spreadsheet_id: str, fetched_at: str) -> d
          "work_type": row.get("סוג עבודה שזוהה", ""),
          "relevance": row.get("דירוג רלוונטיות", ""),
          "source_url": row.get("קישור למקור", ""),
+         **({"reply_receipts": re.findall(r"\[ashbel-wa-reply:[0-9a-f]{64}\]", row.get("סיכום ומעקב",""))}
+            if "[ashbel-wa-reply:" in row.get("סיכום ומעקב","") else {}),
          "range": f"'לידים'!A{row['_row']}:AE{row['_row']}"}
         for row in leads if row["מזהה ליד"] and row["שם הלקוח"]
     ]
@@ -569,4 +571,5 @@ def context_plan(context: dict, *, limit: int | None = 10) -> dict:
     return {"business_context": context, "top_action": top,
             "priority_items": available[:limit],
             "recommendations_only": True}
+
 

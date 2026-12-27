@@ -26,6 +26,23 @@ CONTRACTS = {
 }
 
 
+def verified_reply_lead(event, context):
+    """Re-read exact canonical receipt identity; never infer it from message text."""
+    facts=event.get("facts") or {}
+    marker=facts.get("reply_marker")
+    lead_id=facts.get("lead_id")
+    if (event.get("source")!="canonical_whatsapp_reply" or event.get("event_type")!="message.received"
+            or not isinstance(marker,str) or not re.fullmatch(r"\[ashbel-wa-reply:[0-9a-f]{64}\]",marker)
+            or not isinstance(lead_id,str) or not lead_id or event.get("source_event_id")!=marker):
+        return None
+    matches=[r for r in context.get("prospect_records",[]) if marker in r.get("reply_receipts",[])]
+    if (len(matches)!=1 or matches[0].get("id")!=lead_id
+            or matches[0]["reply_receipts"].count(marker)!=1
+            or sum(r.get("id")==lead_id for r in context["prospect_records"])!=1):
+        return None
+    return {"lead_id":lead_id,"range":matches[0].get("range"),"receipt":marker}
+
+
 def role_contract(role):
     return {'role': role, 'task': CONTRACTS[role], 'mode': 'native_deterministic',
             'sources': ['event source_ref and immutable facts', 'existing business-source adapter context'],
@@ -270,7 +287,16 @@ class DepartmentExpert(BaseAgent):
             elif event['event_type'] == 'message.status':
                 action('לתעד תשובת ספק שירות כהתקבל מידע, ללא המצאת מסירה.', 'reconcile_provider_status', execution='proposal_only')
             elif event['event_type'] == 'message.received':
-                action('לסווג תשובה נכנסת ולהכין תגובה לאישור, ללא שליחה אוטומטית.', 'review_inbound', execution='proposal_only')
+                if event.get("source")=="canonical_whatsapp_reply":
+                    linked=verified_reply_lead(event,context)
+                    if not linked:
+                        missing("לא נמצאה אסמכתת התשובה בליד הקנוני; נדרש בירור.","canonical_reply_receipt")
+                    else:
+                        result["verified_reply_lead"]=linked
+                        action("לבדוק את תשובת הלקוח בשורת הליד ולהכין צעד לאישור בלבד.",
+                               "review_inbound",execution="proposal_only")
+                else:
+                    action('לסווג תשובה נכנסת ולהכין תגובה לאישור, ללא שליחה אוטומטית.', 'review_inbound', execution='proposal_only')
             elif facts.get('contact_permission') != 'specific_consent_verified':
                 missing('אין הרשאה ספציפית מאומתת לפנייה; אפשר להכין טיוטה בלבד.', 'contact_permission')
             else:
@@ -367,6 +393,12 @@ class DepartmentExpert(BaseAgent):
                     violations.append('quote_role_coverage_mismatch')
             if (context.get('capacity_state') != 'confirmed' or context.get('marketing_paused')) and decision.get('code') == 'expand_outreach':
                 violations.append('capacity_gate_bypassed')
+            if event.get("source")=="canonical_whatsapp_reply":
+                linked=verified_reply_lead(event,context)
+                if (not linked or departments.get("sales",{}).get("verified_reply_lead")!=linked
+                        or decision.get("next_action",{}).get("verified_reply_lead")!=linked
+                        or decision.get("requires_owner_approval") is not True):
+                    violations.append("canonical_reply_receipt_unverified")
             if decision.get('executed_external_action') is not False:
                 violations.append('external_execution_not_proven')
             if decision.get('collected_ils') is not None:
@@ -462,4 +494,5 @@ def register_department_experts():
     from agents.base.agent_registry import agent_registry
     for role in ROLES:
         agent_registry.register(DepartmentExpert(role))
+
 

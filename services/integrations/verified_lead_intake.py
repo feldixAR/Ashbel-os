@@ -116,7 +116,111 @@ def intake(candidate, read_rows, append_row, claim):
     except Exception:
         return blocked("intake_source_or_claim_unavailable")
 
-def canonical_whatsapp_intake(data):
+def reply_target(rows, receipt, requested_id):
+    """Only a unique, exact canonical phone match may receive a reply note."""
+    if not isinstance(rows, list) or not rows or tuple(rows[0]) != HEADERS:
+        return blocked("crm_schema_unverified")
+    sender = phone(receipt.get("sender"))
+    if (receipt.get("verified") is not True or receipt.get("display_phone") != BUSINESS_PHONE
+            or receipt.get("channel") != "whatsapp" or not sender or sender == BUSINESS_PHONE
+            or not literal(receipt.get("id"), 120) or not literal(requested_id, 70)):
+        return blocked("reply_receipt_or_target_invalid")
+    candidates = []
+    for n, raw in enumerate(rows[1:], 2):
+        if not isinstance(raw, list) or len(raw) > len(HEADERS):
+            return blocked("crm_row_invalid")
+        row = raw + [""] * (len(HEADERS) - len(raw))
+        if phone(row[15]) == sender:
+            candidates.append((n, row))
+    if len(candidates) != 1:
+        return blocked("reply_lead_missing_or_ambiguous")
+    number, row = candidates[0]
+    if row[12] != requested_id or not row[7] or sum(
+            len(r) > 12 and r[12] == requested_id for r in rows[1:]) != 1:
+        return blocked("reply_lead_identity_unverified")
+    return {"status": "matched", "row": number, "lead_id": requested_id, "note": row[11]}
+
+
+def record_reply(receipt, requested_id, summary, read_rows, replace_note):
+    """One CRM note, evidence-linked, without changing the stage or sending.
+
+    Provider text remains in the existing signed message store. The owner
+    supplies an explicitly reviewed summary, not a simulated customer action.
+    """
+    if not literal(summary, 1000) or "[ashbel" in summary.casefold():
+        return blocked("reply_summary_invalid")
+    if (not isinstance(receipt, dict) or not literal(receipt.get("id"),120)
+            or not isinstance(receipt.get("body"), str) or not receipt["body"]):
+        return blocked("reply_source_content_unverified")
+    marker = "[ashbel-wa-reply:" + hashlib.sha256(receipt["id"].encode()).hexdigest() + "]"
+    digest = hashlib.sha256(receipt["body"].encode()).hexdigest()
+    line = marker + " אסמכתת WhatsApp נכנסת; תקציר שנבדק: " + summary.strip() + " | sha256:" + digest
+    attempted = False
+    try:
+        rows = read_rows()
+        target = reply_target(rows, receipt, requested_id)
+        if target["status"] != "matched":
+            return target
+        if any(n != target["row"] and len(r)>11 and marker in str(r[11])
+               for n,r in enumerate(rows[1:],2)):
+            return blocked("reply_receipt_already_linked_elsewhere")
+        old = target["note"]
+        if not isinstance(old, str) or not old or old.lstrip().startswith("="):
+            return blocked("reply_note_not_safe_for_cas")
+        if marker in old:
+            if old.count(marker) == 1 and line in old.splitlines():
+                return {"status": "verified", "lead_id": requested_id, "row": target["row"],
+                        "replayed": True, "crm_written": False, "sent_outreach": False,
+                        "marker": marker, "next_action": "review_reply_internally"}
+            return blocked("reply_receipt_conflict")
+        if sum(len(r)>11 and r[11]==old for r in rows[1:]) != 1:
+            return blocked("reply_note_identity_ambiguous")
+        updated = old + "\n" + line
+        if len(updated) > 36000:
+            return blocked("reply_note_limit")
+        attempted = True
+        try:
+            replace_note(target["row"], old, updated)
+        except Exception:
+            pass  # possible committed write; independent readback is decisive
+        actual = reply_target(read_rows(), receipt, requested_id)
+        if (actual["status"] == "matched" and actual["note"] == updated):
+            return {"status": "verified", "lead_id": requested_id, "row": actual["row"],
+                    "replayed": False, "crm_written": True, "sent_outreach": False,
+                    "marker": marker, "next_action": "review_reply_internally"}
+        return {**blocked("reply_note_outcome_unverified"), "crm_written": None}
+    except Exception:
+        return {**blocked("reply_source_or_readback_unverified"), "crm_written": None if attempted else False}
+
+
+def register_reply_review(result, workbook, ingest_event, get_event):
+    """Use the existing event inbox only after confirmed canonical note readback."""
+    import datetime as dt
+    if result.get("status") != "verified":
+        return result
+    marker = result.get("marker", "")
+    lead_id = result.get("lead_id", "")
+    if not re.fullmatch(r"\[ashbel-wa-reply:[0-9a-f]{64}\]", marker) or not literal(lead_id,70):
+        return {**result,"review_event_status":"blocked_invalid_receipt"}
+    facts = {"lead_id":lead_id,"reply_marker":marker,"contact_permission":"unverified"}
+    envelope = {"source":"canonical_whatsapp_reply","source_event_id":marker,
+                "source_ref":workbook+"#lead:"+lead_id,"event_type":"message.received",
+                "occurred_at":dt.datetime.now(dt.timezone.utc).isoformat(),"facts":facts}
+    try:
+        event = ingest_event(envelope)
+        stored = get_event(event["id"])
+        if (not stored or stored.get("source")!=envelope["source"]
+                or stored.get("source_event_id")!=marker
+                or stored.get("source_ref")!=envelope["source_ref"] or stored.get("facts")!=facts):
+            raise ValueError("reply_event_readback_conflict")
+        return {**result,"review_event_id":event["id"],"review_event_status":stored.get("status"),
+                "review_event_readback_verified":True}
+    except Exception:
+        # The CRM note is still verified. A replay attempts only the event again.
+        return {**result,"review_event_status":"unverified","review_event_readback_verified":False}
+
+
+def canonical_whatsapp_intake(data, *, reply=False):
     """Internal authenticated API path, no new permission or provider call that sends."""
     import datetime as dt
     import json
@@ -124,6 +228,8 @@ def canonical_whatsapp_intake(data):
     import uuid
     from urllib.parse import quote
     from zoneinfo import ZoneInfo
+    if not isinstance(data,dict):
+        return blocked("invalid_intake_request")
     if (data.get("reviewed") is not True
             or os.getenv("ASHBEL_CRM_WRITEBACK_ENABLED", "").lower() != "true"):
         return blocked("review_or_writeback_disabled")
@@ -132,7 +238,7 @@ def canonical_whatsapp_intake(data):
         from services.integrations.whatsapp_client import WHATSAPP_API_URL
         from services.storage.db import get_session
         from services.storage.models.message import MessageModel
-        from services.business_events.runtime import ingest_event
+        from services.business_events.runtime import ingest_event, get_event
         from services.integrations.business_source import load_business_context
         from services.integrations.governing_spec import load_governing_spec
         from google.oauth2.service_account import Credentials
@@ -151,6 +257,7 @@ def canonical_whatsapp_intake(data):
                     or not record.body or len(record.body)>65536):
                 return blocked("signed_business_receipt_required")
             meta=json.loads(record.raw_payload or "{}")
+            source_body=record.body
             if meta.get("phone_id")!=phone_id or meta.get("display_phone")!=BUSINESS_PHONE:
                 return blocked("signed_business_receipt_scope_unverified")
         # Independent read against Meta using the existing token. No migration,
@@ -168,9 +275,9 @@ def canonical_whatsapp_intake(data):
         if mapping.get("id")!=phone_id or phone(mapping.get("display_phone_number"))!=BUSINESS_PHONE:
             return blocked("meta_phone_binding_unverified")
         today=dt.datetime.now(ZoneInfo("Asia/Jerusalem")).date()
-        candidate=prepare({"id":msg_id,"sender":meta.get("sender"),"channel":"whatsapp",
-                           "display_phone":BUSINESS_PHONE,"verified":True},
-                          data.get("name"),data.get("city"),data.get("need"),today)
+        receipt={"id":msg_id,"sender":meta.get("sender"),"channel":"whatsapp",
+                 "display_phone":BUSINESS_PHONE,"verified":True,"body":source_body}
+        candidate=None if reply else prepare(receipt,data.get("name"),data.get("city"),data.get("need"),today)
         context=load_business_context()
         policy=load_governing_spec()
         workbook=os.getenv("ASHBEL_SOURCE_SPREADSHEET_ID","")
@@ -216,6 +323,25 @@ def canonical_whatsapp_intake(data):
                 locked=connection.execute(text("SELECT pg_try_advisory_xact_lock(41926357)")).scalar()
                 if not locked:
                     return blocked("crm_intake_busy_retry_readback")
+                if reply:
+                    from services.integrations.lead_writeback import _replace_cell
+                    metadata=session.get(url,params={"fields":"sheets.properties(sheetId,title)"},
+                                         timeout=(5,15),allow_redirects=False)
+                    metadata.raise_for_status()
+                    targets=[x["properties"]["sheetId"] for x in metadata.json().get("sheets",[])
+                             if x.get("properties",{}).get("title")=="לידים"]
+                    if len(targets)!=1 or type(targets[0]) is not int:
+                        return blocked("lead_sheet_not_unique")
+                    def replace_note(row,old,new):
+                        def replace(request):
+                            r=session.post(url+":batchUpdate",json={"requests":[{"findReplace":request}]},
+                                           timeout=(5,15),allow_redirects=False)
+                            r.raise_for_status()
+                            replies=r.json().get("replies") or [{}]
+                            return replies[0].get("findReplace",{}).get("occurrencesChanged",0)
+                        return _replace_cell(replace,targets[0],row,11,old,new)
+                    recorded=record_reply(receipt,data.get("lead_id"),data.get("summary"),read_rows,replace_note)
+                    return register_reply_review(recorded,workbook,ingest_event,get_event)
                 return intake(candidate,read_rows,append_row,claim)
     except Exception:
         return blocked("intake_source_or_policy_unavailable")

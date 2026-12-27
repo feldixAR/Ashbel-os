@@ -381,6 +381,12 @@ def process_event(event_id, context=None, clock=None):
                             next_action={'event_id': event_id, 'code': 'review_inbound',
                                          'execution': 'draft_for_owner_review_only'},
                             requires_owner_approval=True)
+            if event.get("source")=="canonical_whatsapp_reply":
+                linked=departments["sales"].get("verified_reply_lead")
+                if linked:
+                    decision["next_action"]["verified_reply_lead"]=linked
+                else:
+                    decision["code"]="resolve_reply_receipt"
         elif event['event_type'] == 'message.status':
             decision.update(code='reconcile_provider_status', summary=departments['sales']['summary'],
                             next_action={'event_id': event_id, 'code': 'reconcile_provider_status',

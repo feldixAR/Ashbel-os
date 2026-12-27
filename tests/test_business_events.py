@@ -1123,3 +1123,53 @@ def test_scheduled_goal_review_persists_once_and_qa_rejects_invented_profit(monk
     audit = DepartmentExpert("auditor").analyze(stored, source, {
         "departments": out["departments"], "ceo_decision": forged})
     assert not audit["passed"] and "goal_progress_evidence_mismatch" in audit["violations"]
+
+
+
+def test_canonical_reply_note_to_existing_department_review_and_audit():
+    from services.integrations.verified_lead_intake import (
+        HEADERS, BUSINESS_PHONE, record_reply, register_reply_review)
+    from services.integrations.business_source import interpret_snapshot, WORK_HEADERS
+
+    row=[""]*len(HEADERS)
+    row[1]="מעקב"; row[7]="לקוח סינתטי"; row[11]="היסטוריה קיימת"
+    row[12]="BIL-TEST-101"; row[15]="0500000001"
+    rows=[list(HEADERS),row]
+    receipt={"id":"synthetic-signed-reply","sender":"972500000001","channel":"whatsapp",
+             "display_phone":BUSINESS_PHONE,"verified":True,"body":"synthetic reply requesting plans"}
+    writes=[]
+    def replace(n,old,new):
+        assert rows[n-1][11]==old
+        rows[n-1][11]=new
+        writes.append(n)
+        return True
+    def save():
+        result=record_reply(receipt,row[12],"בקשת תוכניות לבדיקה",lambda:rows,replace)
+        return register_reply_review(result,"synthetic-sheet-id",rt.ingest_event,rt.get_event)
+    first=save()
+    assert first["review_event_readback_verified"] and first["crm_written"]
+    second=save()
+    assert second["review_event_id"]==first["review_event_id"] and second["replayed"]
+    assert len(writes)==1
+    payload={"valueRanges":[{"values":[list(HEADERS[:31]),row[:31]]},
+             {"values":[list(WORK_HEADERS),["ספק סינתטי","הכשרת ספק","2026-11-16","טרם הוכשרה חלופה","בעלים","","fixture","תפעול"],["מעקבי לידים"]]}]}
+    context=interpret_snapshot(payload,"synthetic-sheet-id","2026-11-16T12:00:00+00:00")
+    result=rt.process_event(first["review_event_id"],context=context)
+    assert result["status"]=="analyzed"
+    out=rt.get_event(first["review_event_id"])["output"]
+    assert out["external_execution"] is False
+    assert out["independent_auditor"]["passed"]
+    assert out["ceo_decision"]["requires_owner_approval"] is True
+    assert out["ceo_decision"]["next_action"]["verified_reply_lead"]["lead_id"]==row[12]
+    assert out["departments"]["sales"]["verified_reply_lead"]["receipt"]==first["marker"]
+    assert out["departments"]["finance"]["financial_truth"]["collected_ils"] is None
+    assert out["ai_specialists"]["status"] in {"not_applicable","disabled"}
+    with get_session() as session:
+        tasks=session.query(TaskModel).filter_by(trace_id=result["trace_id"]).all()
+        assert {t.action for t in tasks} == set(out["departments"]) | {"auditor"}
+    # The independent reviewer must reject a source from which the marker vanished.
+    from services.business_events.departments import DepartmentExpert
+    context["prospect_records"][0].pop("reply_receipts")
+    verdict=DepartmentExpert("auditor").analyze(rt.get_event(first["review_event_id"]),context,
+        {"departments":out["departments"],"ceo_decision":out["ceo_decision"]})
+    assert not verdict["passed"]

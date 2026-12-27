@@ -1,0 +1,66 @@
+import unittest
+from services.integrations.verified_lead_intake import HEADERS, BUSINESS_PHONE, record_reply
+
+class TestVerifiedLeadReply(unittest.TestCase):
+    def setUp(self):
+        self.receipt={"id":"synthetic-reply-1","sender":"972500000001","channel":"whatsapp",
+                      "display_phone":BUSINESS_PHONE,"verified":True,"body":"Synthetic customer asks for plans"}
+        self.rows=[list(HEADERS),[""]*len(HEADERS)]
+        row=self.rows[1]
+        row[1]="מעקב"; row[3]="שלד"; row[7]="Synthetic customer"; row[11]="Existing history"
+        row[12]="BIL-TEST-001"; row[15]="0500000001"; row[22]="הצעה נשלחה"
+        self.writes=0
+
+    def replace(self,row,old,new):
+        self.assertEqual(self.rows[row-1][11],old)
+        self.rows[row-1][11]=new
+        self.writes+=1
+        return True
+
+    def call(self, **kwargs):
+        return record_reply(kwargs.get("receipt",self.receipt),kwargs.get("lead_id","BIL-TEST-001"),
+                            kwargs.get("summary","לקוח מבקש תכניות"),lambda:self.rows,
+                            kwargs.get("replace",self.replace))
+
+    def test_preserves_stage_and_all_other_cells_replay(self):
+        before=list(self.rows[1])
+        result=self.call()
+        self.assertTrue(result["crm_written"]); self.assertFalse(result["sent_outreach"])
+        self.assertEqual(self.rows[1][:11],before[:11])
+        self.assertEqual(self.rows[1][12:],before[12:])
+        self.assertTrue(self.rows[1][11].startswith(before[11]))
+        self.assertTrue(self.call()["replayed"])
+        self.assertEqual(self.writes,1)
+
+    def test_ambiguous_phone_and_wrong_id_block(self):
+        self.assertEqual(self.call(lead_id="BIL-WRONG-1")["status"],"blocked")
+        other=list(self.rows[1]); other[12]="BIL-TEST-002"; self.rows.append(other)
+        self.assertEqual(self.call()["reason"],"reply_lead_missing_or_ambiguous")
+        self.assertEqual(self.writes,0)
+
+    def test_lost_provider_response_recovers_by_readback(self):
+        def lost(row,old,new):
+            self.replace(row,old,new)
+            raise TimeoutError()
+        self.assertEqual(self.call(replace=lost)["status"],"verified")
+        self.assertTrue(self.call()["replayed"])
+        self.assertEqual(self.writes,1)
+
+    def test_failed_write_not_claimed(self):
+        result=self.call(replace=lambda *args:False)
+        self.assertIsNone(result["crm_written"])
+        self.assertEqual(self.writes,0)
+
+    def test_conflicting_summary_and_foreign_scope(self):
+        self.call()
+        self.assertEqual(self.call(summary="different")["reason"],"reply_receipt_conflict")
+        self.assertEqual(self.call(receipt={**self.receipt,"display_phone":"972500000000"})["status"],"blocked")
+        self.assertEqual(self.writes,1)
+
+    def test_other_row_with_same_receipt_blocks(self):
+        self.call()
+        self.rows[1][15]="0500000002"
+        other=list(self.rows[1]); other[15]="0500000001"; other[11]="New history"; other[12]="BIL-TEST-002"
+        self.rows.append(other)
+        self.assertEqual(self.call(lead_id="BIL-TEST-002")["reason"],"reply_receipt_already_linked_elsewhere")
+        self.assertEqual(self.writes,1)

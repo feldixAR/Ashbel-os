@@ -116,9 +116,9 @@ def process_inbound():
     data = request.get_json(silent=True) or {}
     if not isinstance(data, dict):
         return jsonify({"success": False, "error": "invalid inbound request"}), 400
-    if data.get("mode") == "canonical_whatsapp":
+    if data.get("mode") in {"canonical_whatsapp", "canonical_whatsapp_reply"}:
         from services.integrations.verified_lead_intake import canonical_whatsapp_intake
-        result = canonical_whatsapp_intake(data)
+        result = canonical_whatsapp_intake(data, reply=data.get("mode") == "canonical_whatsapp_reply")
         return jsonify({"success": result["status"] == "verified", **result}), 200 if result["status"] == "verified" else 409
     if not data.get("name") and not data.get("phone"):
         return jsonify({"success": False, "error": "name or phone required"}), 400
