@@ -300,7 +300,7 @@ def canonical_whatsapp_intake(data, *, reply=False, gmail=False, draft=False):
         return blocked("review_or_writeback_disabled")
     try:
         from api.routes.webhooks import _configured_phone, _configured_display_phone, signed_webhook_ready
-        from services.integrations.whatsapp_client import WHATSAPP_API_URL
+        from services.integrations.whatsapp_client import verify_business_phone
         from services.storage.db import get_session
         from services.storage.models.message import MessageModel
         from services.business_events.runtime import ingest_event, get_event, get_source_event
@@ -308,8 +308,6 @@ def canonical_whatsapp_intake(data, *, reply=False, gmail=False, draft=False):
         from services.integrations.governing_spec import load_governing_spec
         from google.oauth2.service_account import Credentials
         from google.auth.transport.requests import AuthorizedSession
-        import requests
-
         today=dt.datetime.now(ZoneInfo("Asia/Jerusalem")).date()
         if gmail:
             if reply:
@@ -341,13 +339,7 @@ def canonical_whatsapp_intake(data, *, reply=False, gmail=False, draft=False):
             b=os.getenv("WHATSAPP_ACCESS_TOKEN","").strip()
             if not (a or b) or (a and b and a!=b):
                 return blocked("meta_read_access_unavailable")
-            response=requests.get(WHATSAPP_API_URL+"/"+phone_id,
-                                  params={"fields":"id,display_phone_number"},
-                                  headers={"Authorization":"Bearer "+(a or b)},
-                                  timeout=(5,12),allow_redirects=False)
-            response.raise_for_status()
-            mapping=response.json()
-            if mapping.get("id")!=phone_id or phone(mapping.get("display_phone_number"))!=BUSINESS_PHONE:
+            if not verify_business_phone(phone_id,a or b,BUSINESS_PHONE):
                 return blocked("meta_phone_binding_unverified")
             receipt={"id":msg_id,"sender":meta.get("sender"),"channel":"whatsapp",
                      "display_phone":BUSINESS_PHONE,"verified":True,"body":source_body}

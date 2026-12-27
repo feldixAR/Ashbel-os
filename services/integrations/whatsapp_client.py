@@ -1,8 +1,31 @@
 import requests
 import logging
+import re
 
 logger = logging.getLogger(__name__)
 WHATSAPP_API_URL = "https://graph.facebook.com/v19.0"
+
+# Meta's v19 reached end-of-life in May 2026. Pin the independent
+# read-only number verification to a currently supported version. Do not
+# activate or modify legacy outbound routes under this read permission.
+WHATSAPP_READ_API_URL = "https://graph.facebook.com/v25.0"
+
+def verify_business_phone(phone_id, access_token, expected_phone, *, get=None):
+    """Read the configured Meta phone node; never send/migrate/update."""
+    from services.integrations.verified_lead_intake import phone
+    if (not isinstance(phone_id,str) or not re.fullmatch(r"[0-9]{5,30}",phone_id)
+            or not isinstance(access_token,str) or not access_token.strip()
+            or expected_phone!="972552523454"):
+        return False
+    try:
+        response=(get or requests.get)(WHATSAPP_READ_API_URL+"/"+phone_id,
+            params={"fields":"id,display_phone_number"},headers={"Authorization":"Bearer "+access_token},
+            timeout=(5,12),allow_redirects=False)
+        response.raise_for_status()
+        mapping=response.json()
+        return mapping.get("id")==phone_id and phone(mapping.get("display_phone_number"))==expected_phone
+    except Exception:
+        return False
 
 class WhatsAppClient:
     def __init__(self, phone_number_id: str, access_token: str):
@@ -61,3 +84,4 @@ class WhatsAppClient:
             return r.status_code == 200
         except:
             return False
+
