@@ -182,7 +182,9 @@ def _handle_inbound_message(ev) -> None:
     if (not isinstance(ev.body, str) or len(ev.body) > 65536
             or not isinstance(ev.phone, str) or not re.fullmatch(r"[0-9]{7,15}", ev.phone)):
         raise ValueError("invalid_provider_body_or_sender")
-    sender_receipt = json.dumps({"sender": ev.phone}, separators=(",", ":"))
+    sender_receipt = json.dumps({"sender": ev.phone, "phone_id": _configured_phone(),
+                                 "display_phone": _configured_display_phone()},
+                                separators=(",", ":"))
     receipt_id = str(uuid.uuid5(uuid.NAMESPACE_URL, "ashbel:whatsapp:inbound:" + ev.message_id))
 
     def existing(session):
@@ -190,7 +192,8 @@ def _handle_inbound_message(ev) -> None:
                 .filter_by(channel="whatsapp", direction="inbound", provider_message_id=ev.message_id)
                 .limit(2).all())
         if len(rows) > 1 or (rows and (rows[0].body != ev.body
-                or (rows[0].id == receipt_id and rows[0].raw_payload != sender_receipt))):
+                or (rows[0].id == receipt_id and rows[0].raw_payload not in (
+                    sender_receipt, json.dumps({"sender": ev.phone}, separators=(",", ":")))))):
             raise ValueError("conflicting_provider_receipt")
         return bool(rows)
 
@@ -244,3 +247,4 @@ def _handle_status_update(ev) -> None:
             message.delivered_at_il = now_il
         if status == "read" and not message.read_at_il:
             message.read_at_il = now_il
+

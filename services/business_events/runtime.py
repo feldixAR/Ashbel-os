@@ -63,16 +63,20 @@ def _validate(envelope):
     return data
 
 
-def ingest_event(envelope):
+def ingest_event(envelope, *, intake_claim=False):
     data = _validate(envelope)
     fingerprint_data = {key: value for key, value in data.items() if key != 'occurred_at'}
     fingerprint = hashlib.sha256(json.dumps(fingerprint_data, ensure_ascii=False, sort_keys=True, allow_nan=False).encode()).hexdigest()
-    row = BusinessEventModel(id=new_uuid(), fingerprint=fingerprint, **data)
+    if intake_claim and (data["source"] != "canonical_lead_intake"
+                         or data["event_type"] != "message.received"):
+        raise ValueError("invalid_intake_claim")
+    initial_status = "write_claimed" if intake_claim else "pending"
+    row = BusinessEventModel(id=new_uuid(), fingerprint=fingerprint, status=initial_status, **data)
     try:
         with get_session() as s:
             s.add(row)
             s.flush()
-        return {'id': row.id, 'status': 'pending', 'duplicate': False}
+        return {'id': row.id, 'status': initial_status, 'duplicate': False}
     except IntegrityError:
         with get_session() as s:
             old = s.query(BusinessEventModel).filter_by(business_id=tenant(), source=data['source'], source_event_id=data['source_event_id']).one()
@@ -704,4 +708,5 @@ def poll_source_and_process(*, request_only=False):
     if project_receipt is not None:
         result['project_review'] = project_receipt
     return result
+
 

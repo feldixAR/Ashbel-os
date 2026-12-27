@@ -139,7 +139,7 @@ class TestSignedWhatsAppIngress(unittest.TestCase):
             self.assertEqual(len(rows), 1)
             self.assertEqual(rows[0].body, "synthetic customer request")
             self.assertEqual(rows[0].lead_id, "")
-            self.assertEqual(json.loads(rows[0].raw_payload), {"sender": SENDER})
+            self.assertEqual(json.loads(rows[0].raw_payload), {"sender": SENDER, "phone_id": PHONE, "display_phone": "972500000000"})
         result = self.post(payload("changed conflicting provider replay"))
         self.assertEqual(result.status_code, 503)
         with self.db() as session:
@@ -161,3 +161,4 @@ class TestSignedWhatsAppIngress(unittest.TestCase):
         malformed["entry"][0]["changes"][0]["value"]["messages"][0]["id"] = ""
         self.assertEqual(self.post(malformed).status_code, 400)
         self.assertEqual(self.post(payload("x" * (300 * 1024))).status_code, 413)
+

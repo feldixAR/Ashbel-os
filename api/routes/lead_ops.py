@@ -114,6 +114,12 @@ def discover_leads():
 def process_inbound():
     """Process an inbound lead (from form/Telegram/WhatsApp)."""
     data = request.get_json(silent=True) or {}
+    if not isinstance(data, dict):
+        return jsonify({"success": False, "error": "invalid inbound request"}), 400
+    if data.get("mode") == "canonical_whatsapp":
+        from services.integrations.verified_lead_intake import canonical_whatsapp_intake
+        result = canonical_whatsapp_intake(data)
+        return jsonify({"success": result["status"] == "verified", **result}), 200 if result["status"] == "verified" else 409
     if not data.get("name") and not data.get("phone"):
         return jsonify({"success": False, "error": "name or phone required"}), 400
     try:
@@ -617,3 +623,4 @@ def refine_draft():
     except Exception as e:
         log.error(f"[draft_refine] {e}", exc_info=True)
         return jsonify({"success": False, "error": str(e)}), 500
+
