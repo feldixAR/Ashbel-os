@@ -905,3 +905,75 @@ def test_owner_reply_approval_uses_existing_session_exact_digest_and_separate_se
     result=client.post(action_url,base_url=BASE,headers=csrf,json=reconcile_data)
     assert result.json["data"]["status"]=="blocked"
     send_mock.assert_called_once_with({**reconcile_data,"approval_id":ident,"reviewed":True},reply=True,send=True)
+
+
+def test_short_real_owner_questions_use_existing_lifecycle_gate_and_isolated_context(app, monkeypatch):
+    from services.integrations import governing_spec
+    from services.business_events.lifecycle import canonical_lifecycle
+    from services.business_events import openai_responses
+    from tests.test_lifecycle import _canonical_fixture_row, _attest_fixture, fixture, stamp, LEAD
+    # Canonical-shaped CRM scenario, not a new real customer or a live write.
+    row = _canonical_fixture_row(_attest_fixture(fixture()[1:]), **{"שם הלקוח":"משפחת בדיקה"})
+    gate = canonical_lifecycle(row, "canonical-sheet-fixture-id", "a"*64, stamp(30), snapshot_complete=True)
+    second = canonical_lifecycle(_canonical_fixture_row(**{"מזהה ליד":"SYNTHETIC-OTHER","שם הלקוח":"משפחת אחרת", "_row":858,
+        "מצב הצעת מחיר":"טיוטה", "סיכום ומעקב":""}), "canonical-sheet-fixture-id", "a"*64, stamp(30), snapshot_complete=True)
+    context = {"health":"read_ok", "source_freshness":"verified_same_version", "snapshot_sha256":"a"*64,
+               "actions":[], "decisions":[], "capacity_state":"confirmed",
+               "prospect_records":[{"id":LEAD,"name":"משפחת בדיקה"},{"id":"SYNTHETIC-OTHER","name":"משפחת אחרת"}],
+               "lifecycle_by_lead":{LEAD:gate,"SYNTHETIC-OTHER":second},
+               "dashboard_metrics":{"status":"source_recorded_only","reported_date":"26.12.2026","metrics":{
+                   "collected":{"label":"גבייה","value":"לא ידוע","basis":"חסרה אסמכתה","ref":"לוח בקרה!A9:C9"}}}}
+    monkeypatch.setenv("ASHBEL_CRM_WRITEBACK_SOURCE","fixture")
+    monkeypatch.setattr(owner_chat.runtime,"enabled",lambda:True)
+    monkeypatch.setattr(owner_chat,"load_business_context",lambda:context)
+    monkeypatch.setattr(governing_spec,"load_governing_spec",lambda:{"health":"read_ok","revision":"fixture-v1","text":"מדיניות בדיקה בלבד"})
+    planner = Mock(return_value='{"intent":"lifecycle","subject":"SYNTHETIC-TEST-001"}')
+    monkeypatch.setattr(openai_responses,"invoke_owner",planner)
+    client=app.test_client()
+    csrf=login(client)
+    cid=new(client,csrf)
+    questions=["מה חסר כדי לסגור אצל משפחת בדיקה?", "הוא שילם?", "נחתם?", "קיבלנו מקדמה?",
+               "אפשר להתחיל ייצור?", "מה עם ההתקנה?", "כמה נכנס?", "כמה הרווחנו?"]
+    for q in questions:
+        rr=send(client,csrf,cid,q)
+        assert rr.status_code==200, (q,rr.json)
+        reply=rr.json["data"]
+        assert reply["subject"]=="משפחת בדיקה"
+        view=reply["evidence"]["lifecycle"]
+        assert view["lead_id"]==LEAD and view["candidate_stage"]=="collection_profit"
+        assert view["recorded_stage"]=="quote_reported_received"
+        assert view["next_gate"]=="independent_document_verification"
+        assert view["collected_ils"] is None and view["verified_contractor_profit_ils"] is None
+        assert "גבייה ורווח בפועל לא אומתו" in reply["message"] and "3000000" not in reply["message"]
+        assert view["source_write"] is False and view["external_execution"] is False
+    r=send(client,csrf,cid,"בדוק אסמכתאות")
+    assert r.status_code==200
+    assert r.json["data"]["evidence"]["lifecycle"]["document_check"]["reason"]=="canonical_document_manifest_missing"
+    planner.assert_not_called()
+    # Novel phrase uses the actual existing model response validator/intent
+    # routing, with an injected offline Responses result. It isn't a preset phrase.
+    r=send(client,csrf,cid,"האם יש לנו אור ירוק לשחרר את ההזמנה למפעל?")
+    assert r.status_code==200 and r.json["data"]["evidence"]["lifecycle"]["lead_id"]==LEAD
+    planner.assert_called_once()
+    assert "lifecycle" in planner.call_args.kwargs["output_schema"]["properties"]["intent"]["enum"]
+    # New conversation must not inherit a customer; financial question reads
+    # the reported dashboard field instead of a previous candidate.
+    other=new(client,csrf)
+    r=send(client,csrf,other,"כמה נכנס?")
+    assert r.status_code==200 and r.json["data"]["subject"] is None
+    assert "לא ידוע" in r.json["data"]["message"] and "26.12.2026" in r.json["data"]["message"]
+    assert "משפחת בדיקה" not in r.json["data"]["message"]
+    r=send(client,csrf,other,"מי צריך לשלם לי?")
+    assert r.status_code==200 and r.json["data"]["evidence"]["lifecycle"]["scope"]=="portfolio"
+    assert r.json["data"]["evidence"]["lifecycle"]["rows_scanned"]==2
+    # A genuine correction/transition statement must not be forged into a
+    # verified stage or silently routed to the factual short-query adapter.
+    with app.app_context():
+        assert owner_chat._source_lifecycle_reply("הוא שילם",{"subject":"משפחת בדיקה"},context) is None
+        lead,error=owner_chat._lifecycle_target(context,{},"מה עם משפחת בדיקה ומשפחת אחרת?",
+                                                selected=LEAD)
+        assert lead is None and error=="ambiguous"
+    # Losing source freshness cannot return the previous verified receipt as a new answer.
+    context["source_freshness"]="not_verified"
+    r=send(client,csrf,cid,"הוא שילם?")
+    assert r.status_code==503

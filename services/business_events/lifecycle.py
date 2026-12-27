@@ -461,3 +461,257 @@ def lifecycle_for_item(context, item):
                     and identity[0]["name"] == str(item.get("subject") or "").splitlines()[0]):
                 return gate
     return live_lifecycle_hold()
+
+
+# Small, source-bound projection for the existing CEO conversation. This does
+# not change stage, independently verify documents, or recognize money.
+OWNER_STAGE_LABELS = {
+    "lead_recorded": "ליד מתועד",
+    "quote_reported_sent": "הצעה דווחה כנשלחה",
+    "quote_reported_received": "קבלת הצעה דווחה (לא אישור מחיר או חוזה)",
+    "spec_quote": "מפרט והצעה",
+    "contract_deposit": "הסכם ומקדמה",
+    "procurement_cashflow": "רכש ותזרים",
+    "measurement_production": "מדידה וייצור",
+    "receipt": "קבלת סחורה",
+    "installation": "התקנה",
+    "handover": "מסירה ואחריות",
+    "collection_profit": "גבייה ורווח",
+}
+OWNER_GATE_ACTIONS = {
+    "spec_quote": "לאמת מפרט מאושר, גרסת הצעה ובקרת מחיר ומפרט.",
+    "contract_deposit": "לאמת הסכם חתום, גרסת ההסכם, לוח תשלומים ואסמכתת מקדמה כשנדרשת.",
+    "procurement_cashflow": "לאמת תכולת ייצור והתקנה, הספקים, תנאי תשלום, אחריות וכיסוי תזרים.",
+    "measurement_production": "לאמת מדידות חתומות, תכולת מפעל, אישור שחרור וראיית ייצור.",
+    "receipt": "לאמת קבלה, כמות ובקרת איכות סחורה.",
+    "installation": "לאמת דוח התקנה ובקרה נפרדת.",
+    "handover": "לאמת מסירה חתומה, אחריות וטיפול בליקויים.",
+    "collection_profit": "להצליב אסמכתאות תקבולים עם ההסכם ועלויות בפועל; רק אז לחשב רווח.",
+    "independent_document_verification": "לקרוא ולאמת בפועל את אסמכתאות המקור; לא להסתמך על תיעוד QA קנוני בלבד.",
+}
+
+
+def owner_lifecycle_view(context, lead_id=None):
+    """Bounded read-only conversation receipt from the current CRM snapshot.
+
+    Report recorded milestones and candidate attestations *separately*. A
+    structurally complete attestation chain is never treated as verified
+    contracts, bank receipts, authorization, or actual profit.
+    """
+    fingerprint = context.get("snapshot_sha256")
+    gates = context.get("lifecycle_by_lead")
+    if (context.get("health") != "read_ok"
+            or context.get("source_freshness") != "verified_same_version"
+            or not isinstance(fingerprint, str) or not HEX.fullmatch(fingerprint)
+            or not isinstance(gates, dict)):
+        return {"status": "blocked", "reason": "lifecycle_source_unverified"}
+    base = {"status": "source_recorded_only", "snapshot_sha256": fingerprint,
+            "financial_recognition": False, "source_write": False,
+            "external_execution": False, "collected_ils": None,
+            "verified_contractor_profit_ils": None}
+    if lead_id is None:
+        good = {key: gate for key, gate in gates.items() if isinstance(gate, dict)
+                and gate.get("lead_id") == key and gate.get("stage") in OWNER_STAGE_LABELS
+                and type(gate.get("row")) is int and gate["row"] >= 2
+                and gate.get("attested_candidate_stage") in (*STAGES[1:], None)
+                and "status" in gate and "next_gate" in gate
+                and isinstance(gate.get("evidence_hash"), str) and HEX.fullmatch(gate["evidence_hash"])}
+        if len(good) != len(gates) or (not good and context.get("lead_review", {}).get("identified_records", 0)):
+            return {"status": "blocked", "reason": "lifecycle_gate_identity_unverified"}
+        summary = lifecycle_summary(good, fingerprint, limit=0)
+        return {**base, "scope": "portfolio", "rows_scanned": summary["rows_scanned"],
+                "stage_counts": summary["stage_counts"],
+                "attested_candidate_counts": summary["attested_candidate_counts"],
+                "invalid_attestations": sum(g.get("status") == "hold_attestation_invalid" for g in good.values()),
+                "evidence_hash": summary["evidence_hash"]}
+    gate = gates.get(lead_id)
+    if (not isinstance(gate, dict) or gate.get("lead_id") != lead_id
+            or type(gate.get("row")) is not int or gate["row"] < 2
+            or gate.get("stage") not in OWNER_STAGE_LABELS
+            or not isinstance(gate.get("evidence_hash"), str) or not HEX.fullmatch(gate["evidence_hash"])):
+        return {"status": "blocked", "reason": "lifecycle_lead_unverified"}
+    invalid = gate.get("status") == "hold_attestation_invalid"
+    next_gate = ("independent_document_verification" if invalid or gate.get("status") == "qa_attested_chain_complete"
+                 else gate.get("next_gate"))
+    if next_gate not in OWNER_GATE_ACTIONS:
+        next_gate = "independent_document_verification"
+    candidate = gate.get("attested_candidate_stage")
+    return {**base, "scope": "lead", "lead_id": lead_id,
+            "source_ref": f"'לידים'!Z{gate['row']}",
+            "recorded_stage_refs": [f"'לידים'!W{gate['row']}", f"'לידים'!L{gate['row']}"],
+            "evidence_hash": gate["evidence_hash"],
+            "recorded_stage": gate["stage"], "candidate_stage": candidate if candidate in STAGES[1:] and not invalid else None,
+            "gate_status": gate.get("status"), "next_gate": next_gate,
+            "next_action": OWNER_GATE_ACTIONS[next_gate]}
+
+
+def lifecycle_document_manifest(row, fetched_at, gate):
+    """Ephemeral evidence refs for the last structurally attested stage only.
+
+    Source row is the existing CRM, not an HTTP/model-supplied filename. Keep
+    document identifiers out of the general lifecycle receipt and ledger.
+    """
+    from urllib.parse import urlparse
+    if (gate.get("status") not in ("hold_attested_gate", "qa_attested_chain_complete")
+            or not gate.get("attested_candidate_stage") or gate.get("lead_id") != row.get("מזהה ליד")
+            or gate.get("row") != row.get("_row")):
+        return None
+    try:
+        url = urlparse(str(row.get("קישור לתיקיית לקוח") or ""))
+    except ValueError:
+        return None
+    match = re.fullmatch(r"/drive/(?:u/[0-9]+/)?folders/([A-Za-z0-9_-]{15,150})/?", url.path)
+    if url.scheme != "https" or url.netloc != "drive.google.com" or not match:
+        return None
+    try:
+        records = _parse_attestations(row["הערות / מעקב מקור"], row["מזהה ליד"], row["_row"], _stamp(fetched_at))
+        latest = [r for r in records if r["stage"] == gate["attested_candidate_stage"]]
+        if not latest or any(r != latest[0] for r in latest):
+            return None
+        record = latest[0]
+        refs = sorted(set([record["qa"]["review_ref"], *_source_refs(record["evidence"])]))
+        if not 1 <= len(refs) <= 16:
+            return None
+        return {"lead_id":gate["lead_id"], "stage":record["stage"], "event_id":record["event_id"],
+                "evidence_hash":gate["evidence_hash"], "folder_id":match.group(1), "refs":refs}
+    except (KeyError, TypeError, ValueError):
+        return None
+
+
+def verify_lifecycle_document_manifest(manifest, read_document):
+    """Independently compare source bytes at the recorded hashes.
+
+    This verifies provenance/integrity, not semantic agreement, contractual
+    liability, payment occurrence, financial recognition, or permission to act.
+    No write, model call or alternative provider.
+    """
+    base = {"status":"blocked", "scope":"last_attested_stage_only",
+            "financial_recognition":False, "business_acceptance":False,
+            "external_execution":False, "source_write":False, "verified_count":0}
+    if not isinstance(manifest, dict):
+        return {**base, "reason":"canonical_document_manifest_missing"}
+    refs, folder = manifest.get("refs"), manifest.get("folder_id")
+    if (not isinstance(refs, list) or not 1 <= len(refs) <= 16
+            or not isinstance(folder, str) or not re.fullmatch(r"[A-Za-z0-9_-]{15,150}", folder)
+            or any(not _doc_ref(ref) for ref in refs)):
+        return {**base, "reason":"canonical_document_manifest_invalid"}
+    if any(not ref.startswith("drive:") for ref in refs):
+        return {**base, "reason":"library_reference_not_accessible_to_server"}
+    verified, total_bytes = 0, 0
+    for ref in dict.fromkeys(refs):
+        file_id, expected = ref[len("drive:"):].split("@",1)
+        try:
+            data = read_document(file_id, folder)
+        except Exception:
+            return {**base,"verified_count":verified,"reason":"document_read_unavailable"}
+        if (not isinstance(data, dict) or data.get("status")!="read_ok"
+                or data.get("folder_verified") is not True or not data.get("version")
+                or type(data.get("bytes")) is not int or not 0 < data["bytes"] <= 4*1024*1024):
+            return {**base,"verified_count":verified,"reason":"document_scope_or_version_unverified"}
+        total_bytes += data["bytes"]
+        if total_bytes > 8*1024*1024:
+            return {**base,"verified_count":verified,"reason":"document_read_budget_exceeded"}
+        if data.get("sha256") != expected:
+            return {**base,"verified_count":verified,"reason":"document_content_changed"}
+        verified += 1
+    return {**base,"status":"source_bytes_matched","verified_count":verified,
+            "stage":manifest.get("stage"),"evidence_hash":manifest.get("evidence_hash"),
+            "reason":"independent_semantic_review_still_required"}
+
+
+def check_owner_lifecycle_documents(context, lead_id):
+    """Existing Google service-account, tightly scoped read of recorded files.
+
+    Native Google Docs use the platform's plain-text export. Other native
+    types/shortcuts are blocked rather than hashed using an ambiguous
+    representation. Uploaded files use exact stored bytes. Version and
+    ancestry are independently checked before and after reading.
+    """
+    import os
+    import time
+    from urllib.parse import quote
+    view = owner_lifecycle_view(context, lead_id)
+    manifests = context.get("lifecycle_document_manifests") or {}
+    manifest = manifests.get(lead_id) if isinstance(manifests, dict) else None
+    if (view.get("status") != "source_recorded_only" or not isinstance(manifest, dict)
+            or manifest.get("lead_id") != lead_id
+            or manifest.get("evidence_hash") != view.get("evidence_hash")):
+        return verify_lifecycle_document_manifest(None, None)
+    raw = os.getenv("ASHBEL_SHEETS_SERVICE_ACCOUNT_JSON", "")
+    if not raw:
+        return {"status":"blocked","reason":"google_credentials_missing","verified_count":0,
+                "financial_recognition":False,"source_write":False,"external_execution":False}
+    try:
+        from google.oauth2.service_account import Credentials
+        from google.auth.transport.requests import AuthorizedSession
+        info = json.loads(raw)
+        if info.get("type") != "service_account" or info.get("token_uri") != "https://oauth2.googleapis.com/token":
+            raise ValueError("credentials_untrusted")
+        creds = Credentials.from_service_account_info(info, scopes=["https://www.googleapis.com/auth/drive.readonly"])
+        deadline = min(time.monotonic()+28, context.get("owner_model_deadline") or float("inf"))
+        base_url="https://www.googleapis.com/drive/v3/files/"
+        def timeout():
+            left = deadline-time.monotonic()
+            if left < 1:
+                raise TimeoutError()
+            return (min(3,left),min(6,left))
+        with AuthorizedSession(creds, max_refresh_attempts=0, refresh_timeout=6) as session:
+            def metadata(file_id):
+                r = session.get(base_url+quote(file_id,safe=""), params={"fields":"id,version,mimeType,parents,trashed,size",
+                                "supportsAllDrives":"true"}, timeout=timeout(), allow_redirects=False)
+                if r.status_code != 200:
+                    raise ValueError("metadata_read_failed")
+                data=r.json()
+                if data.get("id") != file_id or data.get("trashed") is not False or not data.get("version"):
+                    raise ValueError("metadata_identity_unverified")
+                return data
+            def in_folder(meta, folder):
+                parents=meta.get("parents")
+                if not isinstance(parents,list) or len(parents)!=1:
+                    return False
+                parent=parents[0]
+                visited=set()
+                for _ in range(5):
+                    if not isinstance(parent,str) or not re.fullmatch(r"[A-Za-z0-9_-]{15,150}",parent) or parent in visited:
+                        return False
+                    if parent==folder:
+                        return True
+                    visited.add(parent)
+                    node=metadata(parent)
+                    if node.get("mimeType")!="application/vnd.google-apps.folder" or len(node.get("parents") or [])!=1:
+                        return False
+                    parent=node["parents"][0]
+                return False
+            def read_document(file_id, folder):
+                before=metadata(file_id)
+                mime=before.get("mimeType","")
+                if not in_folder(before,folder):
+                    return {"status":"blocked"}
+                if mime=="application/vnd.google-apps.document":
+                    url=base_url+quote(file_id,safe="")+"/export"
+                    params={"mimeType":"text/plain"}
+                elif mime and not mime.startswith("application/vnd.google-apps."):
+                    if not str(before.get("size","")).isdigit() or not 0<int(before["size"])<=4*1024*1024:
+                        return {"status":"blocked"}
+                    url=base_url+quote(file_id,safe="")
+                    params={"alt":"media","supportsAllDrives":"true"}
+                else:
+                    return {"status":"blocked"}
+                digest,size=hashlib.sha256(),0
+                with session.get(url,params=params,timeout=timeout(),allow_redirects=False,stream=True) as r:
+                    if r.status_code!=200:
+                        return {"status":"blocked"}
+                    for chunk in r.iter_content(64*1024):
+                        size+=len(chunk)
+                        if size>4*1024*1024 or time.monotonic()>deadline:
+                            return {"status":"blocked"}
+                        digest.update(chunk)
+                after=metadata(file_id)
+                if any(before.get(k)!=after.get(k) for k in ("version","parents","mimeType","size")) or not in_folder(after,folder):
+                    return {"status":"blocked"}
+                return {"status":"read_ok","folder_verified":True,"version":before["version"],
+                        "bytes":size,"sha256":digest.hexdigest()}
+            return verify_lifecycle_document_manifest(manifest,read_document)
+    except Exception:
+        return {"status":"blocked","reason":"document_read_unavailable","verified_count":0,
+                "financial_recognition":False,"source_write":False,"external_execution":False}

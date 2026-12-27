@@ -361,3 +361,78 @@ def test_lifecycle_canonical_snapshot_inbox_and_independent_qa(monkeypatch):
     with get_session() as session:
         assert session.query(BusinessEventModel).count() == 1
         assert session.query(TaskModel).filter_by(trace_id=stored["trace_id"]).count() == len(out["departments"])+1
+
+
+def test_owner_lifecycle_view_never_promotes_attestations_or_reported_proposal_to_money():
+    from services.business_events.lifecycle import owner_lifecycle_view
+    gate = _canonical_evaluate(_attest_fixture(fixture()[1:]))
+    context = {"health":"read_ok", "source_freshness":"verified_same_version",
+               "snapshot_sha256":"a"*64, "lifecycle_by_lead":{LEAD:gate}}
+    view = owner_lifecycle_view(context, LEAD)
+    assert view["recorded_stage"] == "quote_reported_received"
+    assert view["candidate_stage"] == "collection_profit"
+    assert view["next_gate"] == "independent_document_verification"
+    assert view["source_ref"] == "'לידים'!Z857"
+    assert view["financial_recognition"] is False and view["collected_ils"] is None
+    assert view["verified_contractor_profit_ils"] is None
+    assert "qa_attested_contribution_net_agorot" not in view
+    portfolio = owner_lifecycle_view(context)
+    assert portfolio["rows_scanned"] == 1
+    assert portfolio["attested_candidate_counts"] == {"collection_profit":1}
+    assert portfolio["collected_ils"] is None
+    assert owner_lifecycle_view({**context,"source_freshness":"not_verified"},LEAD)["status"] == "blocked"
+    assert owner_lifecycle_view(context,"UNKNOWN")["status"] == "blocked"
+
+
+def test_owner_invalid_attested_gate_requires_verification_not_release():
+    from services.business_events.lifecycle import owner_lifecycle_view
+    gate = _canonical_evaluate(_attest_fixture(fixture()[2:]))
+    result = owner_lifecycle_view({"health":"read_ok","source_freshness":"verified_same_version",
+             "snapshot_sha256":"a"*64,"lifecycle_by_lead":{LEAD:gate}},LEAD)
+    assert result["candidate_stage"] is None
+    assert result["next_gate"] == "independent_document_verification"
+    assert result["financial_recognition"] is False and result["external_execution"] is False
+
+
+def test_last_attested_stage_manifest_and_independent_byte_comparison():
+    from services.business_events.lifecycle import (lifecycle_document_manifest,
+        verify_lifecycle_document_manifest)
+    import hashlib
+    folder = "canonical-customer-folder-12345"
+    row = _canonical_fixture_row(_attest_fixture(fixture()[1:]), **{
+        "קישור לתיקיית לקוח":"https://drive.google.com/drive/folders/"+folder})
+    gate = _canonical_evaluate(row["הערות / מעקב מקור"])
+    manifest = lifecycle_document_manifest(row, stamp(30), gate)
+    assert manifest["stage"]=="collection_profit" and manifest["folder_id"]==folder
+    # These are the exact isolated document bytes hashed by _canonical_doc.
+    values = [ref(n) for n in ("deposit","final-payment","production-cost","install-cost","reconciliation","cost-ledger")]
+    values.append("qa-collection_profit")
+    by_id={hashlib.sha256(v.encode()).hexdigest()[:20]:v.encode() for v in values}
+    calls=[]
+    def read(file_id, folder_id):
+        assert folder_id==folder
+        calls.append(file_id)
+        content=by_id[file_id]
+        return {"status":"read_ok","folder_verified":True,"bytes":len(content),"version":"1",
+                "sha256":hashlib.sha256(content).hexdigest()}
+    result=verify_lifecycle_document_manifest(manifest,read)
+    assert result["status"]=="source_bytes_matched" and result["verified_count"]==len(manifest["refs"])
+    assert len(calls)==len(set(calls))
+    assert result["financial_recognition"] is False and result["business_acceptance"] is False
+    assert result["source_write"] is False and result["external_execution"] is False
+    assert verify_lifecycle_document_manifest(manifest,lambda f,d:{**read(f,d),"sha256":"0"*64})["reason"]=="document_content_changed"
+    assert verify_lifecycle_document_manifest(manifest,lambda f,d:{**read(f,d),"folder_verified":False})["reason"]=="document_scope_or_version_unverified"
+    assert verify_lifecycle_document_manifest(None,read)["reason"]=="canonical_document_manifest_missing"
+    assert verify_lifecycle_document_manifest({**manifest,"refs":["library:synthetic-library-id@"+("a"*64)]},
+                 read)["reason"]=="library_reference_not_accessible_to_server"
+    assert lifecycle_document_manifest({**row,"קישור לתיקיית לקוח":"https://example.test/folders/"+folder},stamp(30),gate) is None
+
+
+def test_lifecycle_manifest_requires_good_chain_and_exact_row():
+    from services.business_events.lifecycle import lifecycle_document_manifest
+    row=_canonical_fixture_row(_attest_fixture(fixture()[2:]), **{
+        "קישור לתיקיית לקוח":"https://drive.google.com/drive/folders/canonical-folder-id-12345"})
+    gate=_canonical_evaluate(row["הערות / מעקב מקור"])
+    assert lifecycle_document_manifest(row,stamp(30),gate) is None
+    gate=_canonical_evaluate(_attest_fixture(fixture()[1:]))
+    assert lifecycle_document_manifest({**row,"_row":858},stamp(30),gate) is None

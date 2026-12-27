@@ -279,7 +279,38 @@ with sync_playwright() as p:
     assert page.get_by_role("button", name="שלח את התשובה המאושרת", exact=True).count()==0
     page.locator("#deskClose").click()
     assert page.evaluate("document.documentElement.scrollWidth <= innerWidth+1")
+    # Short, real-world owner questions through the actual source-only
+    # lifecycle adapter and durable web conversation; no provider calls or
+    # synthetic customer row inserted into any live source.
+    from services.business_events.lifecycle import canonical_lifecycle
+    original_context = owner_chat.load_business_context
+    lifecycle_row={"_row":42,"מזהה ליד":"SYNTHETIC-CASE","שם הלקוח":"משפחת בדיקה",
+                   "סטטוס":"מעקב","סיכום ומעקב":"אישור קבלת ההצעה.",
+                   "מצב הצעת מחיר":"אישור קבלת ההצעה.","סכום הצעה":"64000",
+                   "קישור לתיקיית לקוח":"","הערות / מעקב מקור":""}
+    lifecycle=canonical_lifecycle(lifecycle_row,"fixture-canonical-sheet-id","a"*64,
+                                  "2026-12-27T12:00:00+00:00",snapshot_complete=True)
+    owner_chat.load_business_context=lambda:{**original_context(),"snapshot_sha256":"a"*64,
+        "prospect_records":[{"id":"SYNTHETIC-CASE","name":"משפחת בדיקה"}],
+        "lifecycle_by_lead":{"SYNTHETIC-CASE":lifecycle}}
+    prior_calls=owner_chat._review.call_count
+    page.set_viewport_size({"width":393,"height":740})
+    page.locator("#chatReset").click()
+    page.get_by_text("מה תרצה לקדם היום?",exact=True).wait_for()
+    for question in ("מה חסר כדי לסגור אצל משפחת בדיקה?", "הוא שילם?", "נחתם?", "אפשר להתחיל ייצור?", "כמה נכנס?"):
+        count=page.locator("#chatThread .business-chat-message").count()
+        page.locator("#chatInput").fill(question)
+        page.locator("#chatSend").click()
+        page.wait_for_function("(n)=>document.querySelectorAll('#chatThread .business-chat-message').length===n+2",arg=count)
+        assert "גבייה ורווח בפועל לא אומתו" in page.locator("#chatThread .business-chat-message").last.inner_text()
+        assert "הצעד הבא" in page.locator("#chatThread .business-chat-message").last.inner_text()
+        assert "64000" not in page.locator("#chatThread .business-chat-message").last.inner_text()
+    assert owner_chat._review.call_count==prior_calls
+    page.reload()
+    page.get_by_text("גבייה ורווח בפועל לא אומתו",exact=False).last.wait_for()
+    assert page.evaluate("document.documentElement.scrollWidth <= innerWidth+1")
     assert not errors, errors
+    print("PASS: short owner lifecycle questions, source receipt, context and reload, without provider invocation.")
     print("PASS: real mobile and desktop browser UI; auth, free text, follow-up, correction, new context, reload, same-ID transport retry, full-council synthesis, blocked department, restored role evidence, no stored key, logout. ACTUAL OWNER ROUTES AND SQLITE; CRM/POLICY/MODEL FIXTURES ONLY.")
     browser.close()
 

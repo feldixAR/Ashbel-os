@@ -19,9 +19,9 @@ from services.integrations.business_source import context_plan, load_business_co
 log = logging.getLogger(__name__)
 SOURCE_REF = "ashbelos:owner-telegram"
 _QUEUE_TOOLS = {"tasks", "all_tasks", "more", "calls", "all_calls", "deals"}
-_ACTION_TOOLS = _QUEUE_TOOLS | {"contact_cards", "call_brief", "prospecting", "project", "changes", "update", "external_action", "pricing"}
+_ACTION_TOOLS = _QUEUE_TOOLS | {"contact_cards", "call_brief", "prospecting", "project", "changes", "update", "external_action", "pricing", "lifecycle", "lifecycle_evidence"}
 _RESPONSE_TOOLS = {"answer", "research", "draft", "revision"}
-_INVESTIGATION_TOOLS = {"project", "changes", "prospecting", "tasks", "deals", "calls", "update", "external_action", "pricing"}
+_INVESTIGATION_TOOLS = {"project", "changes", "prospecting", "tasks", "deals", "calls", "update", "external_action", "pricing", "lifecycle", "lifecycle_evidence"}
 
 # The existing intent and tool validators remain authoritative. A static
 # schema prevents a normal follow-up from failing on malformed provider JSON.
@@ -273,6 +273,7 @@ def _model_answer(message, state, context, candidates, item, *, tool_results=Non
     from routing.model_router import bounded_timeout
     from services.business_events.openai_responses import invoke_owner
 
+    from services.business_events.lifecycle import lifecycle_for_item
     links = set()
     evidence = []
     for row in candidates:
@@ -281,7 +282,12 @@ def _model_answer(message, state, context, candidates, item, *, tool_results=Non
         relevant = [line for line in history.splitlines()
                     if re.search(r"₪|אומדן|מתקין|חשמל|שלט", line)]
         links.update(link.rstrip(".,;)") for link in _URL.findall(raw.get("source_reference", "")))
+        gate = lifecycle_for_item(context, row)
+        lifecycle_hint = ({"recorded_stage": gate.get("stage"), "next_gate": gate.get("next_gate"),
+                           "status": gate.get("status"), "financial_recognition": False}
+                          if gate.get("lead_id") else None)
         evidence.append({**{k: row.get(k) for k in ("subject", "action", "status", "owner", "due_date", "disposition")},
+                         "lifecycle": lifecycle_hint,
                          "history_end": history[-(600 if row is item else 250):],
                          "relevant_evidence": "\n".join(relevant[-2:])[-(920 if row is item else 380):], "row": raw.get("range")})
     prompt = json.dumps({"message": message, "focus": item["subject"] if item else None,
@@ -333,7 +339,7 @@ def _model_answer(message, state, context, candidates, item, *, tool_results=Non
         "אם ניתן לענות מהראיות, ענה ישירות. אם נדרש מידע מכלים, בחר כלים לפי מטרת המשתמש. "
         "לבדיקה אחת ולהצגת תוצאתה השתמש ישירות ב-intent המתאים. להשוואה, החלטה או שילוב תוצאות "
         "החזר intent=investigate ו-steps עם 1–3 אובייקטים עם intent ו-subject לפי הצורך. "
-        "ב-steps מותר project, changes, prospecting, tasks, deals, calls, update, external_action, pricing. בשילוב תיעוד עם בקשת טיוטה או ניתוח, בחר update עם fact ו-subject והשלם את יתר הבקשה בתשובה לאחר הכלים. external_action מסמן חלק שדורש אישור, ומאפשר להשלים את החלק הפנימי. "
+        "ב-steps מותר project, changes, prospecting, tasks, deals, calls, update, external_action, pricing, lifecycle, lifecycle_evidence. בשילוב תיעוד עם בקשת טיוטה או ניתוח, בחר update עם fact ו-subject והשלם את יתר הבקשה בתשובה לאחר הכלים. external_action מסמן חלק שדורש אישור, ומאפשר להשלים את החלק הפנימי. "
         "תמחור פתחים חדשים = pricing. קלוט openings כרשימה של אובייקטים עם package, width_mm, height_mm, quantity, "
         "ורק במידות שמופיעות בהודעת המשתמש. חבילות מותרות: 7000 מונובלוק בידודית, 4500 קיפ בידודית חלבית, "
         "7000 ללא תריס, 7000 מונובלוק טריפלקס, 7000 מונובלוק קבוע תחתון. "
@@ -359,12 +365,18 @@ def _model_answer(message, state, context, candidates, item, *, tool_results=Non
         "tasks = סדר עדיפויות חדש, all_tasks = מלוא הרשימה לרבות המתנה, מעקבים ועתיד. "
         "אם כבר הוצגו משימות והבעלים מציין שחסרים פריטים או מבקש את היתרה, בחר more להמשך. "
         "all_calls = כל השיחות, more = המשך הרשימה הקודמת, deals = עסקאות פעילות לקידום, "
-        "project = לשלוף מצב קיים של לקוח או ספק, changes = שינוי מאז אתמול, "
+        "project = לשלוף מצב קיים של לקוח או ספק, lifecycle = לבדוק מצב עסקה מוכח, מה חסר לסגירה, "
+        "חתימה, מקדמה, רכש, ייצור, התקנה, מסירה, גבייה ורווח בפועל מתוך שער הראיות הקיים. "
+        "לשאלת עובדה קצרה או שאלת המשך על שלבי עסקה, גם אם הנוסח חדש, בחר lifecycle ולא תשובה מומצאת. "
+        "לבדיקה מפורשת של אסמכתאות מקור/טביעת מסמך משתמשים ב-lifecycle_evidence רק עבור ליד יחיד. "
+        "subject ב-lifecycle וב-lifecycle_evidence הוא מזהה או שם ליד מדויק מתוך matching_live_leads או הקשר השיחה, או null לתיק כולו ב-lifecycle בלבד. "
+        "אין להסיק תשלום, חוזה או רווח מתיעוד הצעה או ממועמד QA. "
+        "changes = שינוי מאז אתמול, "
         "update = בעל העסק מדווח עובדה עסקית שהתרחשה ומבקש לתעד, pricing = בדיקת תמחור ממקור חי למפרט חדש, external_action = לבצע פנייה או התחייבות, "
         "draft = להכין תוצר או טיוטה, revision = לשכתב תוצר קודם, research = לנתח מידע או לחקור שאלה, answer = שיחה אחרת. "
         "בקשה להכין טיוטת פנייה אינה external_action. תיקון כוונה אינו עדכון CRM. "
         "ל־prospecting מותר להחזיר areas רק עבור מיקומים מפורשים בבקשה או בבקשת האיתור הקודמת. "
-        "ציין subject רק אם זו בדיוק רשומה אחת מ־known_projects שהבקשה עוסקת בה. "
+        "פרט ל-lifecycle ו-lifecycle_evidence, ציין subject רק אם זו בדיוק רשומה אחת מ־known_projects שהבקשה עוסקת בה. "
         "ל־update החזר fact שהוא ציטוט רציף ומדויק של עובדה מדווחת בהודעה הנוכחית. "
         "החזר JSON בלבד: intent, subject (מחרוזת או null), areas (רשימת מחרוזות), contact_ids (מזהי הרשומות שנבחרו), only_previous, steps, fact, openings, scenario, answer. "
         "שדות נדרשים שאינם רלוונטיים: subject=null, areas=[], departments=[], steps=[], answer=\"\". שדות אופציונליים שאינם רלוונטיים יהיו null, ובפרט scenario אם אין כל הנתונים. "
@@ -657,6 +669,125 @@ def _source_project_audit(message):
                      "procurement_routes": report.get("procurement_routes", {})}, detail)
 
 
+def _lifecycle_target(context, state, message, selected=None, item=None, *, use_context=False):
+    """Exact existing CRM identity; never let an ambiguous fresh name inherit a prior lead."""
+    from services.business_events.lifecycle import lifecycle_for_item
+    leads = [r for r in context.get("prospect_records", []) if r.get("id") and r.get("name")]
+    text = " ".join(message.split())
+    explicit = [r for r in leads if
+                (re.search(r"(?<![A-Za-z0-9_-])" + re.escape(r["id"]) + r"(?![A-Za-z0-9_-])", text)
+                 or re.search(r"(?<!\w)" + re.escape(r["name"]) + r"(?!\w)", text))]
+    if len({r["id"] for r in explicit}) > 1:
+        return None, "ambiguous"
+    chosen = [r for r in leads if selected and selected in (r["id"], r["name"])]
+    if selected and not chosen:
+        exact_items = [r for r in context.get("actions", []) if r.get("subject") == selected]
+        if len(exact_items) == 1:
+            gate = lifecycle_for_item(context, exact_items[0])
+            chosen = [r for r in leads if r["id"] == gate.get("lead_id")]
+    if selected and len(chosen) != 1:
+        return None, "unverified"
+    if explicit and chosen and explicit[0]["id"] != chosen[0]["id"]:
+        return None, "ambiguous"
+    if explicit or chosen:
+        lead = (explicit or chosen)[0]
+        return lead, None
+    if use_context:
+        remembered = state.get("subject")
+        matches = [r for r in leads if r["name"] == remembered or r["id"] == remembered]
+        if len(matches) == 1:
+            return matches[0], None
+        if item and remembered and item.get("subject") == remembered:
+            gate = lifecycle_for_item(context, item)
+            matches = [r for r in leads if r["id"] == gate.get("lead_id")]
+            if len(matches) == 1:
+                return matches[0], None
+        if len(matches) > 1:
+            return None, "ambiguous"
+    return None, None
+
+
+def _lifecycle_reply(context, lead=None, *, check_documents=False):
+    from services.business_events.lifecycle import owner_lifecycle_view, OWNER_STAGE_LABELS, check_owner_lifecycle_documents
+    result = owner_lifecycle_view(context, lead["id"] if lead else None)
+    if result["status"] == "blocked":
+        return _error("שלבי העסקה לא אומתו מול ה-CRM החי. אין להסיק חתימה, גבייה או רווח.", 503)
+    if check_documents and not lead:
+        return _error("לאיזו עסקה לבדוק אסמכתאות מקור? נדרש ליד יחיד.", 422)
+    if lead:
+        lines = [lead["name"], "שלב מתועד: " + OWNER_STAGE_LABELS[result["recorded_stage"]]]
+        if result.get("candidate_stage"):
+            lines.append("מועמד לפי תיעוד QA: " + OWNER_STAGE_LABELS[result["candidate_stage"]] + " — טרם אומתו מסמכי המקור.")
+        if result.get("gate_status") == "hold_attestation_invalid":
+            lines.append("ראיית המעבר אינה תקינה; אין להתקדם על פיה.")
+        lines.append("הצעד הבא: " + result["next_action"])
+        lines.append("גבייה ורווח בפועל לא אומתו; אין אישור להתחייב או לשחרר ייצור.")
+        if check_documents:
+            proof=check_owner_lifecycle_documents(context,lead["id"])
+            result["document_check"]=proof
+            if proof["status"]=="source_bytes_matched":
+                lines.append(f"טביעות המקור של {proof['verified_count']} מסמכים בשלב האחרון תואמות; עדיין נדרשת בדיקת תוכן עצמאית, לא הכרה כספית.")
+            else:
+                lines.append("אסמכתאות המקור לא אומתו: " + str(proof.get("reason") or "חסר מקור") + ".")
+    else:
+        stages = result["stage_counts"]
+        lines = [f"מצב עסקאות לפי {result['rows_scanned']} רשומות CRM שנבדקו (לא מספר חוזים):",
+                 f"הצעות שדווחו כנשלחו: {stages.get('quote_reported_sent', 0)}; קבלה שדווחה: {stages.get('quote_reported_received', 0)}.",
+                 f"שרשראות עם מועמד מתועד לפי QA: {sum(result['attested_candidate_counts'].values())}.",
+                 "לא אומתו אסמכתאות חתימה, גבייה או רווח בפועל במנגנון שלבי העסקה. "
+                 "אין להסיק מכך שלא התקבל כסף; דרושות אסמכתאות תשלום ומועדים לפי עסקה."]
+    return _receipt({"intent": "owner_lifecycle_source", "source_read_only": True,
+                     "lifecycle": result}, "\n".join(lines), lead["name"] if lead else None)
+
+
+def _source_lifecycle_reply(message, state, context):
+    """Fast source tool for unambiguous short factual questions; all other
+    wording still goes through the free-form planner, not a command grammar."""
+    query = _topic_words(message)
+    if not re.search(r"חסר|שלב הבא|מצב העסקה|התקנ|ייצור|שיל|מקדמ|נחתם|להזמין|נכנס|גבינו|רווח|חתומ|גבייה|צריך לשלם|צפוי להיכנס|אסמכת", query):
+        return None
+    # Only explicit short queries. Statements such as "הוא שילם" or
+    # "נחתם" without a question mark are not interpreted as a query.
+    lead, error = _lifecycle_target(context, state, message, use_context=True)
+    if lead:
+        for value in (lead["name"], lead["id"]):
+            query = query.replace(_topic_words(value), "").strip()
+        query = re.sub(r"\b(?:של|אצל|לגבי)\s*$", "", query).strip()
+    if query in {"אמת אסמכתאות","בדוק אסמכתאות","יש אסמכתאות","מה הראיות"} and (lead or error):
+        if error:
+            return _error("לא זוהתה עסקה ייחודית. ציין לקוח אחד או מזהה ליד.", 422)
+        return _lifecycle_reply(context,lead,check_documents=True)
+    contextual = re.fullmatch(
+        r"מה חסר(?: כדי לסגור)?|מה השלב הבא|מה מצב העסקה|מה עם ההתקנה|מה עם הייצור|"
+        r"(?:האם )?(?:הוא |הם )?(?:כבר )?שיל(?:ם|מו)|(?:האם )?קיבלנו(?: כבר)? מקדמה|"
+        r"(?:האם )?נחתם(?: כבר)?|אפשר להזמין|אפשר להתחיל ייצור|אפשר להתקין|"
+        r"כמה (?:נכנס|גבינו|הרווחנו|כסף נכנס)|מה הרווח", query)
+    is_question = ("?" in message or "？" in message or query.startswith(("מה ", "כמה ", "האם ", "אפשר ")))
+    if contextual and is_question and (lead or error):
+        if error:
+            return _error("לא זוהתה עסקה ייחודית. ציין לקוח אחד או מזהה ליד.", 422)
+        return _lifecycle_reply(context, lead)
+    if query in {"מי צריך לשלם לי", "מי צריך לשלם", "איזה עסקאות חתומות", "מה מצב הגבייה בעסקאות"}:
+        return _lifecycle_reply(context)
+    # Portfolio facts use the existing live dashboard fields, with their
+    # reported (not accounting-verified) status; one metric, not a long report.
+    metric = {"כמה נכנס":"collected", "כמה כסף נכנס":"collected", "כמה גבינו":"collected",
+              "כמה הרווחנו":"actual_profit", "מה הרווח":"actual_profit",
+              "כמה צפוי להיכנס":"expected_collection"}.get(query)
+    if metric and not lead:
+        dashboard = context.get("dashboard_metrics") or {}
+        row = (dashboard.get("metrics") or {}).get(metric)
+        if (context.get("source_freshness") != "verified_same_version"
+                or dashboard.get("status") != "source_recorded_only" or not isinstance(row, dict)
+                or not all(k in row for k in ("label","value","ref"))):
+            return _error("המדד המדווח בלוח הבקרה לא אומת. לא יוצג סכום משוער.", 503)
+        return _receipt({"intent": "owner_source_kpi_only", "source_read_only": True},
+                        f"{row['label']}: {row['value']} — {row.get('basis') or 'כפי שנרשם במקור'} ({row['ref']}). "
+                        f"מועד דיווח: {dashboard.get('reported_date') or 'לא אומת'}. "
+                        "נתון מדווח מלוח הבקרה, לא אימות חשבונאי או אסמכתת בנק.")
+    return None
+
+
 def _source_kpi_reply(message, context):
     if _topic_words(message) not in {"מה מצב העסק", "הצג תמונת מצב", "מה מצב הכספים",
                                     "הצג מדדים עסקיים", "מה מצב הרווחיות"}:
@@ -745,6 +876,9 @@ def _respond_context(message, state, source, context, source_ref):
             if not data:
                 return _error("סקירת ההנהלה טרם אומתה.", 503)
             return _receipt(data, data["message"])
+        lifecycle = _source_lifecycle_reply(message, state, context)
+        if lifecycle is not None:
+            return lifecycle
         kpi = _source_kpi_reply(message, context)
         if kpi is not None:
             return kpi
@@ -877,7 +1011,7 @@ def _respond_context(message, state, source, context, source_ref):
                         detail or "לא התקבלה תוצאת תמחור מאומתת.", item["subject"] if item else None)
     answer = _model_answer(message, state, context, candidates, item, tool_results=results)
     if answer and answer.get("answer"):
-        receipts = [result["detail"] for result in results if result["tool"] in {"update", "external_action"}]
+        receipts = [result["detail"] for result in results if result["tool"] in {"update", "external_action", "lifecycle", "lifecycle_evidence"}]
         reply = "\n\n".join([answer["answer"], *filter(None, receipts)])
         if web:
             review = _review_generated_reply(source, context, items, message, answer, reply,
@@ -899,6 +1033,12 @@ def _respond_context(message, state, source, context, source_ref):
 
 def _execute_plan(plan, source, context, items, item, state, message, *, source_ref=SOURCE_REF):
     route = plan["intent"]
+    if route in {"lifecycle", "lifecycle_evidence"}:
+        lead, error = _lifecycle_target(context, state, message, selected=plan.get("subject"),
+                                        item=item, use_context=bool(plan.get("subject")))
+        if error:
+            return _error("לא זוהתה עסקה ייחודית. ציין לקוח אחד או מזהה ליד.", 422)
+        return _lifecycle_reply(context, lead, check_documents=route=="lifecycle_evidence")
     requested = plan.get("departments")
     roles = tuple(dict.fromkeys(role for role in (requested or [])[:4] if role in ROLES[:-1])) if isinstance(requested, list) else ()
     selected = plan.get("subject")
@@ -1055,6 +1195,15 @@ def _execute_plan(plan, source, context, items, item, state, message, *, source_
         if notes and "אימות מערכת בלבד" not in notes[-1] and "אימות שיחה עסקית" not in notes[-1]:
             text += f"\nעדכון שנרשם ב־CRM · {_short(notes[-1], 170)}"
         text += f"\n\nהצעד הבא\n{_short(item['action'], 205)}"
+        if source_ref == "ashbelos:owner-console":
+            from services.business_events.lifecycle import lifecycle_for_item, owner_lifecycle_view, OWNER_STAGE_LABELS
+            gate = lifecycle_for_item(context, item)
+            if gate.get("lead_id"):
+                view = owner_lifecycle_view(context, gate["lead_id"])
+                if view["status"] == "source_recorded_only":
+                    text += "\nשלב מתועד בשרשרת: " + OWNER_STAGE_LABELS[view["recorded_stage"]]
+                    text += ". שער הבא: " + view["next_action"] + " גבייה ורווח לא אומתו."
+                    data = {**data, "lifecycle": view}
         return _receipt(data, text, item["subject"])
 
     result = {"intent": f"business_{route}"}
@@ -1138,6 +1287,8 @@ def _web_evidence(response, status, source, context):
         evidence["planner_calls"] = list(context["owner_planner_receipts"])
     if data.get("pricing_source_version"):
         evidence["pricing_source_version"] = data["pricing_source_version"]
+    if data.get("lifecycle"):
+        evidence["lifecycle"] = data["lifecycle"]
     ids = list(dict.fromkeys([*(data.get("event_ids") or []),
                               *([data["event_id"]] if data.get("event_id") else [])]))
     advice = []

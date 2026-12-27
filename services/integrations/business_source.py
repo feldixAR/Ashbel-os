@@ -334,13 +334,17 @@ def interpret_snapshot(payload: dict, spreadsheet_id: str, fetched_at: str) -> d
     fingerprint = (payload["snapshot_sha256"] if coverage else
                    hashlib.sha256(json.dumps(ranges, ensure_ascii=False,
                                              sort_keys=True).encode()).hexdigest())
-    from services.business_events.lifecycle import canonical_lifecycle
+    from services.business_events.lifecycle import canonical_lifecycle, lifecycle_document_manifest
     lifecycle_by_lead = {}
+    lifecycle_document_manifests = {}
     if coverage:
         for row in leads:
             gate = canonical_lifecycle(row, spreadsheet_id, fingerprint, fetched_at, snapshot_complete=True)
             if gate.get("lead_id"):
                 lifecycle_by_lead[gate["lead_id"]] = gate
+                manifest = lifecycle_document_manifest(row, fetched_at, gate)
+                if manifest:
+                    lifecycle_document_manifests[gate["lead_id"]] = manifest
     pilot = _pilot_gate(ranges[2].get("values", []) if len(ranges) == 3 else [], fingerprint)
     decisions, actions = [], []
     capacity_blocked = False
@@ -468,6 +472,7 @@ def interpret_snapshot(payload: dict, spreadsheet_id: str, fetched_at: str) -> d
             "lead_followups": _scheduled_lead_followups(leads, work, today, fingerprint),
             "prospect_records": prospect_records,
             "lifecycle_by_lead": lifecycle_by_lead,
+            "lifecycle_document_manifests": lifecycle_document_manifests,
             "proposal_lead_facts": lead_facts, "proposal_lead_facts_limit": 25,
             "proposal_lead_facts_total": len(proposal_rows),
             "proposal_lead_facts_truncated": max(0, len(proposal_rows) - len(lead_facts)),
