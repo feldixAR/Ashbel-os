@@ -298,10 +298,17 @@ with sync_playwright() as p:
     page.locator("#chatReset").click()
     page.get_by_text("מה תרצה לקדם היום?",exact=True).wait_for()
     for question in ("מה חסר כדי לסגור אצל משפחת בדיקה?", "הוא שילם?", "נחתם?", "אפשר להתחיל ייצור?", "כמה נכנס?"):
-        count=page.locator("#chatThread .business-chat-message").count()
+        count=page.locator("#chatThread .business-chat-message.owner").count()
         page.locator("#chatInput").fill(question)
-        page.locator("#chatSend").click()
-        page.wait_for_function("(n)=>document.querySelectorAll('#chatThread .business-chat-message').length===n+2",arg=count)
+        with page.expect_response(lambda response: "/api/owner/conversations/" in response.url
+                                  and response.url.endswith("/messages") and response.request.method=="POST") as pending:
+            page.locator("#chatSend").click()
+        response=pending.value
+        assert response.status==200, (question,response.status,response.text()[:500])
+        receipt=response.json()["data"]
+        assert receipt["evidence"]["lifecycle"]["lead_id"]=="SYNTHETIC-CASE", (question,receipt)
+        page.wait_for_function("""(n)=>Array.from(document.querySelectorAll('#chatThread .business-chat-message:not(.owner)'))
+             .filter(el=>el.textContent.includes('גבייה ורווח בפועל לא אומתו')).length===n+1""",arg=count)
         assert "גבייה ורווח בפועל לא אומתו" in page.locator("#chatThread .business-chat-message").last.inner_text()
         assert "הצעד הבא" in page.locator("#chatThread .business-chat-message").last.inner_text()
         assert "64000" not in page.locator("#chatThread .business-chat-message").last.inner_text()
