@@ -934,6 +934,11 @@ def test_short_real_owner_questions_use_existing_lifecycle_gate_and_isolated_con
     cid=new(client,csrf)
     questions=["מה חסר כדי לסגור אצל משפחת בדיקה?", "הוא שילם?", "נחתם?", "קיבלנו מקדמה?",
                "אפשר להתחיל ייצור?", "מה עם ההתקנה?", "כמה נכנס?", "כמה הרווחנו?"]
+    focused = {"הוא שילם?":"לא אומתה גבייה", "נחתם?":"לא אומתה חתימה",
+               "קיבלנו מקדמה?":"לא אומתה אסמכתת מקדמה",
+               "אפשר להתחיל ייצור?":"לא אומת אישור רכש",
+               "מה עם ההתקנה?":"לא אומתה התקנה",
+               "כמה נכנס?":"לא אומתה גבייה", "כמה הרווחנו?":"לא ניתן לקבוע רווח"}
     for q in questions:
         rr=send(client,csrf,cid,q)
         assert rr.status_code==200, (q,rr.json)
@@ -946,6 +951,8 @@ def test_short_real_owner_questions_use_existing_lifecycle_gate_and_isolated_con
         assert view["collected_ils"] is None and view["verified_contractor_profit_ils"] is None
         assert "גבייה ורווח בפועל לא אומתו" in reply["message"] and "3000000" not in reply["message"]
         assert view["source_write"] is False and view["external_execution"] is False
+        if q in focused:
+            assert focused[q] in reply["message"]
     r=send(client,csrf,cid,"בדוק אסמכתאות")
     assert r.status_code==200
     assert r.json["data"]["evidence"]["lifecycle"]["document_check"]["reason"]=="canonical_document_manifest_missing"

@@ -676,7 +676,7 @@ def _lifecycle_target(context, state, message, selected=None, item=None, *, use_
     text = " ".join(message.split())
     explicit = [r for r in leads if
                 (re.search(r"(?<![A-Za-z0-9_-])" + re.escape(r["id"]) + r"(?![A-Za-z0-9_-])", text)
-                 or re.search(r"(?<!\w)" + re.escape(r["name"]) + r"(?!\w)", text))]
+                 or re.search(r"(?<!\w)(?:ו?[לכבמ]|ו)?" + re.escape(" ".join(r["name"].split())) + r"(?!\w)", text))]
     if len({r["id"] for r in explicit}) > 1:
         return None, "ambiguous"
     chosen = [r for r in leads if selected and selected in (r["id"], r["name"])]
@@ -707,7 +707,7 @@ def _lifecycle_target(context, state, message, selected=None, item=None, *, use_
     return None, None
 
 
-def _lifecycle_reply(context, lead=None, *, check_documents=False):
+def _lifecycle_reply(context, lead=None, *, check_documents=False, focus=None):
     from services.business_events.lifecycle import owner_lifecycle_view, OWNER_STAGE_LABELS, check_owner_lifecycle_documents
     result = owner_lifecycle_view(context, lead["id"] if lead else None)
     if result["status"] == "blocked":
@@ -715,7 +715,10 @@ def _lifecycle_reply(context, lead=None, *, check_documents=False):
     if check_documents and not lead:
         return _error("לאיזו עסקה לבדוק אסמכתאות מקור? נדרש ליד יחיד.", 422)
     if lead:
-        lines = [lead["name"], "שלב מתועד: " + OWNER_STAGE_LABELS[result["recorded_stage"]]]
+        lines = [lead["name"]]
+        if focus:
+            lines.append(focus)
+        lines.append("שלב מתועד: " + OWNER_STAGE_LABELS[result["recorded_stage"]])
         if result.get("candidate_stage"):
             lines.append("מועמד לפי תיעוד QA: " + OWNER_STAGE_LABELS[result["candidate_stage"]] + " — טרם אומתו מסמכי המקור.")
         if result.get("gate_status") == "hold_attestation_invalid":
@@ -744,7 +747,7 @@ def _source_lifecycle_reply(message, state, context):
     """Fast source tool for unambiguous short factual questions; all other
     wording still goes through the free-form planner, not a command grammar."""
     query = _topic_words(message)
-    if not re.search(r"חסר|שלב הבא|מצב העסקה|התקנ|ייצור|שיל|מקדמ|נחתם|להזמין|נכנס|גבינו|רווח|חתומ|גבייה|צריך לשלם|צפוי להיכנס|אסמכת", query):
+    if not re.search(r"חסר|שלב הבא|מצב העסקה|התקנ|להתקין|ייצור|שיל|מקדמ|נחתם|להזמין|נכנס|גבינו|רווח|חתומ|גבייה|צריך לשלם|צפוי להיכנס|אסמכת", query):
         return None
     # Only explicit short queries. Statements such as "הוא שילם" or
     # "נחתם" without a question mark are not interpreted as a query.
@@ -766,7 +769,20 @@ def _source_lifecycle_reply(message, state, context):
     if contextual and is_question and (lead or error):
         if error:
             return _error("לא זוהתה עסקה ייחודית. ציין לקוח אחד או מזהה ליד.", 422)
-        return _lifecycle_reply(context, lead)
+        focus = None
+        if re.search(r"שיל(?:ם|מו)|כמה (?:נכנס|גבינו|כסף נכנס)", query):
+            focus = "לא אומתה גבייה; אין כאן אסמכתת תשלום."
+        elif "מקדמה" in query:
+            focus = "לא אומתה אסמכתת מקדמה."
+        elif "נחתם" in query:
+            focus = "לא אומתה חתימה על הסכם; הצעה אינה חוזה."
+        elif "ייצור" in query or "להזמין" in query:
+            focus = "לא אומת אישור רכש או שחרור לייצור."
+        elif "התקנ" in query or "להתקין" in query:
+            focus = "לא אומתה התקנה או ראיית בקרת איכות התקנה."
+        elif re.search(r"רווח", query):
+            focus = "לא ניתן לקבוע רווח בפועל ללא גבייה ועלויות מאומתות."
+        return _lifecycle_reply(context, lead, focus=focus)
     if query in {"מי צריך לשלם לי", "מי צריך לשלם", "איזה עסקאות חתומות", "מה מצב הגבייה בעסקאות"}:
         return _lifecycle_reply(context)
     # Portfolio facts use the existing live dashboard fields, with their
