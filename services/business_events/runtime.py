@@ -403,6 +403,19 @@ def process_event(event_id, context=None, clock=None):
                     **({"project_request_id": request_id, "trace_id": trace_id,
                         "executed_roles": sorted(departments)} if request_id else {}),
                 }
+        if event["source"] == "scheduled_management" and event["facts"].get("review_scope") == "portfolio":
+            from services.business_events.owner_decisions import goal_progress
+            progress = goal_progress(context, context.get("governing_spec") or {},
+                                     decision.get("priority_items") or [])
+            decision["goal_progress"] = progress
+            if decision.get("review_message"):
+                if progress["status"] == "baseline_evidence_required":
+                    decision["review_message"] += (
+                        "\nיעד חודשי: 100,000 ₪; רווח בפועל ופער ליעד טרם אומתו. "
+                        "סקירה שבועית נשמרה עם חסרי מקור, אחראים ומועדים פנימיים; "
+                        "אין יעד פעילות כמותי או ביצוע מאומת.")
+                else:
+                    decision["review_message"] += "\nבקרת יעד חסומה: מקור או גרסת אפיון לא אומתו."
         auditor = _run_role('auditor', event, context, trace_id, {'departments': departments, 'ceo_decision': decision, 'trace_id': trace_id})
         # Genuine specialists are supplementary and can never override native
         # permission/cost QA or mutate the source of truth. Each completed

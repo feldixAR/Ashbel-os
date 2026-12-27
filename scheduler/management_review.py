@@ -117,8 +117,30 @@ def _background_evidence(stored):
                             "attested_candidate_stage", "evidence_hash")} for item in samples],
                 "sample_omitted": omitted, "financial_recognition": False,
                 "external_execution": False}}
+    # Expose bounded goal-review evidence without copying customer actions into receipts.
+    progress = decision.get("goal_progress") or {}
+    goals = {}
+    if (progress.get("status") == "baseline_evidence_required"
+            and progress.get("source_fingerprint") == facts["snapshot_sha256"]
+            and progress.get("source_version") == facts["source_version"]
+            and progress.get("spec_revision") == facts["spec_revision"]
+            and progress.get("external_execution") is False
+            and progress.get("source_write") is False):
+        weekly = progress.get("weekly_review") or {}
+        goals = {"goal_review": {
+            "status": progress["status"], "baseline_due": progress.get("baseline_due"),
+            "week_start": weekly.get("week_start"), "week_end": weekly.get("week_end"),
+            "monthly_profit_goal_ils": progress.get("monthly_profit_goal_ils"),
+            "monthly_profit_actual_ils": progress.get("monthly_profit_actual_ils"),
+            "profit_gap_ils": progress.get("profit_gap_ils"),
+            "activity_quota": weekly.get("activity_quota"),
+            "metric_states": {k: v.get("state") for k, v in weekly.get("metrics", {}).items()},
+            "daily_priority_count": len(progress.get("daily_priorities", [])),
+        }}
+    elif progress.get("status") == "blocked":
+        goals = {"goal_review": {"status": "blocked"}}
     # Bounded decision receipt: no customer names, contacts, history or raw prompts.
-    return {**lifecycle_receipt, "background_review_verified": True, "qa_passed": True,
+    return {**lifecycle_receipt, **goals, "background_review_verified": True, "qa_passed": True,
             "review_scope": facts.get("review_scope", "portfolio"),
             "decision_code": decision.get("code"), "decision_refs": refs,
             "source_version": facts["source_version"], "spec_revision": facts["spec_revision"],

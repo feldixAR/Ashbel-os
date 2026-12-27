@@ -397,6 +397,12 @@ class DepartmentExpert(BaseAgent):
                                    or reconciliation.get("trace_id") != previous.get("trace_id")
                                    or any(not item.get("task_id") for item in departments.values())):
                     violations.append("project_review_trace_mismatch")
+            if event.get("source") == "scheduled_management" and facts.get("review_scope") == "portfolio":
+                from services.business_events.owner_decisions import goal_progress
+                expected_progress = goal_progress(context, context.get("governing_spec") or {},
+                                                  decision.get("priority_items") or [])
+                if decision.get("goal_progress") != expected_progress:
+                    violations.append("goal_progress_evidence_mismatch")
             if facts.get('project_request_id') and (decision.get('review_scope') != facts.get('review_scope', 'portfolio')
                                                      or any(not item.get('task_id') for item in departments.values())):
                 violations.append('project_review_decision_trace_mismatch')

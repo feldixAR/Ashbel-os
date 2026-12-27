@@ -97,3 +97,114 @@ def overview(context, spec):
                 measure="לתעד מקור, פניות עם תוכנית, הצעות, סגירות ורווח אחרי עלות שיווק וזמן עבודה. אם אין פנייה מתאימה בשבוע, לעצור ולשנות מסר. אין נתוני המרה מאומתים להשוואת ערוצים.",
                 draft=draft,
                 date=context.get("as_of_date_il"), revision=spec["revision"])
+
+
+def goal_progress(context, spec, priorities):
+    """One read-only projection in the existing management event, not a new queue.
+
+    A fresh read verifies what the dashboard records, not accounting truth.
+    Activity quotas are intentionally withheld until economics/capacity are proven.
+    """
+    from datetime import date, timedelta
+
+    fingerprint = context.get("snapshot_sha256")
+    dashboard = context.get("dashboard_metrics") or {}
+    policy = spec.get("text", "")
+    if (context.get("health") != "read_ok" or not fingerprint
+            or context.get("source_freshness") != "verified_same_version"
+            or not context.get("source_version")
+            or spec.get("health") != "read_ok" or not spec.get("revision")
+            or not all(token in policy for token in (
+                "שגרת עבודה להשגת היעד העסקי", "31.12.2026", "15.2.2027",
+                "10.5.2027", "100,000"))
+            or dashboard.get("status") != "source_recorded_only"
+            or dashboard.get("snapshot_sha256") != fingerprint):
+        return {"status": "blocked", "reason": "goal_source_or_policy_unverified",
+                "external_execution": False, "source_write": False}
+    try:
+        today = date.fromisoformat(context["as_of_date_il"])
+    except (ValueError, KeyError, TypeError):
+        return {"status": "blocked", "reason": "goal_review_date_unverified",
+                "external_execution": False, "source_write": False}
+    sunday = today - timedelta(days=(today.weekday() + 1) % 7)
+    thursday = sunday + timedelta(days=4)
+    deadline = min(thursday, date(2026, 12, 31)) if today <= date(2026, 12, 31) else thursday
+    # After Thursday, use the next workday for newly proposed internal work.
+    if deadline < today:
+        deadline = sunday + timedelta(days=7)
+    items, seen = [], set()
+    for item in priorities[:3]:
+        evidence = item.get("evidence") or {}
+        ref = evidence.get("range", "")
+        if (ref in seen or evidence.get("snapshot_sha256") != fingerprint
+                or not re.fullmatch(r"'(?:תור עבודה|לידים)'!A(\d+):[A-Z]+\1", ref)
+                or item.get("disposition") != "actionable" or item.get("blocked_reasons")):
+            continue
+        seen.add(ref)
+        items.append({
+            "ref": ref, "owner": _public_text(item.get("owner") or "לשכה — לאמת אחראי", 160),
+            "internal_due": (today if today <= thursday else sunday + timedelta(days=7)).isoformat(),
+            "recorded_due": _public_text(item.get("due") or "לא תועד", 160),
+            "recorded_status": _public_text(item.get("status") or "לא תועד", 160),
+            "deliverable": "ראיה אחת לצעד הרשום או חסם מנומק באותה רשומה",
+            "next_action": _public_text(item.get("action") or "לאמת צעד קיים"),
+            "execution": "not_verified", "outreach_authorized": False,
+        })
+    fields = {
+        "records": ("CRM", "לאמת סטטוס ותקופת מדידה של רשומות"),
+        "delivered_historical": ("מכירות", "להצליב הצעות שנמסרו בתקופה עם אסמכתאות"),
+        "historical_proposals_value": ("מכירות", "לאמת צבר פעיל ושווי הצעות שקולות"),
+        "contracts": ("מכירות", "לבדוק חתימות ותאריך מול הצעות באותה תקופה"),
+        "revenue": ("כספים", "להצליב אסמכתאות הכנסה לפי מודל העסק"),
+        "gross_profit": ("כספים", "לאמת עלות ייצור, התקנה ותרומה לעסקה"),
+        "actual_profit": ("כספים", "לאמת הכנסות, עלויות ותקורות לחודש"),
+        "collected": ("כספים", "להצליב קבלות ובנק"),
+        "expected_collection": ("כספים", "לאמת אבני דרך חתומות ולוח גבייה"),
+        "cashflow": ("כספים", "לאמת יתרת פתיחה, תקבולים והתחייבויות לפי מועד"),
+        "owner_time": ("לשכה", "לתעד שעות בעלים בפועל לפי פרויקט ושבוע"),
+        "conversion": ("מכירות", "לאמת מונה ומכנה באותה תקופה ובאותה קבוצת לידים"),
+    }
+    metrics = {}
+    source_metrics = dashboard.get("metrics") or {}
+    for key, (owner, action) in fields.items():
+        row = source_metrics.get(key) or {}
+        ref = row.get("ref", "")
+        valid = bool(re.fullmatch(r"לוח בקרה!A(\d+):C\1", ref)
+                     and row.get("value") and row.get("basis"))
+        value = _public_text(row["value"], 200) if valid else None
+        missing = not valid or bool(re.search(r"לא אומת|לא ידוע|חסר|לא נמדד|לא ניתן", value or ""))
+        metrics[key] = {"recorded_value": value, "ref": ref if valid else None,
+                        "state": "missing" if missing else "source_recorded_only",
+                        "verified_actual": None, "owner": owner,
+                        "next_action": action, "internal_due": deadline.isoformat(),
+                        "weekly_target": "אסמכתה מתאימה או חסם מתועד; ללא יעד כמותי מומצא"}
+    pipeline = context.get("pipeline_counts") or {}
+    review = context.get("lead_review") or {}
+    pipeline_valid = (set(pipeline) == {"חדש", "מעקב", "אין מענה", "בטיפול", "הצעה נשלחה", "אחר"}
+                      and all(type(v) is int and v >= 0 for v in pipeline.values())
+                      and sum(pipeline.values()) == review.get("active_unclosed_records"))
+    # Even numerical entries in this dashboard are only source-recorded.
+    # No observation is promoted to revenue, conversion, profit or collection.
+    target = source_metrics.get("monthly_profit_target") or {}
+    target_matches = (str(target.get("value", "")).replace(",", "").replace(" ", "") == "100000")
+    return {
+        "status": "baseline_evidence_required", "as_of_date": today.isoformat(),
+        "source_fingerprint": fingerprint, "source_version": context["source_version"],
+        "spec_revision": spec["revision"], "reported_date": dashboard.get("reported_date"),
+        "baseline_due": "2026-12-31", "intermediate_due": "2027-02-15",
+        "monthly_profit_goal_ils": 100000, "goal_date": "2027-05-10",
+        "dashboard_target_matches_policy": target_matches, "monthly_profit_actual_ils": None,
+        "profit_gap_ils": None, "daily_priorities": items,
+        "weekly_review": {
+            "week_start": sunday.isoformat(), "week_end": thursday.isoformat(),
+            "metrics": metrics, "conversion_rate": None,
+            "crm_status_counts": pipeline if pipeline_valid else None,
+            "crm_status_counts_scope": "unclosed_source_records_not_verified_deals",
+            "activity_quota": None, "quota_reason": "נדרשים רווחיות וקיבולת מאומתות",
+            "allocation": "חזרות מתוארכות וצעד קיים לפני הרחבת צבר; כספים לאימות בסיס; לשכה למדידת זמן",
+            "capacity": context.get("capacity_state", "unknown"),
+            "marketing_paused": context.get("marketing_paused") is not False,
+            "performance_window_verified": False,
+        },
+        "external_execution": False, "source_write": False,
+    }

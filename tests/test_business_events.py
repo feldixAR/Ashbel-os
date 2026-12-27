@@ -1077,3 +1077,49 @@ def test_ceo_result_carries_deliberation_handoff_without_claiming_new_decision(m
     assert ("fixture advice" in decision["review_message"]) is verified
     assert output["source_writeback"]["status"] == "not_attempted"
     assert output["external_execution"] is False
+
+
+def test_scheduled_goal_review_persists_once_and_qa_rejects_invented_profit(monkeypatch):
+    """Existing durable management event, source record only; no business writes."""
+    from scheduler.management_review import run_management_review
+    from services.business_events.departments import DepartmentExpert
+    monkeypatch.setenv("ASHBEL_AI_SPECIALISTS_ENABLED", "false")
+    source = context()
+    source.update(spreadsheet_id="synthetic", fetched_at="2026-12-27T07:30:00+02:00",
+                  as_of_date_il="2026-12-27", source_freshness="verified_same_version",
+                  source_version="10", marketing_paused=True,
+                  governing_spec={"health": "read_ok", "revision": "v1.14",
+                                  "text": "שגרת עבודה להשגת היעד העסקי 31.12.2026 15.2.2027 10.5.2027 100,000"},
+                  source_coverage={name: {"sha256": "digest", "range_count": 2}
+                                   for name in ("לידים", "תור עבודה", "לוח בקרה")},
+                  lead_review={"identified_records": 859, "active_unclosed_records": 1,
+                               "missing_next_action": 0, "missing_followup_date": 0,
+                               "dated_due_today": 0, "dated_overdue": 0})
+    source["actions"][0]["evidence"]["snapshot_sha256"] = source["snapshot_sha256"]
+    source["actions"][0]["owner"] = "רכש"
+    source["dashboard_metrics"] = {
+        "status": "source_recorded_only", "snapshot_sha256": source["snapshot_sha256"],
+        "reported_date": "02.12.2026", "metrics": {
+            "records": {"value": "859", "basis": "מזהים", "ref": "לוח בקרה!A4:C4"},
+            "actual_profit": {"value": "לא ידוע", "basis": "אין אסמכתאות", "ref": "לוח בקרה!A13:C13"},
+            "monthly_profit_target": {"value": "100,000", "basis": "יעד", "ref": "לוח בקרה!A18:C18"}}}
+    receipt = run_management_review(source)
+    stored = rt.get_event(receipt["event_id"])
+    out = stored["output"]
+    progress = out["ceo_decision"]["goal_progress"]
+    assert receipt["status"] == "review_required"
+    assert receipt["goal_review"]["status"] == "baseline_evidence_required"
+    assert receipt["goal_review"]["profit_gap_ils"] is None
+    assert progress["weekly_review"]["metrics"]["actual_profit"]["state"] == "missing"
+    assert len(progress["daily_priorities"]) == 1
+    assert out["independent_auditor"]["passed"] and not out["external_execution"]
+    replay = run_management_review(source)
+    assert replay["duplicate"] and replay["event_id"] == receipt["event_id"]
+    assert replay["goal_review"] == receipt["goal_review"]
+    assert rt.get_event(receipt["event_id"])["output"]["ceo_decision"]["goal_progress"] == progress
+    from copy import deepcopy
+    forged = deepcopy(out["ceo_decision"])
+    forged["goal_progress"]["monthly_profit_actual_ils"] = 50000
+    audit = DepartmentExpert("auditor").analyze(stored, source, {
+        "departments": out["departments"], "ceo_decision": forged})
+    assert not audit["passed"] and "goal_progress_evidence_mismatch" in audit["violations"]

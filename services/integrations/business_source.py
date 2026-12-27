@@ -282,6 +282,14 @@ def _dashboard_metrics(rows, fingerprint):
                        "ref": f"לוח בקרה!A{n}:C{n}"}
     if set(result) != set(_DASHBOARD_METRICS.values()):
         return {"status": "not_verified", "metrics": {}}
+    # Optional row: retain owner-time evidence without making older source schemas invalid.
+    owner_time = [(n, r) for n, r in enumerate(rows[3:], 4)
+                  if r and r[0] == "זמן בעלים בפועל לשבוע"]
+    if len(owner_time) == 1:
+        n, r = owner_time[0]
+        if len(r) >= 3 and r[1] and r[2]:
+            result["owner_time"] = {"label": r[0], "value": str(r[1]), "basis": str(r[2]),
+                                    "ref": f"לוח בקרה!A{n}:C{n}"}
     # A fresh fetch does not make historical accounting figures current.
     stamp = re.search(r"נכון ל[־-]?(\d{2}\.\d{2}\.\d{4})", str(rows[1][0])) if rows[1] else None
     channels = {}
