@@ -10,15 +10,17 @@ from unittest.mock import patch
 SECRET = "synthetic-app-secret"
 PHONE = "123456789"
 VERIFY = "synthetic-verify-token"
+DISPLAY = "+972 50-000-0000"
 SENDER = "972500000000"
 MID = "wamid.synthetic-inbound"
 ENV = {"META_APP_SECRET": SECRET, "WA_PHONE_NUMBER_ID": PHONE,
        "WA_VERIFY_TOKEN": VERIFY, "WHATSAPP_PHONE_NUMBER_ID": "",
+       "ASHBEL_WHATSAPP_EXPECTED_DISPLAY_PHONE": DISPLAY,
        "WEBHOOK_VERIFY_TOKEN": "", "OS_API_KEY": "synthetic-api-key"}
 
 
-def payload(message=None, status=None, phone=PHONE):
-    value = {"metadata": {"phone_number_id": phone}, "messaging_product": "whatsapp"}
+def payload(message=None, status=None, phone=PHONE, display_phone=DISPLAY):
+    value = {"metadata": {"phone_number_id": phone, "display_phone_number": display_phone}, "messaging_product": "whatsapp"}
     if message is not None:
         value["messages"] = [{"from": SENDER, "id": MID, "timestamp": "1780000000",
                               "type": "text", "text": {"body": message}}]
@@ -94,9 +96,12 @@ class TestSignedWhatsAppIngress(unittest.TestCase):
     def test_no_secret_bad_signature_foreign_phone_no_receipt(self):
         with patch.dict(os.environ, {"META_APP_SECRET": ""}):
             self.assertEqual(self.post(payload("test")).status_code, 503)
+        with patch.dict(os.environ, {"ASHBEL_WHATSAPP_EXPECTED_DISPLAY_PHONE": ""}):
+            self.assertEqual(self.post(payload("test")).status_code, 503)
         self.assertEqual(self.post(payload("test"), signature="").status_code, 401)
         self.assertEqual(self.post(payload("test"), signature="sha256=" + "0" * 64).status_code, 401)
         self.assertEqual(self.post(payload("test", phone="999999999")).status_code, 400)
+        self.assertEqual(self.post(payload("test", display_phone="+972 51-000-0000")).status_code, 400)
         with self.db() as session:
             self.assertEqual(session.query(self.model).count(), 0)
 
@@ -117,6 +122,8 @@ class TestSignedWhatsAppIngress(unittest.TestCase):
         self.assertEqual(status.status_code, 200)
         self.assertNotIn(VERIFY, status.data.decode())
         self.assertNotIn(SECRET, status.data.decode())
+        self.assertNotIn(PHONE, status.data.decode())
+        self.assertNotIn(DISPLAY, status.data.decode())
         self.assertTrue(status.json["signed_ingress_configured"])
 
     def test_inbound_customer_text_is_receipt_only_and_idempotent(self):

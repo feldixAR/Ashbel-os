@@ -37,8 +37,25 @@ def _configured_phone():
     return value if re.fullmatch(r"[0-9]{5,30}", value) else ""
 
 
+def _normalize_display_phone(value):
+    """Only an explicitly scoped Israeli business number in E.164 form."""
+    if not isinstance(value, str) or not re.fullmatch(r"\+?[0-9][0-9 ()-]{6,24}", value.strip()):
+        return ""
+    digits = re.sub(r"\D", "", value)
+    if digits.startswith("0"):
+        digits = "972" + digits[1:]
+    return digits if re.fullmatch(r"972[1-9][0-9]{8}", digits) else ""
+
+
+def _configured_display_phone():
+    # The owner-approved current business phone must be set only after
+    # independently verifying the configured Meta phone ID maps to it.
+    return _normalize_display_phone(os.getenv("ASHBEL_WHATSAPP_EXPECTED_DISPLAY_PHONE", ""))
+
+
 def signed_webhook_ready():
-    return bool(os.getenv("META_APP_SECRET", "").strip() and _configured_phone() and _verification_token())
+    return bool(os.getenv("META_APP_SECRET", "").strip() and _configured_phone()
+                and _configured_display_phone() and _verification_token())
 
 
 def _valid_signature(raw, signature, secret):
@@ -65,7 +82,7 @@ def verify_whatsapp_webhook():
     return _error("verification failed", 403)
 
 
-def _scoped_event_count(payload, phone):
+def _scoped_event_count(payload, phone, display_phone):
     """Reject malformed/foreign message envelopes before any processing."""
     if not isinstance(payload, dict) or payload.get("object") != "whatsapp_business_account":
         raise ValueError("invalid_webhook_envelope")
@@ -81,7 +98,9 @@ def _scoped_event_count(payload, phone):
             if not isinstance(change, dict) or change.get("field") != "messages":
                 raise ValueError("unexpected_webhook_field")
             value = change.get("value")
-            if not isinstance(value, dict) or value.get("metadata", {}).get("phone_number_id") != phone:
+            metadata = value.get("metadata") if isinstance(value, dict) else None
+            if (not isinstance(metadata, dict) or metadata.get("phone_number_id") != phone
+                    or _normalize_display_phone(metadata.get("display_phone_number")) != display_phone):
                 raise ValueError("foreign_webhook_phone")
             for name in ("messages", "statuses"):
                 items = value.get(name, [])
@@ -99,7 +118,8 @@ def _scoped_event_count(payload, phone):
 def receive_whatsapp_event():
     """Authenticate the exact bytes and phone; persist existing inbox receipts."""
     secret, phone = os.getenv("META_APP_SECRET", "").strip(), _configured_phone()
-    if not secret or not phone:
+    display_phone = _configured_display_phone()
+    if not secret or not phone or not display_phone:
         return _error("webhook not configured", 503)
     if request.content_length is not None and request.content_length > MAX_WEBHOOK_BYTES:
         return _error("webhook too large", 413)
@@ -110,7 +130,7 @@ def receive_whatsapp_event():
         return _error("invalid webhook signature", 401)
     try:
         payload = request.get_json(silent=True)
-        expected = _scoped_event_count(payload, phone)
+        expected = _scoped_event_count(payload, phone, display_phone)
         events = wa_business.parse_events(payload)
         if len(events) != expected:
             return _error("webhook normalization incomplete", 400)

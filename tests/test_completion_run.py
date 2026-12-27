@@ -274,24 +274,45 @@ def test_whatsapp_routes_do_not_send_messages(client, monkeypatch):
     assert send_data["approval_required"] is True
     assert send_data["sent_outreach"] is False
 
-    webhook = client.post("/api/whatsapp/webhook", json={
-        "entry": [{
-            "changes": [{
-                "value": {
-                    "messages": [{
-                        "from": "0501234567",
-                        "id": "wamid.safe",
-                        "type": "text",
-                        "text": {"body": "status"},
-                    }]
-                }
-            }]
-        }]
-    })
+    # The legacy fixture previously expected an unsigned callback to execute
+    # the owner-command path. Customer ingress is now a signed receipt only.
+    monkeypatch.delenv("META_APP_SECRET", raising=False)
+    webhook = client.post("/api/whatsapp/webhook", json={})
+    assert webhook.status_code == 503
+
+    import hashlib
+    import hmac
+    import json
+    secret = "synthetic-completion-secret"
+    phone = "123456789"
+    display = "+972 50-000-0000"
+    for key, value in {
+        "META_APP_SECRET": secret,
+        "WA_PHONE_NUMBER_ID": phone,
+        "WHATSAPP_PHONE_NUMBER_ID": "",
+        "ASHBEL_WHATSAPP_EXPECTED_DISPLAY_PHONE": display,
+    }.items():
+        monkeypatch.setenv(key, value)
+    raw = json.dumps({
+        "object": "whatsapp_business_account",
+        "entry": [{"changes": [{"field": "messages", "value": {
+            "metadata": {"phone_number_id": phone, "display_phone_number": display},
+            "messages": [],
+        }}]}],
+    }).encode()
+    # Even configured ingress must reject unsigned requests.
+    assert client.post("/api/whatsapp/webhook", data=raw,
+                       content_type="application/json").status_code == 401
+    signature = "sha256=" + hmac.new(secret.encode(), raw, hashlib.sha256).hexdigest()
+    webhook = client.post("/api/whatsapp/webhook", data=raw,
+                          content_type="application/json",
+                          headers={"X-Hub-Signature-256": signature})
     assert webhook.status_code == 200
-    webhook_data = webhook.get_json()
-    assert webhook_data["dry_run"] is True
+    webhook_data = webhook.get_json()["data"]
     assert webhook_data["sent_outreach"] is False
+    assert webhook_data["owner_command_executed"] is False
+    assert webhook_data["crm_written"] is False
+
 
 
 def test_approved_outreach_task_stays_draft_only(client, monkeypatch):

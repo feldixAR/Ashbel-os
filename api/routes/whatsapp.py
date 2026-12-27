@@ -4,7 +4,8 @@ import os
 from services.integrations.whatsapp_client import WhatsAppClient
 from api.middleware import require_auth
 from api.routes.webhooks import (verify_whatsapp_webhook, receive_whatsapp_event,
-                                  signed_webhook_ready, _configured_phone, _verification_token)
+                                  signed_webhook_ready, _configured_phone, _verification_token,
+                                  _configured_display_phone)
 
 whatsapp_bp = Blueprint("whatsapp", __name__)
 
@@ -42,7 +43,8 @@ def send_message():
 def whatsapp_status():
     token_configured = bool(os.getenv("WHATSAPP_ACCESS_TOKEN") or os.getenv("WA_ACCESS_TOKEN"))
     return jsonify({
-        "phone_number_id":      _configured_phone() or None,
+        "phone_id_configured":  bool(_configured_phone()),
+        "display_phone_scope_configured": bool(_configured_display_phone()),
         "token_configured":     token_configured,
         "webhook_verification_configured": bool(_verification_token()),
         "signed_ingress_configured": signed_webhook_ready(),
