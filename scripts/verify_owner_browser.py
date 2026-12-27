@@ -47,6 +47,44 @@ owner_chat._review = Mock(return_value={"intent": "business_review", "event_id":
 def fixture_event(eid):
     import hashlib
     review = owner_chat._review.call_args
+    if review.kwargs.get("question") == "סקירת הנהלה מלאה":
+        from services.business_events.ai_specialists import ROLES
+        selected = [r for r in ROLES if r != "marketing"]
+        revisions = {r: dict(role=r, status="completed_advice_only", provider="openai",
+                             model="fixture-model", task_id="revision-"+r,
+                             provider_response_id="response-revision-"+r,
+                             assessment="בדיקת מחלקה: "+r, next_action="בדיקה פנימית",
+                             missing=[], evidence_refs=["A1"], revision_reason="ממצא משותף")
+                     for r in selected}
+        initial = {r: {**v, "task_id": "initial-"+r, "provider_response_id": "response-initial-"+r,
+                       "assessment": "המלצה ראשונה "+r} for r,v in revisions.items()}
+        message = "הכרעת הנהלה משולבת אחרי דיון"
+        digest = hashlib.sha256(message.encode()).hexdigest()
+        return {"source": "fixture-source", "source_ref": "ashbelos:owner-console",
+                "trace_id": "fixture-council", "status": "analyzed",
+                "facts": {"spec_revision": "fixture-v1", "snapshot_sha256": "fixture-crm",
+                          "review_scope": "portfolio", "owner_question": "סקירת הנהלה מלאה",
+                          "review_roles": list(ROLES)},
+                "output": {"source_fingerprint": "fixture-crm", "external_execution": False,
+                           "source_writeback": {"status": "not_attempted"},
+                           "departments": {r:{} for r in ROLES}, "independent_auditor": {"passed": True},
+                           "ai_specialists": {"status": "qa_verified_advice_only", "external_execution": False,
+                               "source_fingerprint": "fixture-crm",
+                               "coverage": {"reviewed_refs": ["A1"], "selected_roles": selected,
+                                            "requested_roles": list(ROLES), "role_scope": "full_existing_contracts",
+                                            "blocked_roles": {"marketing": "marketing_paused"},
+                                            "record_scope": "whole_selected_work_records_contact_redacted", "record_digest": "digest"},
+                               "specialists": revisions,
+                               "qa": {"provider": "openai", "model": "fixture-model", "status": "provider_checked",
+                                      "task_id": "council-qa", "provider_response_id": "council-qa-response",
+                                      "passed": True, "ceo_passed": True, "ceo_draft_sha256": digest},
+                               "deliberation": {"status": "qa_verified_ceo_synthesis", "initial": initial,
+                                                "revisions": revisions, "open_questions": [],
+                                                "ceo_synthesis": {"status": "completed_proposal_only",
+                                                    "provider": "openai", "model": "fixture-model",
+                                                    "task_id": "council-ceo", "provider_response_id": "council-ceo-response",
+                                                    "message": message, "proposal_sha256": digest, "external_execution": False,
+                                                    "revision_task_ids": {r:v["task_id"] for r,v in revisions.items()}}}}}}
     draft_digest = hashlib.sha256(review.args[1]["owner_ceo_draft"].encode()).hexdigest()
     event = {"source": "fixture-source", "source_ref": "ashbelos:owner-console",
              "trace_id": "fixture-trace", "status": "analyzed",
@@ -174,6 +212,22 @@ with sync_playwright() as p:
     page.get_by_role("button", name="כספים", exact=True).click()
     assert "חסרים נתוני גבייה" in page.locator("#deskBody").inner_text()
     page.locator("#deskClose").click()
+    review_count = owner_chat._review.call_count
+    page.locator("#chatInput").fill("סקירת הנהלה מלאה")
+    page.locator("#chatSend").click()
+    page.locator("#chatThread .business-chat-message").filter(has_text="הכרעת הנהלה משולבת אחרי דיון").wait_for()
+    assert owner_chat._review.call_count == review_count + 1
+    page.reload()
+    page.locator("#chatThread .business-chat-message").filter(has_text="הכרעת הנהלה משולבת אחרי דיון").wait_for()
+    page.locator("#deskOpen").click()
+    page.get_by_role("button", name="שיווק ואסטרטגיה", exact=True).click()
+    assert "שיווק מושהה לפי מדיניות העסק — לא הופעל." in page.locator("#deskBody").inner_text()
+    assert "בדיקת מחלקה: strategy" in page.locator("#deskBody").inner_text()
+    page.get_by_role("button", name="כספים", exact=True).click()
+    assert "המלצה ראשונה finance" in page.locator("#deskBody").inner_text()
+    assert "ממצא משותף" in page.locator("#deskBody").inner_text()
+    assert owner_chat._review.call_count == review_count + 1
+    page.locator("#deskClose").click()
     from PIL import Image
     from io import BytesIO
     image = BytesIO()
@@ -200,5 +254,6 @@ with sync_playwright() as p:
     page.locator("#deskClose").click()
     assert page.evaluate("document.documentElement.scrollWidth <= innerWidth+1")
     assert not errors, errors
-    print("PASS: real mobile and desktop browser UI; auth, free text, follow-up, correction, new context, reload, same-ID transport retry, no stored key, logout. ACTUAL OWNER ROUTES AND SQLITE; CRM/POLICY/MODEL FIXTURES ONLY.")
+    print("PASS: real mobile and desktop browser UI; auth, free text, follow-up, correction, new context, reload, same-ID transport retry, full-council synthesis, blocked department, restored role evidence, no stored key, logout. ACTUAL OWNER ROUTES AND SQLITE; CRM/POLICY/MODEL FIXTURES ONLY.")
     browser.close()
+

@@ -722,6 +722,9 @@ def test_full_council_partial_results_are_not_claimed_complete(app, monkeypatch)
     assert "סקירת מומחים מלאה לא אומתה" in data["message"]
     coverage = data["evidence"]["runs"][0]["council_coverage"]
     assert coverage["requested"] == list(ROLES) and not coverage["verified"] and not coverage["portfolio_complete"]
+    assert set(coverage["role_status"]) == set(ROLES)
+    assert all(v["status"] == "not_run" for v in coverage["role_status"].values())
+    assert data["evidence"]["ceo_synthesis_status"] == "not_verified"
 
 
 def test_owner_console_lead_report_real_writer_readback_and_replay(app, monkeypatch):
@@ -852,4 +855,5 @@ def test_owner_console_routes_explicit_lead_calendar_check_without_model(app, mo
     tool.return_value = {"status": "blocked", "reason": "calendar_not_connected"}
     assert send(client, csrf, cid, "אמת יומן של FIXTURE-LEAD-001").status_code == 409
     model.assert_not_called()
+
 

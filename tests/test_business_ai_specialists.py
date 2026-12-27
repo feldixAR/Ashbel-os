@@ -251,6 +251,74 @@ def test_owner_council_two_pass_offline_provider_and_persisted_receipts(monkeypa
         assert result["coverage"]["selected_roles"] == roles
         assert result["coverage"]["blocked_roles"] == ({"marketing": "marketing_paused"} if paused else {})
         assert result["coverage"]["portfolio_complete"] is False
+    if full:
+        # Exercise the existing web receipt projection with actual isolated
+        # provider-adapter and persisted specialist/CEO/QA results. A full
+        # council has no earlier model draft; it must display its new proposal.
+        from copy import deepcopy
+        from flask import Flask
+        from api.middleware import ok
+        from api.routes import owner_chat
+
+        persisted = {**e, "source": "fixture-source", "status": "analyzed", "trace_id": trace,
+                     "output": {"source_fingerprint": ctx["snapshot_sha256"],
+                                "external_execution": False,
+                                "source_writeback": {"status": "not_attempted"},
+                                "independent_auditor": {"passed": True},
+                                "ai_specialists": result}}
+        monkeypatch.setattr(owner_chat.runtime, "get_event", lambda _: persisted)
+        with Flask(__name__).app_context():
+            def web_result():
+                response, status = owner_chat._web_evidence(
+                    ok({"message": "native report", "event_id": e["id"]})[0],
+                    200, "fixture-source", ctx)
+                assert status == 200
+                return response.get_json()["data"]
+            projected = web_result()
+            assert projected["message"].startswith(result["deliberation"]["ceo_synthesis"]["message"])
+            assert "native report" not in projected["message"]
+            assert "הרשומות שנבחרו בלבד" in projected["message"]
+            assert "המלצות מומחים שעברו" not in projected["message"]
+            evidence = projected["evidence"]
+            run = evidence["runs"][0]
+            assert evidence["ceo_synthesis_status"] == "verified"
+            assert evidence["qa_scope"] == "ceo_proposal_and_specialist_advice"
+            assert run["ceo_synthesis_task_id"] == result["deliberation"]["ceo_synthesis"]["task_id"]
+            assert set(run["council_coverage"]["verified"]) == set(roles)
+            assert run["council_coverage"]["portfolio_complete"] is False
+            assert set(run["council_coverage"]["role_status"]) == set(ai.ROLES)
+            if paused:
+                assert run["council_coverage"]["role_status"]["marketing"] == {
+                    "status": "blocked", "reason": "marketing_paused"}
+            assert all(f["department_result"]["initial"] for f in run["specialists"])
+            # Reuse the exact already-produced receipts; no further model calls.
+            good = deepcopy(result)
+            for fault in ("shared_initial_provider", "shared_ceo_task", "wrong_snapshot",
+                          "digest", "qa_rejected", "missing_initial", "unresolved"):
+                broken = deepcopy(good)
+                persisted["output"]["ai_specialists"] = broken
+                d = broken["deliberation"]
+                if fault == "shared_initial_provider":
+                    d["initial"]["sales"]["provider_response_id"] = d["initial"]["finance"]["provider_response_id"]
+                elif fault == "shared_ceo_task":
+                    d["ceo_synthesis"]["task_id"] = d["initial"]["sales"]["task_id"]
+                elif fault == "wrong_snapshot":
+                    broken["source_fingerprint"] = "another-snapshot"
+                elif fault == "digest":
+                    d["ceo_synthesis"]["message"] = "tampered proposal"
+                elif fault == "qa_rejected":
+                    broken["qa"]["ceo_passed"] = False
+                elif fault == "missing_initial":
+                    del d["initial"]["finance"]
+                else:
+                    d["open_questions"] = ["unresolved"]
+                rejected = web_result()
+                assert rejected["message"].startswith("native report"), fault
+                assert rejected["evidence"]["ceo_synthesis_status"] == "not_verified", fault
+                assert not rejected["evidence"]["runs"][0]["council_coverage"]["verified"], fault
+                assert all("department_result" not in f for f in rejected["evidence"]["runs"][0]["specialists"]), fault
+            persisted["output"]["ai_specialists"] = result
+        assert len(observed) == 2 * len(roles) + 2
     with get_session() as session:
         tasks = session.query(TaskModel).filter_by(trace_id=trace).all()
         assert len(tasks) == len(observed)
@@ -325,3 +393,4 @@ def test_full_council_is_explicit_gated_and_blocks_incomplete_coverage(monkeypat
     assert ai.full_council_question("סקירת הנהלה מלאה ואז שלח הודעה") is False
     ctx["source_freshness"] = "not_verified"
     assert ai.select_model_roles(e, ctx, ai.ROLES) == []
+

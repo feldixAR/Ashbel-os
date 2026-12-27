@@ -1068,6 +1068,60 @@ def _execute_plan(plan, source, context, items, item, state, message, *, source_
     return _receipt(result, plan["answer"], item["subject"] if item else None)
 
 
+def _full_council_proposal_verified(ai, event, context, selected_roles, source_refs):
+    """Bind an explicit council's new conclusion to both rounds and separate QA.
+
+    Unlike an ordinary generated reply, an explicit full-council request has
+    no earlier model draft. Its only replaceable answer is the event's native
+    overview. All receipts must be from the same independently reviewed run.
+    """
+    facts = event.get("facts") or {}
+    out = event.get("output") or {}
+    deliberation = ai.get("deliberation") or {}
+    initial = deliberation.get("initial") or {}
+    revisions = deliberation.get("revisions") or {}
+    specialists = ai.get("specialists") or {}
+    qa = ai.get("qa") or {}
+    proposal = deliberation.get("ceo_synthesis") or {}
+    message = proposal.get("message")
+    roles = set(selected_roles)
+    if not (event.get("status") == "analyzed"
+            and out.get("external_execution") is False
+            and (out.get("source_writeback") or {}).get("status") == "not_attempted"
+            and ai.get("external_execution") is False
+            and bool(context.get("snapshot_sha256"))
+            and len(roles) == len(selected_roles)
+            and facts.get("snapshot_sha256") == ai.get("source_fingerprint") == context.get("snapshot_sha256")
+            and deliberation.get("status") == "qa_verified_ceo_synthesis"
+            and deliberation.get("open_questions") == []
+            and set(initial) == set(revisions) == set(specialists) == roles
+            and revisions == specialists
+            and proposal.get("status") == "completed_proposal_only"
+            and proposal.get("external_execution") is False
+            and qa.get("passed") is True and qa.get("ceo_passed") is True
+            and isinstance(message, str) and message.strip()
+            and proposal.get("proposal_sha256") == qa.get("ceo_draft_sha256")
+                == hashlib.sha256(message.encode()).hexdigest()
+            and proposal.get("revision_task_ids") == {r: specialists[r].get("task_id") for r in roles}):
+        return False
+    for role in roles:
+        for finding in (initial[role], revisions[role]):
+            refs = finding.get("evidence_refs") or []
+            if not (finding.get("status") == "completed_advice_only"
+                    and finding.get("role") == role and refs
+                    and set(refs).issubset(source_refs)):
+                return False
+        if not revisions[role].get("revision_reason"):
+            return False
+    receipts = [*initial.values(), *revisions.values(), proposal, qa]
+    if not all(r.get("provider") == "openai" and r.get("model")
+               and r.get("task_id") and r.get("provider_response_id") for r in receipts):
+        return False
+    # Independence includes both rounds, not merely the last specialist pass.
+    return (len({r["task_id"] for r in receipts}) == len(receipts)
+            and len({r["provider_response_id"] for r in receipts}) == len(receipts))
+
+
 def _web_evidence(response, status, source, context):
     if status != 200:
         return response, status
@@ -1088,6 +1142,7 @@ def _web_evidence(response, status, source, context):
                               *([data["event_id"]] if data.get("event_id") else [])]))
     advice = []
     council_replacements = {}
+    full_synthesis_displayed = False
     for eid in ids:
         event = runtime.get_event(eid) or {}
         if event.get("source") != source or event.get("source_ref") != "ashbelos:owner-console":
@@ -1129,7 +1184,9 @@ def _web_evidence(response, status, source, context):
                          and set(coverage.get("requested_roles") or []) == set(COUNCIL_ROLES)
                          and blocked == ({"marketing": "marketing_paused"} if context.get("marketing_paused") else {})
                          and set(selected_roles) == set(required_roles)
-                         and ai.get("status") == "qa_verified_advice_only" and audit.get("passed") is True)
+                         and ai.get("status") == "qa_verified_advice_only" and audit.get("passed") is True
+                         and data.get("event_id") == eid and len(ids) == 1
+                         and _full_council_proposal_verified(ai, event, context, selected_roles, source_refs))
         run = {"event_id": eid, "trace_id": event.get("trace_id"),
                "status": event.get("status"),
                "deterministic_roles": sorted(out.get("departments", {})),
@@ -1149,17 +1206,37 @@ def _web_evidence(response, status, source, context):
                "source_and_role_assurance": assurance, "coverage": coverage,
                "specialists": []}
         if full:
+            verified = actual_roles if assurance and ai_qa.get("passed") is True else []
+            policy_blocked = {"marketing": "marketing_paused"} if context.get("marketing_paused") else {}
+            role_status = {}
+            for role in COUNCIL_ROLES:
+                if role in policy_blocked:
+                    role_status[role] = {"status": "blocked", "reason": policy_blocked[role]}
+                elif role in verified:
+                    role_status[role] = {"status": "verified_advice_only"}
+                elif role in specialists:
+                    role_status[role] = {"status": "not_verified", "reason": "council_or_qa_incomplete"}
+                else:
+                    role_status[role] = {"status": "not_run", "reason": ai.get("reason") or ai.get("status", "not_run")}
             run["council_coverage"] = {
                 "requested": list(COUNCIL_ROLES), "selected": selected_roles,
-                "blocked": blocked, "verified": actual_roles if assurance and ai_qa.get("passed") is True else [],
-                "status": "reviewed_selected_records_only" if assurance and ai_qa.get("passed") is True else "not_verified",
+                "blocked": policy_blocked, "verified": verified, "role_status": role_status,
+                "status": "reviewed_selected_records_only" if verified else "not_verified",
                 "portfolio_complete": False}
-            if run["council_coverage"]["status"] == "not_verified":
+            evidence["ceo_synthesis_status"] = "verified" if verified else "not_verified"
+            if not verified:
                 data["message"] += "\n\nסקירת מומחים מלאה לא אומתה; אין להציג כיסוי מלא."
             else:
-                data["message"] += ("\n\nנבדקו " + str(len(actual_roles)) + " מתוך " + str(len(COUNCIL_ROLES)) +
-                                    " תחומי המומחיות הקיימים, על הרשומות שנבחרו בלבד." +
-                                    (" שיווק מושהה ולא הופעל." if blocked else ""))
+                # This explicit run has no prior model draft to replace.
+                # The same-event, source-bound synthesis is independently QA checked.
+                proposal = ai["deliberation"]["ceo_synthesis"]
+                data["message"] = (proposal["message"] +
+                    "\n\nנבדקו " + str(len(verified)) + " מתוך " + str(len(COUNCIL_ROLES)) +
+                    " תחומי המומחיות הקיימים, על הרשומות שנבחרו בלבד. ייעוץ פנימי, לא ביצוע." +
+                    (" שיווק מושהה ולא הופעל." if policy_blocked else ""))
+                run["ceo_synthesis_task_id"] = proposal["task_id"]
+                run["ceo_synthesis_provider_response_id"] = proposal["provider_response_id"]
+                full_synthesis_displayed = True
         deliberation = ai.get("deliberation") or {}
         proposal = deliberation.get("ceo_synthesis") or {}
         proposal_message = proposal.get("message")
@@ -1225,6 +1302,8 @@ def _web_evidence(response, status, source, context):
            for r in evidence["runs"]):
         evidence["model_status"] = "specialist_advice_qa_verified"
         evidence["qa_scope"] = "specialist_advice_only"
+    if full_synthesis_displayed:
+        evidence["qa_scope"] = "ceo_proposal_and_specialist_advice"
     generated_reply = data.pop("owner_model_prose", False)
     if generated_reply:
         digest = hashlib.sha256(data["message"].encode()).hexdigest()
@@ -1252,11 +1331,12 @@ def _web_evidence(response, status, source, context):
                 data["message"] += "\n\n" + "\n\n".join(receipts)
             else:
                 data["message"] += "\n\nלא אציג המלצה או נתון שלא אומתו לבקשה זו."
-    if advice and not generated_reply and "מומחים עצמאיים (ייעוץ פנימי" not in data["message"]:
+    if advice and not generated_reply and not full_synthesis_displayed and "מומחים עצמאיים (ייעוץ פנימי" not in data["message"]:
         data["message"] += "\n\nהמלצות מומחים שעברו בקרת איכות (ייעוץ בלבד):\n" + "\n".join(advice[:4])
     elif not advice and evidence.get("ceo_draft_status") != "verified":
         data["message"] += "\n\nהפעלת מומחי AI ובקרתם לא אומתה בבקשה זו."
     data.pop("verified_tool_receipts", None)
     data["evidence"] = evidence
     return ok(data)
+
 

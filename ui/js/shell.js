@@ -110,9 +110,16 @@ const Shell = (() => {
       add(parent,'h3','תוצרי מומחים מהתשובה האחרונה');
       const roles = departmentRoles[section];
       const runs = latestEvidence?.runs || [];
-      const results = runs.flatMap(r => (r.specialists || [])
-        .filter(x => !roles || roles.includes(x.role))
-        .map(x => ({...x, run:r})));
+      const results = runs.flatMap(r => {
+        const statuses = r.council_coverage?.role_status || {};
+        const listed = (r.specialists || []).map(x => ({...x, councilStatus:statuses[x.role], run:r}));
+        // A held or unstarted department has no specialist receipt. Still
+        // show its actual status instead of silently omitting it.
+        for (const [role, councilStatus] of Object.entries(statuses)) {
+          if (!listed.some(x => x.role === role)) listed.push({role, councilStatus, run:r});
+        }
+        return listed.filter(x => !roles || roles.includes(x.role));
+      });
       if (!results.length) {
         add(parent,'p','אין תוצר מומחה מאומת בתשובה האחרונה למחלקה זו. אין כאן הפעלה חדשה.');
         return;
@@ -121,6 +128,15 @@ const Shell = (() => {
         const card = add(parent,'section',null,'deskTile');
         add(card,'b',roleNames[result.role] || result.role);
         const verified = result.department_result;
+        if (result.councilStatus?.status === 'blocked') {
+          add(card,'p',result.councilStatus.reason === 'marketing_paused'
+            ? 'שיווק מושהה לפי מדיניות העסק — לא הופעל.' : 'המחלקה חסומה — לא הופעלה.');
+          continue;
+        }
+        if (result.councilStatus?.status === 'not_run') {
+          add(card,'p','המומחה לא הופעל בסקירה זו. אין המלצה מאומתת.');
+          continue;
+        }
         if (!verified) {
           add(card,'p','תוצר לא אומת — אין להסתמך עליו.');
           continue;
@@ -711,3 +727,4 @@ const Shell = (() => {
 })();
 
 document.addEventListener('DOMContentLoaded', Shell.init);
+
