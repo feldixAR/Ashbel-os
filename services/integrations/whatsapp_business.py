@@ -81,7 +81,7 @@ class WhatsAppBusinessClient:
     def __init__(self):
         self._phone_id  = os.getenv("WA_PHONE_NUMBER_ID", "")
         self._token     = os.getenv("WA_ACCESS_TOKEN", "")
-        self._verify_tk = os.getenv("WA_VERIFY_TOKEN", "ashbel_webhook_token")
+        self._verify_tk = os.getenv("WA_VERIFY_TOKEN", "")
         self._version   = os.getenv("WA_API_VERSION", "v19.0")
 
     @property
@@ -173,7 +173,8 @@ class WhatsAppBusinessClient:
         Handle Meta's GET verification handshake.
         Returns challenge string on success, None on failure.
         """
-        if mode == "subscribe" and token == self._verify_tk:
+        if (self._verify_tk and self._verify_tk not in {"ashbel_webhook_token", "ashbelos_webhook_2026"}
+                and mode == "subscribe" and token == self._verify_tk):
             log.info("[WA_Business] Webhook verified successfully")
             return challenge
         log.warning(f"[WA_Business] Webhook verification failed: mode={mode}")
@@ -196,7 +197,7 @@ class WhatsAppBusinessClient:
                     for status in value.get("statuses", []):
                         events.append(self._parse_status(status))
         except Exception as e:
-            log.error(f"[WA_Business] parse_events error: {e}", exc_info=True)
+            log.warning("WhatsApp webhook normalization failed: %s", type(e).__name__)
         return events
 
     def _parse_message(self, msg: dict, value: dict) -> WAEvent:
