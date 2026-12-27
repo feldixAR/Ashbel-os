@@ -110,13 +110,13 @@ def controlled_owner(monkeypatch):
 
 
 def test_free_language_owner_request_uses_actual_pricing_tool_without_write(controlled_owner, monkeypatch):
-    from routing.model_router import model_router
+    from services.business_events import openai_responses
     provider = Mock(return_value=json.dumps({
         "intent": "pricing", "subject": None, "openings": [
             {"package": "7000 מונובלוק בידודית", "width_mm": 1500,
              "height_mm": 1200, "quantity": 1}],
     }, ensure_ascii=False))
-    monkeypatch.setattr(model_router, "call_model", provider)
+    monkeypatch.setattr(openai_responses, "invoke_owner", provider)
     response, status = owner_chat.respond(
         "קיבלתי מפרט: 7000 מונובלוק בידודית פתח 1500×1200. תמחור?", {})
     assert status == 200
@@ -125,12 +125,12 @@ def test_free_language_owner_request_uses_actual_pricing_tool_without_write(cont
     assert "3,201" in data["message"]
     assert "התקנה" in data["message"]
     assert "אין עדיין מחיר מכירה" in data["message"]
-    assert "אסור להציג מחיר חסר כאפס" in provider.call_args.args[1]
+    assert "אסור להציג מחיר חסר כאפס" in provider.call_args.args[0]
 
 
 def test_model_pricing_route_with_missing_workbook_refuses_amount(controlled_owner, monkeypatch):
-    from routing.model_router import model_router
-    monkeypatch.setattr(model_router, "call_model", Mock(return_value=json.dumps({
+    from services.business_events import openai_responses
+    monkeypatch.setattr(openai_responses, "invoke_owner", Mock(return_value=json.dumps({
         "intent": "pricing", "openings": [{"package": "7000 מונובלוק בידודית",
                                          "width_mm": 1500, "height_mm": 1400}],
     })))
@@ -202,3 +202,4 @@ def test_partial_or_cross_paired_model_extraction_cannot_return_total(variant):
     assert result["status"] == "blocked"
     assert result["reason"] == "owner_opening_coverage_unverified"
     assert result["amount_ils"] is None and "reference_manufacturing_ils_ex_vat" not in result
+

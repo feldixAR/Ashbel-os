@@ -404,7 +404,7 @@ def test_supplier_event_resolves_existing_procurement_work_item_only(monkeypatch
 def test_owner_discovers_crm_candidates_without_using_call_queue_or_writing(monkeypatch):
     from flask import Flask
     from api.routes import owner_chat
-    from routing.model_router import model_router
+    from services.business_events import openai_responses
 
     source = context()
     base = dict(name="מועמד לדוגמה", area="מרכז", city="רעננה", stage="שלד",
@@ -416,7 +416,7 @@ def test_owner_discovers_crm_candidates_without_using_call_queue_or_writing(monk
     monkeypatch.setattr(owner_chat, "load_business_context", lambda: source)
     monkeypatch.setenv("ASHBEL_CRM_WRITEBACK_SOURCE", "owner_internal")
     model = Mock(side_effect=['{"intent":"calls"}', '{"intent":"prospecting","areas":["רעננה"]}'])
-    monkeypatch.setattr(model_router, "call_model", model)
+    monkeypatch.setattr(openai_responses, "invoke_owner", model)
     with Flask(__name__).app_context():
         calls, _ = owner_chat.respond("איזה טלפונים כבר ממתינים לי בתור?", {})
         leads, status = owner_chat.respond("תוציא מהמאגר כמה הזדמנויות לחלונות ברעננה", {})
@@ -1184,3 +1184,4 @@ def test_canonical_reply_note_to_existing_department_review_and_audit():
     verdict=DepartmentExpert("auditor").analyze(rt.get_event(first["review_event_id"]),context,
         {"departments":out["departments"],"ceo_decision":out["ceo_decision"]})
     assert not verdict["passed"]
+
