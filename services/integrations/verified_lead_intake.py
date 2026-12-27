@@ -284,7 +284,135 @@ def prepare_reply_approval(receipt, lead_id, draft_body, rows, event):
                        "reply_event_id":event["id"],"reply_marker":marker}}
 
 
-def canonical_whatsapp_intake(data, *, reply=False, gmail=False, draft=False):
+def execute_verified_reply(data, receipt, rows, event, phone_id, send_text, *, now=None):
+    """Exact, explicitly confirmed reply; persist one attempt in the existing inbox.
+
+    A lost provider or database response is deliberately NOT retried. The
+    owner can inspect the existing message record; absence of proof is not
+    proof that a message was not sent.
+    """
+    import datetime as dt
+    import json
+    import time
+    import uuid
+    from zoneinfo import ZoneInfo
+    from sqlalchemy.exc import IntegrityError
+    from services.storage.db import get_session
+    from services.storage.models.approval import ApprovalModel
+    from services.storage.models.message import MessageModel
+
+    clock = now or time.time
+    approval_id = data.get("approval_id")
+    digest = data.get("draft_sha256")
+    if (data.get("action") != "send" or data.get("confirm_send") is not True
+            or data.get("confirm_customer_consent") is not True
+            or not isinstance(approval_id, str) or not re.fullmatch(r"[a-f0-9-]{36}", approval_id)
+            or not isinstance(digest, str) or not re.fullmatch(r"[a-f0-9]{64}", digest)):
+        return blocked("exact_send_and_customer_consent_confirmation_required")
+
+    with get_session() as db:
+        approval = db.get(ApprovalModel, approval_id)
+        if (not approval or approval.action != "canonical_whatsapp_reply_draft"
+                or approval.requested_by != "canonical_reply_review" or approval.status != "approved"
+                or approval.resolved_by not in ("owner", "lead_ops_api") or not approval.resolved_at
+                or not isinstance(approval.details, dict)):
+            return blocked("owner_approved_canonical_draft_required")
+        details = dict(approval.details)
+    prepared = prepare_reply_approval(receipt, details.get("lead_id"), details.get("draft_body"), rows, event)
+    if prepared["status"] != "draft_ready" or prepared["details"] != details or details["draft_sha256"] != digest:
+        return blocked("approved_draft_or_current_recipient_changed")
+    expected_id = str(uuid.uuid5(uuid.NAMESPACE_URL, "ashbel:canonical_reply_draft:"
+                                  + details["reply_event_id"] + ":" + digest))
+    target = reply_target(rows, receipt, details["lead_id"])
+    # Owner explicitly confirms consent; unknown or prohibited CRM values do
+    # not become permission. Only the existing reviewed-intake value is
+    # supported here; all other values require a separate policy review.
+    if (approval_id != expected_id or len(details["lead_id"]) > 36
+            or target["status"] != "matched" or target["cells"][38] != "נדרש אישור לפנייה"
+            or target["cells"][1] in ("סגור", "נסגר", "לא רלוונטי", "סגר אצל אחר")
+            or sum(str(row[11]).count(details["reply_marker"]) for row in rows[1:] if len(row) > 11) != 1):
+        return blocked("approved_reply_identity_or_contact_permission_unverified")
+
+    message_id = str(uuid.uuid5(uuid.NAMESPACE_URL, "ashbel:whatsapp:outbound-reply:" + details["reply_marker"]))
+    metadata = {"kind": "canonical_whatsapp_reply", "approval_id": approval_id,
+                "draft_sha256": digest, "reply_event_id": details["reply_event_id"],
+                "reply_marker": details["reply_marker"], "phone_id": phone_id,
+                "display_phone": BUSINESS_PHONE, "recipient": details["phone"]}
+    raw = json.dumps(metadata, sort_keys=True, separators=(",", ":"))
+    unknown = {"status": "outcome_unverified", "reason": "do_not_retry_reconcile_provider",
+               "message_record_id": message_id, "sent_outreach": None,
+               "delivery_verified": False, "crm_written": False}
+
+    def result_for(row):
+        if (row.channel != "whatsapp" or row.direction != "outbound"
+                or row.lead_id != details["lead_id"] or row.body != details["draft_body"]
+                or row.raw_payload != raw):
+            return {**unknown, "reason": "reply_already_claimed_by_different_draft"}
+        if row.status in ("sent", "delivered", "read") and row.provider_message_id:
+            return {"status": "accepted", "message_record_id": message_id,
+                    "provider_message_id": row.provider_message_id, "provider_status": row.status,
+                    "sent_outreach": True, "delivery_verified": row.status in ("delivered", "read"),
+                    "crm_written": False}
+        if row.status == "failed" and row.provider_message_id:
+            return {**unknown, "status": "provider_failed", "provider_status": "failed",
+                    "provider_message_id": row.provider_message_id}
+        return unknown
+
+    def within_window():
+        stamp = receipt.get("provider_timestamp")
+        # Conservative 1-minute safety margin before the 24-hour window ends.
+        return type(stamp) is int and 0 <= clock() - stamp < 86340
+
+    try:
+        with get_session() as db:
+            existing = db.get(MessageModel, message_id)
+            if existing:
+                return result_for(existing)
+            if not within_window():
+                return blocked("signed_provider_timestamp_missing_or_reply_window_closed")
+            db.add(MessageModel(id=message_id, lead_id=details["lead_id"], channel="whatsapp",
+                                direction="outbound", body=details["draft_body"], status="send_claimed",
+                                raw_payload=raw))
+    except IntegrityError:
+        # A simultaneous sender won the primary-key claim; never POST again.
+        try:
+            with get_session() as db:
+                existing = db.get(MessageModel, message_id)
+                return result_for(existing) if existing else unknown
+        except Exception:
+            return unknown
+    except Exception:
+        return unknown
+
+    # Claim committed; even failed readback, crash or time boundary must not
+    # trigger another attempt. All uncertainty is explicit to the caller.
+    try:
+        with get_session() as db:
+            claimed = db.get(MessageModel, message_id)
+            if not claimed or claimed.status != "send_claimed" or claimed.raw_payload != raw:
+                return unknown
+        if not within_window():
+            return unknown
+        provider_id = send_text(details["phone"], details["draft_body"])
+        with get_session() as db:
+            claimed = db.get(MessageModel, message_id)
+            if not claimed or claimed.status != "send_claimed" or claimed.raw_payload != raw:
+                return unknown
+            valid = isinstance(provider_id, str) and re.fullmatch(r"wamid\.[A-Za-z0-9_+/=.-]{1,114}", provider_id)
+            if not valid or db.query(MessageModel).filter_by(provider_message_id=provider_id).first():
+                claimed.status = "send_unknown"
+            else:
+                claimed.provider_message_id = provider_id
+                claimed.status = "sent"
+                claimed.sent_at_il = dt.datetime.now(ZoneInfo("Asia/Jerusalem")).isoformat()
+        with get_session() as db:
+            claimed = db.get(MessageModel, message_id)
+            return result_for(claimed) if claimed else unknown
+    except Exception:
+        return unknown
+
+
+def canonical_whatsapp_intake(data, *, reply=False, gmail=False, draft=False, send=False):
     """Existing canonical intake route for reviewed inbound provider receipts."""
 
     import datetime as dt
@@ -295,6 +423,10 @@ def canonical_whatsapp_intake(data, *, reply=False, gmail=False, draft=False):
     from zoneinfo import ZoneInfo
     if not isinstance(data,dict):
         return blocked("invalid_intake_request")
+    if send and (not reply or gmail or draft or data.get("action") != "send"
+                 or data.get("confirm_send") is not True or data.get("confirm_customer_consent") is not True
+                 or os.getenv("ASHBEL_CANONICAL_WHATSAPP_SEND_ENABLED", "").lower() != "true"):
+        return blocked("canonical_send_disabled_or_confirmation_required")
     if (data.get("reviewed") is not True
             or os.getenv("ASHBEL_CRM_WRITEBACK_ENABLED", "").lower() != "true"):
         return blocked("review_or_writeback_disabled")
@@ -342,7 +474,8 @@ def canonical_whatsapp_intake(data, *, reply=False, gmail=False, draft=False):
             if not verify_business_phone(phone_id,a or b,BUSINESS_PHONE):
                 return blocked("meta_phone_binding_unverified")
             receipt={"id":msg_id,"sender":meta.get("sender"),"channel":"whatsapp",
-                     "display_phone":BUSINESS_PHONE,"verified":True,"body":source_body}
+                     "display_phone":BUSINESS_PHONE,"verified":True,"body":source_body,
+                     "provider_timestamp":meta.get("provider_timestamp")}
             candidate=None if reply else prepare(receipt,data.get("name"),data.get("city"),data.get("need"),today)
         context=load_business_context()
         policy=load_governing_spec()
@@ -389,6 +522,12 @@ def canonical_whatsapp_intake(data, *, reply=False, gmail=False, draft=False):
                 locked=connection.execute(text("SELECT pg_try_advisory_xact_lock(41926357)")).scalar()
                 if not locked:
                     return blocked("crm_intake_busy_retry_readback")
+                if reply and send:
+                    from services.integrations.whatsapp_client import send_verified_reply_text
+                    marker="[ashbel-wa-reply:"+hashlib.sha256(receipt["id"].encode()).hexdigest()+"]"
+                    return execute_verified_reply(data, receipt, read_rows(),
+                        get_source_event("canonical_whatsapp_reply",marker), phone_id,
+                        lambda recipient, body: send_verified_reply_text(phone_id, a or b, recipient, body))
                 if reply and draft:
                     from services.storage.repositories.approval_repo import ApprovalRepository
                     marker="[ashbel-wa-reply:"+hashlib.sha256(receipt["id"].encode()).hexdigest()+"]"

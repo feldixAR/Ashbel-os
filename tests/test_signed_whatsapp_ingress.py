@@ -139,11 +139,30 @@ class TestSignedWhatsAppIngress(unittest.TestCase):
             self.assertEqual(len(rows), 1)
             self.assertEqual(rows[0].body, "synthetic customer request")
             self.assertEqual(rows[0].lead_id, "")
-            self.assertEqual(json.loads(rows[0].raw_payload), {"sender": SENDER, "phone_id": PHONE, "display_phone": "972500000000"})
+            self.assertEqual(json.loads(rows[0].raw_payload), {"sender": SENDER, "phone_id": PHONE, "display_phone": "972500000000", "provider_timestamp": 1780000000})
         result = self.post(payload("changed conflicting provider replay"))
         self.assertEqual(result.status_code, 503)
         with self.db() as session:
             self.assertEqual(session.query(self.model).count(), 1)
+
+    def test_timestamp_replay_does_not_extend_window_or_promote_legacy_receipt(self):
+        import uuid
+        old_id = str(uuid.uuid5(uuid.NAMESPACE_URL, "ashbel:whatsapp:inbound:" + MID))
+        legacy = {"sender": SENDER, "phone_id": PHONE, "display_phone": "972500000000"}
+        with self.db() as session:
+            session.add(self.model(id=old_id, lead_id="", direction="inbound", channel="whatsapp",
+                                   provider_message_id=MID, status="received", body="legacy",
+                                   raw_payload=json.dumps(legacy)))
+        self.assertEqual(self.post(payload("legacy")).status_code, 200)
+        with self.db() as session:
+            self.assertEqual(json.loads(session.get(self.model, old_id).raw_payload), legacy)
+            session.delete(session.get(self.model, old_id))
+        initial = payload("new")
+        self.assertEqual(self.post(initial).status_code, 200)
+        initial["entry"][0]["changes"][0]["value"]["messages"][0]["timestamp"] = "1780000060"
+        self.assertEqual(self.post(initial).status_code, 503)
+        with self.db() as session:
+            self.assertEqual(json.loads(session.get(self.model, old_id).raw_payload)["provider_timestamp"], 1780000000)
 
     def test_provider_status_never_demotes_existing_outbound_receipt(self):
         with self.db() as session:

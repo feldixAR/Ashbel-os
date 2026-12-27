@@ -101,3 +101,125 @@ class TestVerifiedLeadReply(unittest.TestCase):
                                                {**event,"status":"pending"})["status"],"blocked")
         self.rows[1][15]="0500000003"
         self.assertEqual(prepare_reply_approval(self.receipt,saved["lead_id"],"text",self.rows,event)["status"],"blocked")
+
+
+class TestApprovedReplyExecution(unittest.TestCase):
+    def setUp(self):
+        import hashlib
+        import uuid
+        from contextlib import contextmanager
+        from unittest.mock import patch
+        from sqlalchemy import create_engine
+        from sqlalchemy.orm import sessionmaker
+        from services.storage.models.message import MessageModel
+        from services.storage.models.approval import ApprovalModel
+        from services.integrations.verified_lead_intake import prepare_reply_approval
+        self.engine = create_engine("sqlite:///:memory:")
+        self.addCleanup(self.engine.dispose)
+        for model in (MessageModel, ApprovalModel):
+            model.__table__.create(self.engine)
+        self.message, self.approval_model = MessageModel, ApprovalModel
+        Session = sessionmaker(bind=self.engine, expire_on_commit=False)
+        @contextmanager
+        def isolated():
+            session = Session()
+            try:
+                yield session
+                session.commit()
+            except Exception:
+                session.rollback()
+                raise
+            finally:
+                session.close()
+        self.db = isolated
+        patcher = patch("services.storage.db.get_session", new=isolated)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        self.now = 1780001000
+        self.receipt = {"id":"synthetic-inbound","channel":"whatsapp","sender":"972500000001",
+                        "display_phone":BUSINESS_PHONE,"verified":True,"provider_timestamp":self.now-60}
+        marker = "[ashbel-wa-reply:"+hashlib.sha256(self.receipt["id"].encode()).hexdigest()+"]"
+        row = [""]*len(HEADERS)
+        row[1],row[7],row[11],row[12],row[15],row[38] = (
+            "מעקב","Synthetic customer",marker,"SYNTHETIC-1","0500000001","נדרש אישור לפנייה")
+        self.rows = [list(HEADERS),row]
+        self.event = {"id":"synthetic-event","source":"canonical_whatsapp_reply","source_event_id":marker,
+                      "status":"analyzed","facts":{"lead_id":row[12],"reply_marker":marker},
+                      "output":{"external_execution":False,"independent_auditor":{"passed":True},
+                                "ceo_decision":{"requires_owner_approval":True,"next_action":{
+                                    "verified_reply_lead":{"lead_id":row[12],"receipt":marker}}}}}
+        self.details = prepare_reply_approval(self.receipt,row[12],"טיוטה מדויקת",self.rows,self.event)["details"]
+        self.approval_id = str(uuid.uuid5(uuid.NAMESPACE_URL,"ashbel:canonical_reply_draft:"
+                                     +self.event["id"]+":"+self.details["draft_sha256"]))
+        with self.db() as session:
+            session.add(ApprovalModel(id=self.approval_id, action="canonical_whatsapp_reply_draft",
+                details=self.details,risk_level=2,requested_by="canonical_reply_review",status="approved",
+                resolved_by="owner",resolved_at="2026-05-28T00:00:00Z"))
+        self.data = {"approval_id":self.approval_id,"action":"send","confirm_send":True,
+                     "confirm_customer_consent":True,"draft_sha256":self.details["draft_sha256"]}
+        self.calls = []
+
+    def send(self, recipient, body):
+        # Provider boundary is synthetic; verify the durable claim exists before any POST.
+        with self.db() as session:
+            row = session.query(self.message).one()
+            self.assertEqual(row.status,"send_claimed")
+            self.assertEqual(row.body,body)
+        self.calls.append((recipient,body))
+        return "wamid.synthetic-outbound"
+
+    def execute(self, *, data=None, receipt=None, send=None):
+        from services.integrations.verified_lead_intake import execute_verified_reply
+        return execute_verified_reply(data or self.data,receipt or self.receipt,self.rows,self.event,
+                                     "12345678",send or self.send,now=lambda:self.now)
+
+    def test_exact_confirmed_action_and_readback_single_attempt(self):
+        result = self.execute()
+        self.assertEqual(result["status"],"accepted")
+        self.assertTrue(result["sent_outreach"])
+        self.assertFalse(result["delivery_verified"])
+        self.assertEqual(self.calls,[(self.details["phone"],self.details["draft_body"])])
+        self.assertEqual(self.execute(),result)
+        self.assertEqual(len(self.calls),1)
+        with self.db() as session:
+            row = session.query(self.message).one()
+            row.status = "delivered"
+        self.assertTrue(self.execute()["delivery_verified"])
+        self.assertEqual(len(self.calls),1)
+
+    def test_uncertain_provider_response_never_retries(self):
+        def lost(recipient,body):
+            self.calls.append((recipient,body))
+            raise TimeoutError()
+        self.assertIsNone(self.execute(send=lost)["sent_outreach"])
+        self.assertEqual(self.execute()["status"],"outcome_unverified")
+        self.assertEqual(len(self.calls),1)
+
+    def test_missing_confirmation_expired_or_future_timestamp_no_claim(self):
+        for data in ({**self.data,"confirm_send":False},{**self.data,"confirm_customer_consent":False},
+                     {**self.data,"draft_sha256":"0"*64}):
+            self.assertEqual(self.execute(data=data)["status"],"blocked")
+        for stamp in (None,self.now+1,self.now-86400):
+            self.assertEqual(self.execute(receipt={**self.receipt,"provider_timestamp":stamp})["status"],"blocked")
+        self.assertEqual(self.calls,[])
+        with self.db() as session:
+            self.assertEqual(session.query(self.message).count(),0)
+
+    def test_changed_recipient_permission_or_pending_approval_fails_closed(self):
+        self.rows[1][15]="0500000002"
+        self.assertEqual(self.execute()["status"],"blocked")
+        self.rows[1][15]="0500000001"
+        self.rows[1][38]="אסור לפנות"
+        self.assertEqual(self.execute()["status"],"blocked")
+        self.rows[1][38]="נדרש אישור לפנייה"
+        with self.db() as session:
+            session.get(self.approval_model,self.approval_id).status="pending"
+        self.assertEqual(self.execute()["status"],"blocked")
+        self.assertEqual(self.calls,[])
+
+    def test_default_off_before_any_source_or_external_io(self):
+        from unittest.mock import patch
+        from services.integrations.verified_lead_intake import canonical_whatsapp_intake
+        with patch.dict("os.environ",{"ASHBEL_CANONICAL_WHATSAPP_SEND_ENABLED":""}):
+            self.assertEqual(canonical_whatsapp_intake({**self.data,"reviewed":True},reply=True,send=True)["reason"],
+                             "canonical_send_disabled_or_confirmation_required")

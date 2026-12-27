@@ -502,8 +502,19 @@ def execute_outreach(approval_id: str):
     Body: { "action": "approve" | "deny", "note": "..." }
     """
     data   = request.get_json(silent=True) or {}
+    if not isinstance(data, dict):
+        return jsonify({"success": False, "error": "invalid approval request"}), 400
     action = data.get("action") or "approve"
     note   = data.get("note") or ""
+
+    if action == "send":
+        # Approval itself remains draft-only; a separate authenticated,
+        # explicitly confirmed request must bind the exact reviewed draft.
+        from services.integrations.verified_lead_intake import canonical_whatsapp_intake
+        result = canonical_whatsapp_intake({**data, "reviewed": True, "approval_id": approval_id},
+                                           reply=True, send=True)
+        success = result["status"] == "accepted"
+        return jsonify({"success": success, **result}), 200 if success else 409
 
     if action not in ("approve", "deny"):
         return jsonify({"success": False, "error": "action must be approve or deny"}), 400

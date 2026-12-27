@@ -182,19 +182,27 @@ def _handle_inbound_message(ev) -> None:
     if (not isinstance(ev.body, str) or len(ev.body) > 65536
             or not isinstance(ev.phone, str) or not re.fullmatch(r"[0-9]{7,15}", ev.phone)):
         raise ValueError("invalid_provider_body_or_sender")
-    sender_receipt = json.dumps({"sender": ev.phone, "phone_id": _configured_phone(),
-                                 "display_phone": _configured_display_phone()},
-                                separators=(",", ":"))
+    scope = {"sender": ev.phone, "phone_id": _configured_phone(),
+             "display_phone": _configured_display_phone()}
+    # Use the timestamp inside the authenticated provider payload, never the
+    # receipt arrival time (replayed messages must not reopen a send window).
+    stamp = str(ev.raw.get("timestamp", ""))
+    provider_timestamp = int(stamp) if re.fullmatch(r"[0-9]{10}", stamp) else None
+    metadata = {**scope, "provider_timestamp": provider_timestamp}
+    sender_receipt = json.dumps(metadata, separators=(",", ":"))
     receipt_id = str(uuid.uuid5(uuid.NAMESPACE_URL, "ashbel:whatsapp:inbound:" + ev.message_id))
 
     def existing(session):
         rows = (session.query(MessageModel)
                 .filter_by(channel="whatsapp", direction="inbound", provider_message_id=ev.message_id)
                 .limit(2).all())
-        if len(rows) > 1 or (rows and (rows[0].body != ev.body
-                or (rows[0].id == receipt_id and rows[0].raw_payload not in (
-                    sender_receipt, json.dumps({"sender": ev.phone}, separators=(",", ":")))))):
+        if len(rows) > 1 or (rows and rows[0].body != ev.body):
             raise ValueError("conflicting_provider_receipt")
+        if rows and rows[0].id == receipt_id:
+            prior = json.loads(rows[0].raw_payload or "{}")
+            # Preserve legacy receipts without promoting their timestamp.
+            if prior not in (metadata, scope, {"sender": ev.phone}):
+                raise ValueError("conflicting_provider_receipt")
         return bool(rows)
 
     now_il = datetime.datetime.now(ZoneInfo("Asia/Jerusalem")).isoformat()
@@ -233,6 +241,16 @@ def _handle_status_update(ev) -> None:
         if not messages:
             return
         message = messages[0]
+        if message.raw_payload:
+            try:
+                metadata = json.loads(message.raw_payload)
+            except ValueError:
+                metadata = {}
+            if isinstance(metadata, dict) and metadata.get("kind") == "canonical_whatsapp_reply":
+                if (metadata.get("phone_id") != _configured_phone()
+                        or metadata.get("display_phone") != _configured_display_phone()
+                        or metadata.get("recipient") != ev.phone):
+                    raise ValueError("foreign_canonical_reply_status")
         # Status receipts may arrive out of order. Never demote a delivered/read
         # message or infer delivery from an unknown provider ID.
         levels = {"sent": 1, "delivered": 2, "read": 3}

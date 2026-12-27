@@ -27,6 +27,40 @@ def verify_business_phone(phone_id, access_token, expected_phone, *, get=None):
     except Exception:
         return False
 
+def send_verified_reply_text(phone_id, access_token, recipient, body, *, post=None):
+    """A single non-template request; caller must hold the durable send claim.
+
+    Return the provider ID only on an exact account/recipient response. No
+    retry, fallback, template, redirects or logging of customer data.
+    """
+    from services.integrations.verified_lead_intake import BUSINESS_PHONE, phone
+    if (not isinstance(phone_id, str) or not re.fullmatch(r"[0-9]{5,30}", phone_id)
+            or not isinstance(access_token, str) or not access_token.strip()
+            or phone(recipient) != recipient or recipient == BUSINESS_PHONE
+            or not isinstance(body, str) or not 1 <= len(body.strip()) <= 3000):
+        return None
+    try:
+        response = (post or requests.post)(WHATSAPP_READ_API_URL + "/" + phone_id + "/messages",
+            headers={"Authorization": "Bearer " + access_token},
+            json={"messaging_product": "whatsapp", "recipient_type": "individual",
+                  "to": recipient, "type": "text", "text": {"body": body, "preview_url": False}},
+            timeout=(5, 12), allow_redirects=False)
+        if response.status_code != 200:
+            return None
+        data = response.json()
+        contacts, messages = data.get("contacts"), data.get("messages")
+        if (data.get("messaging_product") != "whatsapp" or not isinstance(contacts, list)
+                or len(contacts) != 1 or contacts[0].get("wa_id") != recipient
+                or not isinstance(messages, list) or len(messages) != 1):
+            return None
+        provider_id = messages[0].get("id")
+        if isinstance(provider_id, str) and re.fullmatch(r"wamid\.[A-Za-z0-9_+/=.-]{1,114}", provider_id):
+            return provider_id
+    except Exception:
+        pass
+    return None
+
+
 class WhatsAppClient:
     def __init__(self, phone_number_id: str, access_token: str):
         self.phone_number_id = phone_number_id
