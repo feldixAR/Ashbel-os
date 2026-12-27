@@ -259,7 +259,8 @@ def _job_gmail_scan():
     try:
         from services.integrations.gmail_listener import scan_inbox
         result = scan_inbox(max_results=20)
-        log.info(f"[Scheduler] gmail_scan: {result}")
+        log.info("[Scheduler] gmail_scan mode=%s scanned=%s candidates=%s",
+                 result.get("mode"), result.get("scanned"), result.get("candidate_count"))
         _record_last_run("gmail_scan")
     except Exception as e:
         log.error(f"[Scheduler] gmail_scan crashed: {e}", exc_info=True)
@@ -499,3 +500,4 @@ def status() -> dict:
         "jobs":      jobs_info,
         "last_runs": last_runs,
     }
+

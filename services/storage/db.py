@@ -37,14 +37,14 @@ def _build_engine():
                 # independent workers start together. Keep native transactional
                 # uniqueness available even if this optimization is contended.
                 cursor.execute("PRAGMA busy_timeout=250")
-                if cursor.execute("PRAGMA journal_mode").fetchone()[0].lower() != "wal":
-                    try:
+                try:
+                    if cursor.execute("PRAGMA journal_mode").fetchone()[0].lower() != "wal":
                         cursor.execute("PRAGMA journal_mode=WAL")
-                    except sqlite3.OperationalError as exc:
-                        code = getattr(exc, "sqlite_errorcode", None)
-                        if code is None or (code & 255) not in (sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED):
-                            raise
-                        log.info("SQLite WAL mode change deferred: database busy")
+                except sqlite3.OperationalError as exc:
+                    code = getattr(exc, "sqlite_errorcode", None)
+                    if code is None or (code & 255) not in (sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED):
+                        raise
+                    log.info("SQLite WAL mode check/change deferred: database busy")
                 cursor.execute("PRAGMA busy_timeout=30000")
                 cursor.execute("PRAGMA foreign_keys=ON")
             finally:
@@ -255,3 +255,4 @@ def health_check() -> bool:
     except Exception as e:
         log.error(f"Database health check failed: {e}")
         return False
+
