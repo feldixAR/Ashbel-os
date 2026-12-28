@@ -43,20 +43,27 @@ def _source_evidence_discovery(data, mode, *, client_factory=None):
             from routing.provider_access import ProviderAccessBlocked
             try:
                 today = datetime.datetime.now(ZoneInfo("Asia/Jerusalem")).date()
+                from services.business_events.research_receipt import AXES
+                axis = data.get("revenue_axis", "all")
+                if not isinstance(axis, str) or axis not in AXES:
+                    raise ValueError("invalid_revenue_axis")
                 if client_factory is None:
                     import os
                     from services.business_events.openai_pilot import authorize
-                    from services.business_events.research_receipt import research_once
+                    from services.business_events.research_receipt import research_once, recently_reviewed
                     authorize(os.getenv("ASHBEL_OPENAI_SPECIALIST_MODEL", "").strip())
-                    research = research_once(areas, today, lambda: research_public_opportunities(areas, today))
+                    research = research_once(areas, today, lambda: research_public_opportunities(
+                        areas, today, axis=axis, recent=recently_reviewed(areas, today, axis=axis)), axis=axis)
                 else:
-                    research = research_public_opportunities(areas, today, client_factory=client_factory)
+                    research = research_public_opportunities(areas, today, client_factory=client_factory, axis=axis)
                 result = review_public_opportunities(
                     context, research["signals"], areas, today=today,
-                    consulted_urls=research["consulted_urls"])
+                    consulted_urls=research["consulted_urls"], axis=axis)
                 result["research"] = {"search_calls": research["search_calls"],
                                       "consulted_sources": len(research["consulted_urls"]),
                                       "receipt_reused": research.get("reused", False),
+                                      "previous_exact_repeats_skipped": research.get("previous_exact_repeats_skipped", 0),
+                                      "revenue_axis": axis,
                                        "searched_at": research.get("searched_at"),
                                        "source_search_calls": research.get("source_search_calls", research["search_calls"]),
                                       "provider_trace": research["provider_trace"]}

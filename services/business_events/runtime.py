@@ -454,16 +454,26 @@ def process_event(event_id, context=None, clock=None):
                     if not areas:
                         public_research = {"status": "blocked", "reason": "public_research_areas_not_configured"}
                     else:
+                        from services.business_events.research_receipt import research_axis_for_question
+                        axis = research_axis_for_question(facts.get("owner_question")) if owner_discovery else "all"
                         public_research = screen_live_opportunities(
-                            context, areas, timeout=bounded_timeout(45, context.get("owner_model_deadline"), reserve=38))
+                            context, areas, timeout=bounded_timeout(45, context.get("owner_model_deadline"), reserve=38), axis=axis)
             except Exception as exc:
                 public_research = {"status": "blocked", "reason": type(exc).__name__}
             if decision.get("review_message"):
                 if public_research["status"] == "screened_read_only":
                     candidates = public_research["candidates"]
+                    coverage = public_research.get("revenue_axis_coverage") or {}
+                    labels = {"private_homes": "בתים פרטיים", "residential_buildings": "בנייני מגורים",
+                              "referral_partners": "שותפי הפניה"}
+                    by_axis = "".join("\n- " + label + ": " +
+                        (str(coverage[axis]["candidate_count"]) + " מועמדויות לבדיקה" if coverage[axis]["candidate_count"]
+                         else "לא נסרק באצווה זו" if coverage[axis]["status"] == "not_searched_in_this_batch"
+                         else "לא נמצאה ראיה מתאימה באצווה זו")
+                        for axis, label in labels.items() if axis in coverage)
                     decision["review_message"] += (
                         "\n\nמחקר ציבורי: " + str(len(candidates)) + " הזדמנויות פוטנציאליות (טרם אומתו כלידים)."
-                        + "".join("\n- " + row["project_name"] + " · " + row["city"] + " · "
+                        + by_axis + "".join("\n- " + row["project_name"] + " · " + row["city"] + " · "
                                   + row["project_stage"] + " · " + row["source_url"]
                                   + "\n  " + row["next_action"] for row in candidates)
                         + "\nלא נפתחה פנייה ולא נשמר ליד לא מאומת.")

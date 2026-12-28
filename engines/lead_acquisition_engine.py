@@ -235,7 +235,7 @@ def public_opportunity_url(value):
     return urlunsplit(("https", host, u.path.rstrip("/") or "/", "", ""))
 
 
-def review_public_opportunities(context, signals, areas, *, today=None, consulted_urls=None):
+def review_public_opportunities(context, signals, areas, *, today=None, consulted_urls=None, axis="all"):
     """Bounded evidence screening against the canonical CRM, strictly read-only.
 
     A provided excerpt or provider consultation is NOT independent confirmation
@@ -380,7 +380,10 @@ def review_public_opportunities(context, signals, areas, *, today=None, consulte
                 next_action = "אמת מקור, זהות פרויקט, זמינות עבודות אלומיניום וערוץ פנייה מורשה."
             qualified.append({
                 "project_name": name, "city": city, "project_stage": stage,
-                "category": category, "source_url": url, "published_date": published.isoformat(),
+                "category": category,
+                "revenue_axis": ("private_homes" if opportunity == "private_home" else
+                                 "referral_partners" if opportunity == "referral_partner" else "residential_buildings"),
+                "source_url": url, "published_date": published.isoformat(),
                 "observed_date": observed.isoformat(), "deadline": deadline.isoformat() if deadline else None,
                 "evidence_status": "provider_consulted_unverified" if consulted_urls is not None else "supplied_unverified",
                 "score": score.score, "dedup_status": "no_exact_project_identity_match_review_required",
@@ -396,7 +399,14 @@ def review_public_opportunities(context, signals, areas, *, today=None, consulte
                 reason = "invalid_evidence"
             rejected.append({"signal_index": index, "reason": reason})
 
-    return {"status": "screened_read_only", "canonical_snapshot_sha256": context["snapshot_sha256"],
+    axes = ("private_homes", "residential_buildings", "referral_partners")
+    coverage = {name: {"candidate_count": sum(c["revenue_axis"] == name for c in qualified),
+                       "status": "candidate_needs_verification" if any(c["revenue_axis"] == name for c in qualified)
+                                 else "not_searched_in_this_batch" if axis != "all" and name != axis
+                                 else "no_qualified_evidence_in_batch"}
+                for name in axes}
+    return {"status": "screened_read_only", "revenue_axis_coverage": coverage,
+            "canonical_snapshot_sha256": context["snapshot_sha256"],
             "source_revision": spec["revision"], "crm_records_checked": len(records),
             "input_count": len(signals), "rejected": rejected,
             "candidates": sorted(qualified, key=lambda a: (a["category"] != "rfq_needs_verification", -a["score"])),

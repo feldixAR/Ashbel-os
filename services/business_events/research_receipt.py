@@ -14,14 +14,17 @@ import uuid
 from routing.provider_access import ProviderAccessBlocked
 
 TYPE = "public_opportunity_research_receipt"
-PROMPT_REVISION = "three-revenue-channels-v1"
+PROMPT_REVISION = "three-revenue-channels-v2"
+AXES = {"all", "private_homes", "residential_buildings", "referral_partners"}
 
 
-def _identity(areas, today):
+def _identity(areas, today, axis="all"):
+    if axis not in AXES:
+        raise ValueError("invalid_revenue_axis")
     domains = sorted({d.strip().lower() for d in os.getenv(
         "ASHBEL_OPPORTUNITY_ALLOWED_DOMAINS", "").split(",") if d.strip()})
     payload = {"areas": sorted(set(areas)), "domains": domains,
-               "day": today.isoformat(), "revision": PROMPT_REVISION,
+               "day": today.isoformat(), "revision": PROMPT_REVISION, "axis": axis,
                "model": os.getenv("ASHBEL_OPENAI_SPECIALIST_MODEL", "").strip()}
     digest = hashlib.sha256(json.dumps(payload, ensure_ascii=False, sort_keys=True).encode()).hexdigest()
     return str(uuid.uuid5(uuid.NAMESPACE_URL, TYPE + ":" + digest)), payload
@@ -44,7 +47,7 @@ def _restore(data):
             "source_search_calls": data.get("search_calls", 0), "search_calls": 0}
 
 
-def research_once(areas, today, fetch):
+def research_once(areas, today, fetch, *, axis="all"):
     """Return one current-scope receipt or obtain it once, then reuse without billing.
 
     Exact area/domain/model/prompt/day matches are reusable. The next local day
@@ -54,7 +57,7 @@ def research_once(areas, today, fetch):
     from services.storage.db import get_session
     from services.storage.models.task import TaskModel
     from sqlalchemy.exc import IntegrityError
-    ident, scope = _identity(areas, today)
+    ident, scope = _identity(areas, today, axis)
     try:
         with get_session() as session:
             row = session.get(TaskModel, ident)
@@ -84,3 +87,44 @@ def research_once(areas, today, fetch):
         row.output_data = data
         row.status = "done"
     return {**data, "consulted_urls": set(data["consulted_urls"]), "reused": False}
+
+
+def recently_reviewed(areas, today, *, axis="all"):
+    """Return public source identities from the previous two local days.
+
+    This is a search hint, not evidence that a page is unchanged. Distinct
+    projects sharing a URL are not excluded. Never read the customer CRM here.
+    """
+    from services.storage.db import get_session
+    from services.storage.models.task import TaskModel
+    result = []
+    with get_session() as db:
+        for days in (0, 1, 2):
+            for candidate_axis in (("all", axis) if axis != "all" else tuple(sorted(AXES))):
+                if days == 0 and candidate_axis == axis:
+                    continue  # current claim is not a completed receipt
+                ident, scope = _identity(areas, today - dt.timedelta(days=days), candidate_axis)
+                row = db.get(TaskModel, ident)
+                if row is None or row.type != TYPE or row.input_data != scope or row.status != "done":
+                    continue
+                for signal in _restore(row.output_data)["signals"]:
+                    if not isinstance(signal, dict) or not _public_signal(signal):
+                        continue
+                    item = {k: signal.get(k, "") for k in ("project_name","city","project_stage",
+                                                           "source_url","published_date","deadline","kind")}
+                    if item not in result:
+                        result.append(item)
+    return result
+
+
+def research_axis_for_question(question):
+    """Select a single explicit revenue channel; ambiguous/multi stays all."""
+    q = question if isinstance(question, str) else ""
+    matches = []
+    if re.search(r"בתי[ם]? פרטיי[ם]?|בית פרטי|וילות|וילה|בנייה פרטית", q):
+        matches.append("private_homes")
+    if re.search(r"בנייני? מגורים|בניין מגורים|קבלן אלומיניום לבניין|בנייה רוויה", q):
+        matches.append("residential_buildings")
+    if re.search(r"שותפי? הפני[הו]|שותף הפניה|מפקחים|אדריכלים|מעצבים|חברות ניהול פרויקטים", q):
+        matches.append("referral_partners")
+    return matches[0] if len(matches) == 1 else "all"

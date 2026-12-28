@@ -230,9 +230,46 @@ def test_three_revenue_channels_remain_unverified_and_never_send():
     assert result["sent_outreach"] is False
     assert result["crm_written"] is False
     assert all(c["approval_required"] for c in result["candidates"])
+    assert {k: v["candidate_count"] for k,v in result["revenue_axis_coverage"].items()} == {
+        "private_homes": 1, "residential_buildings": 1, "referral_partners": 1}
     assert "שיתוף פעולה" in next(c for c in result["candidates"]
                                 if c["category"] == "referral_partner_prospect")["approval_draft"]
     invalid = {**partner, "evidence_text": "חנות בפתח תקווה בשלב פיקוח בנייה".replace("פיקוח בנייה", "פתיחה"),
                "project_stage": "פתיחה"}
     result = review_public_opportunities(context(), [invalid], AREA, today=TODAY)
     assert result["rejected"][0]["reason"] == "partner_scope_not_evidenced"
+
+
+def test_axis_coverage_distinguishes_missing_evidence():
+    result = review_public_opportunities(context(), [SIGNAL], AREA, today=TODAY)
+    coverage = result["revenue_axis_coverage"]
+    assert coverage["residential_buildings"]["candidate_count"] == 1
+    assert coverage["private_homes"]["status"] == "no_qualified_evidence_in_batch"
+    assert coverage["referral_partners"]["status"] == "no_qualified_evidence_in_batch"
+
+
+def test_research_axis_filters_cross_axis_and_skips_exact_prior_receipt():
+    from types import SimpleNamespace as NS
+    from unittest.mock import MagicMock, patch
+    partner = {**SIGNAL, "kind": "referral_partner", "project_name": "Fixture Partner",
+               "source_url": "https://example.test/partner"}
+    create_factory = MagicMock()
+    create = create_factory.return_value.__enter__.return_value.responses.create
+    create.return_value = NS(status="completed", id="fixture", model="fixture", usage=NS(),
+        output_text=json.dumps({"signals": [SIGNAL, partner]}),
+        output=[NS(type="web_search_call", status="completed",
+                   action=NS(sources=[NS(url=SIGNAL["source_url"]), NS(url=partner["source_url"])]))])
+    opts = {"ASHBEL_AI_SPECIALISTS_ENABLED":"true", "ASHBEL_SPECIALIST_PROVIDER":"openai",
+            "ASHBEL_OPENAI_SPECIALIST_MODEL":"fixture", "OPENAI_API_KEY":"fixture-only",
+            "ASHBEL_OPPORTUNITY_ALLOWED_DOMAINS":"example.test"}
+    with patch.dict("os.environ", opts, clear=False):
+        result = research_public_opportunities(AREA, TODAY, client_factory=create_factory,
+                                               axis="referral_partners", recent=[partner])
+        assert result["signals"] == []
+        assert result["previous_exact_repeats_skipped"] == 1
+        assert "referral_partners" in create.call_args.kwargs["input"]
+        changed = {**partner, "project_stage":"new stage"}
+        create.return_value.output_text = json.dumps({"signals": [changed]})
+        result = research_public_opportunities(AREA, TODAY, client_factory=create_factory,
+                                               axis="referral_partners", recent=[partner])
+        assert result["signals"] == [changed]

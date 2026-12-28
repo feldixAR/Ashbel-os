@@ -241,7 +241,8 @@ def _payload(event, context):
         "owner_question": str((event.get("facts") or {}).get("owner_question") or "")[:1800 if event.get("source_ref") == "ashbelos:owner-console" else 650],
         "items": evidence, "allowed_refs": refs,
         **({"public_research": {"status": research.get("status"), "reason": research.get("reason"),
-             "candidates": [{k: row.get(k) for k in ("project_name", "city", "project_stage", "source_url", "category", "evidence_status", "next_action")} for row in research.get("candidates", [])[:3]],
+             "revenue_axis_coverage": research.get("revenue_axis_coverage", {}),
+             "candidates": [{k: row.get(k) for k in ("project_name", "city", "project_stage", "source_url", "category", "revenue_axis", "evidence_status", "next_action")} for row in research.get("candidates", [])[:3]],
              "verification_limit": "Provider consultation only; not verified lead, RFQ, permission or completed action."}}
            if research is not None else {}),
     }
