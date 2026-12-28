@@ -475,7 +475,10 @@ def process_event(event_id, context=None, clock=None):
                         "\n\nמחקר ציבורי: " + str(len(candidates)) + " הזדמנויות פוטנציאליות (טרם אומתו כלידים)."
                         + by_axis + "".join("\n- " + row["project_name"] + " · " + row["city"] + " · "
                                   + row["project_stage"] + " · " + row["source_url"]
-                                  + "\n  " + row["next_action"] for row in candidates)
+                                  + "\n  " + row["next_action"]
+                                  + ("\n  ערוץ עסקי לבירור בלבד: " + row["contact_route"]["source_url"]
+                                     if row.get("contact_route", {}).get("status") == "provider_consulted_route_needs_verification" else
+                                     "\n  ערוץ התקשרות טרם אומת.") for row in candidates)
                         + "\nלא נפתחה פנייה ולא נשמר ליד לא מאומת.")
                 elif public_research["status"] == "blocked":
                     decision["review_message"] += "\nמחקר ציבורי לא הושלם: " + public_research["reason"]

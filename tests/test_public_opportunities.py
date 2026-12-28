@@ -18,6 +18,7 @@ SIGNAL = {
     "source_url": "https://example.test/project", "published_date": "2026-12-02",
     "observed_date": "2026-12-27", "deadline": "",
     "evidence_text": "פרויקט מגורים בפתח תקווה בשלב חפירת מרתף",
+    "contact_page_url": "", "contact_route": "", "contact_evidence": "",
 }
 
 
@@ -273,3 +274,20 @@ def test_research_axis_filters_cross_axis_and_skips_exact_prior_receipt():
         result = research_public_opportunities(AREA, TODAY, client_factory=create_factory,
                                                axis="referral_partners", recent=[partner])
         assert result["signals"] == [changed]
+
+
+def test_contact_page_requires_consultation_and_never_claims_permission():
+    signal = {**SIGNAL, "contact_page_url": "https://example.test/vendor",
+              "contact_route": "vendor_portal",
+              "contact_evidence": "פרויקט בדיקה – מאגר ספקים ורכש"}
+    consulted = {signal["source_url"], signal["contact_page_url"]}
+    result = review_public_opportunities(context(), [signal], AREA, today=TODAY, consulted_urls=consulted)
+    route = result["candidates"][0]["contact_route"]
+    assert route["channel"] == "vendor_portal"
+    assert route["status"] == "provider_consulted_route_needs_verification"
+    assert route["permission_verified"] is False and route["can_send"] is False
+    result = review_public_opportunities(context(), [signal], AREA, today=TODAY, consulted_urls={signal["source_url"]})
+    assert result["candidates"][0]["contact_route"]["status"] == "contact_route_unverified"
+    result = review_public_opportunities(context(), [{**signal, "contact_evidence": "מאגר ספקים של עסק אחר"}], AREA,
+                                         today=TODAY, consulted_urls=consulted)
+    assert result["candidates"][0]["contact_route"]["status"] == "contact_route_unverified"

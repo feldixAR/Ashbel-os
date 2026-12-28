@@ -245,7 +245,7 @@ def review_public_opportunities(context, signals, areas, *, today=None, consulte
     import unicodedata
     from zoneinfo import ZoneInfo
     from skills.lead_intelligence import normalize, enrich, score_lead
-    from skills.outreach_intelligence import draft_project_interest
+    from skills.outreach_intelligence import draft_project_interest, recommend_public_contact_route
 
     today = today or datetime.datetime.now(ZoneInfo("Asia/Jerusalem")).date()
     areas = public_opportunity_areas(areas)
@@ -378,6 +378,7 @@ def review_public_opportunities(context, signals, areas, *, today=None, consulte
             else:
                 draft = draft_project_interest(name, city)
                 next_action = "אמת מקור, זהות פרויקט, זמינות עבודות אלומיניום וערוץ פנייה מורשה."
+            contact = recommend_public_contact_route(signal, consulted_urls=consulted_urls)
             qualified.append({
                 "project_name": name, "city": city, "project_stage": stage,
                 "category": category,
@@ -388,7 +389,7 @@ def review_public_opportunities(context, signals, areas, *, today=None, consulte
                 "evidence_status": "provider_consulted_unverified" if consulted_urls is not None else "supplied_unverified",
                 "score": score.score, "dedup_status": "no_exact_project_identity_match_review_required",
                 "next_action": next_action,
-                "approval_draft": draft.body, "approval_required": True,
+                "approval_draft": draft.body, "approval_required": True, "contact_route": contact,
             })
             seen.add(identity)
             seen_urls.setdefault(url, []).append((candidate_lot, identity[1]))

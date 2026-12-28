@@ -242,7 +242,7 @@ def _payload(event, context):
         "items": evidence, "allowed_refs": refs,
         **({"public_research": {"status": research.get("status"), "reason": research.get("reason"),
              "revenue_axis_coverage": research.get("revenue_axis_coverage", {}),
-             "candidates": [{k: row.get(k) for k in ("project_name", "city", "project_stage", "source_url", "category", "revenue_axis", "evidence_status", "next_action")} for row in research.get("candidates", [])[:3]],
+             "candidates": [{k: row.get(k) for k in ("project_name", "city", "project_stage", "source_url", "category", "revenue_axis", "evidence_status", "next_action", "contact_route")} for row in research.get("candidates", [])[:3]],
              "verification_limit": "Provider consultation only; not verified lead, RFQ, permission or completed action."}}
            if research is not None else {}),
     }

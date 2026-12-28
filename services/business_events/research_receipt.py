@@ -14,7 +14,7 @@ import uuid
 from routing.provider_access import ProviderAccessBlocked
 
 TYPE = "public_opportunity_research_receipt"
-PROMPT_REVISION = "three-revenue-channels-v2"
+PROMPT_REVISION = "three-revenue-channels-v3"
 AXES = {"all", "private_homes", "residential_buildings", "referral_partners"}
 
 
