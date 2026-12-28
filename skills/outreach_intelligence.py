@@ -210,6 +210,19 @@ def draft_project_interest(project_name: str, city: str) -> MessageDraft:
     )
 
 
+def draft_referral_interest(company_name: str, city: str) -> MessageDraft:
+    """Partner inquiry only; never claim a need or existing relationship."""
+    return MessageDraft(
+        subject=f"היכרות מקצועית — {company_name}",
+        body=(f"שלום,\nאשבל מערכות אלומיניום מבצעת עבודות לבתים פרטיים ולבנייני מגורים. "
+              f"נשמח לבדוק אפשרות לשיתוף פעולה בפרויקטים באזור {city} ולברר למי נכון לפנות. "
+              "תודה, אשבל מערכות אלומיניום."),
+        language="he", channel="manual", action_type="referral_interest",
+        tone="professional", requires_approval=True,
+        notes=["טיוטה בלבד. יש לאמת ערוץ פנייה עסקי והרשאה לפני שליחה."],
+    )
+
+
 def draft_followup(lead: dict[str, Any], previous: dict[str, Any] | None = None) -> MessageDraft:
     name    = lead.get("name") or "שלום"
     days    = previous.get("days_since") or 3 if previous else 3

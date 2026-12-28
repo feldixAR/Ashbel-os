@@ -318,14 +318,20 @@ def review_public_opportunities(context, signals, areas, *, today=None, consulte
                 raise ValueError("outside_selected_areas")
             if re.search(r"[\w.+-]+@[\w.-]+\.[A-Za-z]{2,}|(?:\+?972|0)[-\s]?\d(?:[-\s]?\d){7,9}", excerpt + " " + name):
                 raise ValueError("contact_data_not_allowed")
-            if not re.search(r"מגורים|דירות|בית פרטי|residential|apartments|private home", excerpt, re.I):
+            opportunity = signal.get("kind")
+            if opportunity == "referral_partner":
+                if not re.search(r"מפקח|פיקוח|ניהול פרויקט|אדריכל|עיצוב פנים|קבלן|contractor|architect|supervision|project management|interior design", excerpt, re.I):
+                    raise ValueError("partner_scope_not_evidenced")
+            elif opportunity == "private_home":
+                if not re.search(r"בית פרטי|בתים פרטיים|בנייה פרטית|בית צמוד קרקע|וילה|private home|villa|detached house", excerpt, re.I):
+                    raise ValueError("private_home_scope_not_evidenced")
+            elif not re.search(r"מגורים|דירות|בית פרטי|residential|apartments|private home", excerpt, re.I):
                 raise ValueError("residential_scope_not_evidenced")
             if key(city) not in key(excerpt) or key(stage) not in key(excerpt):
                 raise ValueError("location_or_stage_not_evidenced")
             published, observed = date(signal.get("published_date")), date(signal.get("observed_date"))
             if not published <= observed <= today or (today - observed).days > 7 or (today - published).days > 90:
                 raise ValueError("stale_or_future_source")
-            opportunity = signal.get("kind")
             deadline = None
             if opportunity == "aluminum_rfq":
                 deadline = date(signal.get("deadline"))
@@ -339,6 +345,10 @@ def review_public_opportunities(context, signals, areas, *, today=None, consulte
                 category = "rfq_needs_verification"
             elif opportunity == "residential_project":
                 category = "research_prospect"
+            elif opportunity == "private_home":
+                category = "private_home_prospect"
+            elif opportunity == "referral_partner":
+                category = "referral_partner_prospect"
             else:
                 raise ValueError("invalid_opportunity_kind")
             identity = (key(name), key(city))
@@ -358,14 +368,23 @@ def review_public_opportunities(context, signals, areas, *, today=None, consulte
                               "role": "יזם", "description": excerpt,
                               "source_type": "public_opportunity", "source_url": url})
             score = score_lead(enrich(lead), use_learning=False)
-            draft = draft_project_interest(name, city)
+            if opportunity == "referral_partner":
+                from skills.outreach_intelligence import draft_referral_interest
+                draft = draft_referral_interest(name, city)
+                next_action = "אמת תחום פעילות, אזור שירות, התאמה לשיתוף פעולה וערוץ פנייה עסקי."
+            elif opportunity == "private_home":
+                draft = draft_project_interest(name, city)
+                next_action = "אמת שהצורך באלומיניום עדיין פתוח, את שלב הבנייה ואת ערוץ הפנייה המותר."
+            else:
+                draft = draft_project_interest(name, city)
+                next_action = "אמת מקור, זהות פרויקט, זמינות עבודות אלומיניום וערוץ פנייה מורשה."
             qualified.append({
                 "project_name": name, "city": city, "project_stage": stage,
                 "category": category, "source_url": url, "published_date": published.isoformat(),
                 "observed_date": observed.isoformat(), "deadline": deadline.isoformat() if deadline else None,
                 "evidence_status": "provider_consulted_unverified" if consulted_urls is not None else "supplied_unverified",
                 "score": score.score, "dedup_status": "no_exact_project_identity_match_review_required",
-                "next_action": "אמת מקור, זהות פרויקט, זמינות עבודות אלומיניום וערוץ פנייה מורשה.",
+                "next_action": next_action,
                 "approval_draft": draft.body, "approval_required": True,
             })
             seen.add(identity)

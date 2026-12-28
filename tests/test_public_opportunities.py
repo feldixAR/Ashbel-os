@@ -211,3 +211,28 @@ class PublicOpportunityTest(unittest.TestCase):
                           json={"mode": "authorized_research", "areas": AREA}, headers=auth)
             self.assertEqual(r.status_code, 503)
             self.assertEqual(r.json["reason"], "openai_research_access_not_authorized")
+
+
+def test_three_revenue_channels_remain_unverified_and_never_send():
+    home = {**SIGNAL, "kind": "private_home", "project_name": "בית בדיקה",
+            "source_url": "https://example.test/home",
+            "evidence_text": "בית פרטי בפתח תקווה בשלב חפירת מרתף"}
+    partner = {**SIGNAL, "kind": "referral_partner", "project_name": "פיקוח בדיקה",
+               "source_url": "https://example.test/partner", "project_stage": "פיקוח בנייה",
+               "evidence_text": "משרד פיקוח בנייה בפתח תקווה"}
+    signals = [SIGNAL, home, partner]
+    result = review_public_opportunities(context(), signals, AREA, today=TODAY,
+                                        consulted_urls={s["source_url"] for s in signals})
+    assert {c["category"] for c in result["candidates"]} == {
+        "research_prospect", "private_home_prospect", "referral_partner_prospect"}
+    assert result["verified_new_leads"] == 0
+    assert result["verified_open_rfqs"] == 0
+    assert result["sent_outreach"] is False
+    assert result["crm_written"] is False
+    assert all(c["approval_required"] for c in result["candidates"])
+    assert "שיתוף פעולה" in next(c for c in result["candidates"]
+                                if c["category"] == "referral_partner_prospect")["approval_draft"]
+    invalid = {**partner, "evidence_text": "חנות בפתח תקווה בשלב פיקוח בנייה".replace("פיקוח בנייה", "פתיחה"),
+               "project_stage": "פתיחה"}
+    result = review_public_opportunities(context(), [invalid], AREA, today=TODAY)
+    assert result["rejected"][0]["reason"] == "partner_scope_not_evidenced"

@@ -552,7 +552,9 @@ def _domain_roles(message, item, requested):
         "ביצוע": ("operations",), "לשכה וידע": ("pmo", "knowledge"),
     }.get(direct.group(1), ())) if direct else []
     growth = re.search(r"שיווק|פרסום|מודעות|ממומן|פייסבוק|אינסטגרם|נוכחות ברשת|אתר אינטרנט|אסטרטגי|עוד (?:עבודות|פרויקטים|לקוחות|עסקאות)|להגדיל (?:את )?(?:המכירות|הצבר)|קמפיין|פוסטים?", message)
-    if growth:
+    if re.search(r"שותפי (?:הפניה|הפניות)|שיתו[ףפ] פעולה|לידים|הזדמנויות|שלושת הצירים|בתי[ם] פרטיי[ם].*בנייני", message):
+        preferred.extend(("sales", "marketing", "strategy", "finance"))
+    elif growth:
         preferred.extend(("marketing", "strategy", "finance", "sales"))
     elif re.search(r"הנח[הת]|באוהאוס|באו האוס|סדרה מיוחדת|מחירון ספק|כדאי לקחת את העבודה", message):
         preferred.extend(("procurement", "finance", "pricing",
