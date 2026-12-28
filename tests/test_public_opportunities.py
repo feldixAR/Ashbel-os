@@ -372,3 +372,143 @@ def test_direct_source_verification_uses_exact_page_without_redirects(monkeypatc
     assert session.return_value.__enter__.return_value.get.call_args.kwargs["allow_redirects"] is False
     assert not _verify_public_sources([{**signal, "evidence_text": "invented"}],
                                      {signal["source_url"]}, ["example.test"], time.monotonic() + 10)
+
+
+class ResearchFailureReceiptTest(unittest.TestCase):
+    def setUp(self):
+        self.factory = MagicMock()
+        self.create = self.factory.return_value.__enter__.return_value.responses.create
+        self.opts = {"ASHBEL_AI_SPECIALISTS_ENABLED": "true", "ASHBEL_SPECIALIST_PROVIDER": "openai",
+                     "ASHBEL_OPENAI_SPECIALIST_MODEL": "fixture", "OPENAI_API_KEY": "fixture",
+                     "ASHBEL_OPPORTUNITY_ALLOWED_DOMAINS": "example.test"}
+        self.good = NS(type="web_search_call", status="completed",
+                       action=NS(type="search", query="unsafe contents not to retain",
+                                 sources=[NS(url=SIGNAL["source_url"])]))
+        self.message = NS(type="message", content=[NS(annotations=[
+            NS(type="url_citation", url=SIGNAL["source_url"])])])
+        self.response = NS(status="completed", id="fixture_response", model="fixture",
+                           usage=NS(input_tokens=30, output_tokens=10, total_tokens=40),
+                           output_text=json.dumps({"signals": [SIGNAL]}), output=[])
+        self.create.return_value = self.response
+
+    def test_tool_missing_or_excess_keeps_reserve_and_distinct_receipt(self):
+        with patch.dict("os.environ", self.opts, clear=False), \
+             patch("services.business_events.openai_responses._settle") as settle:
+            for items, expected in (([self.message], "missing"),
+                                    ([self.good] * 3 + [self.message], "excess")):
+                self.response.output = items
+                with self.assertRaises(ProviderResponseError) as blocked:
+                    research_public_opportunities(AREA, TODAY, client_factory=self.factory)
+                self.assertEqual(blocked.exception.reason, "openai_research_tool_missing_or_excess")
+                trace = blocked.exception.trace
+                tools = trace["research_tool_receipt"]
+                self.assertEqual(tools["count_status"], expected)
+                count = 0 if expected == "missing" else 3
+                self.assertEqual(tools["search_calls"], count)
+                self.assertEqual(tools["completed_search_calls"], count)
+                self.assertEqual(tools["action_status_counts"].get("search:completed", 0), count)
+                self.assertEqual(trace["provider_response_id"], self.response.id)
+                self.assertEqual(trace["measured_usage"]["total_tokens"], 40)
+                self.assertNotIn("unsafe contents", json.dumps(trace))
+                self.assertNotIn(SIGNAL["source_url"], json.dumps(trace))
+                settle.assert_not_called()
+            self.response.output = [self.good, self.message]
+            receipt = research_public_opportunities(AREA, TODAY, client_factory=self.factory)
+            self.assertEqual(receipt["provider_trace"]["research_tool_receipt"]["count_status"], "within_limit")
+            settle.assert_called_once()
+
+    def test_nested_json_tool_items_are_valid_bounded_receipts(self):
+        self.response.output = [
+            {"type": "web_search_call", "status": "completed",
+             "action": {"type": "search", "sources": [{"url": SIGNAL["source_url"]}]}},
+            {"type": "web_search_call", "status": "completed",
+             "action": {"type": "open_page", "url": "https://example.test/other"}},
+            {"type": "message", "content": [{"annotations": [
+                {"type": "url_citation", "url": "https://example.test/third"},
+                {"type": "url_citation", "url": "https://outside.test/unallowed"},
+            ]}]},
+        ]
+        with patch.dict("os.environ", self.opts, clear=False):
+            receipt = research_public_opportunities(AREA, TODAY, client_factory=self.factory)
+        self.assertEqual(receipt["search_calls"], 2)
+        self.assertEqual(receipt["consulted_urls"], {SIGNAL["source_url"],
+            "https://example.test/other", "https://example.test/third"})
+        self.assertEqual(receipt["provider_trace"]["research_tool_receipt"]["action_status_counts"],
+                         {"search:completed": 1, "open_page:completed": 1})
+
+    def test_incomplete_response_keeps_action_and_status_counts(self):
+        self.response.status = "incomplete"
+        self.response.incomplete_details = NS(reason="max_output_tokens")
+        self.response.output = [self.good, NS(type="web_search_call", status="failed",
+            action=NS(type="open_page", url=SIGNAL["source_url"]))]
+        with patch.dict("os.environ", self.opts, clear=False), \
+             patch("services.business_events.openai_responses._settle") as settle:
+            with self.assertRaises(ProviderResponseError) as blocked:
+                research_public_opportunities(AREA, TODAY, client_factory=self.factory)
+            self.assertEqual(blocked.exception.reason, "openai_research_response_incomplete")
+            tools = blocked.exception.trace["research_tool_receipt"]
+            self.assertEqual(tools["response_status"], "incomplete")
+            self.assertEqual(tools["incomplete_reason"], "max_output_tokens")
+            self.assertEqual(tools["action_status_counts"], {"search:completed": 1, "open_page:failed": 1})
+            settle.assert_not_called()
+
+    def test_all_axes_blocked_keeps_axis_coverage_and_error_receipts(self):
+        from services.business_events.openai_responses import screen_live_opportunities
+        axes = []
+        def blocked(areas, today, *, axis, **kwargs):
+            axes.append(axis)
+            raise ProviderResponseError({"provider_response_id": "fixture_" + axis,
+                "research_tool_receipt": {"search_calls": 0, "count_status": "missing"}},
+                "openai_research_tool_missing_or_excess")
+        with patch.dict("os.environ", {"ASHBEL_OPENAI_PILOT_ENABLED": "false"}), \
+             patch("services.business_events.openai_responses.research_public_opportunities", side_effect=blocked):
+            result = screen_live_opportunities(context(), AREA)
+            self.assertEqual(result["status"], "blocked")
+            self.assertEqual(len(axes), 3)
+            for axis in axes:
+                self.assertEqual(result["revenue_axis_coverage"][axis]["status"], "research_blocked")
+                self.assertEqual(result["research"]["axis_failure_receipts"][axis]["provider_trace"]
+                                 ["provider_response_id"], "fixture_" + axis)
+            self.assertEqual(result["candidates"], [])
+            self.assertEqual(result["verified_new_leads"], 0)
+            self.assertFalse(result["crm_written"])
+            self.assertFalse(result["sent_outreach"])
+            axes.clear()
+            single = screen_live_opportunities(context(), AREA, axis="referral_partners")
+            self.assertEqual(axes, ["referral_partners"])
+            self.assertEqual(single["revenue_axis_coverage"]["residential_buildings"]["status"],
+                             "not_searched_in_this_batch")
+
+    def test_durable_failed_scope_replays_metadata_never_fetches_again(self):
+        import sys
+        from contextlib import contextmanager
+        from services.business_events.research_receipt import research_once
+        rows = {}
+        @contextmanager
+        def get_session():
+            yield NS(get=lambda model, ident: rows.get(ident), add=lambda row: rows.update({row.id: row}))
+        modules = {"services.storage.db": NS(get_session=get_session),
+                   "services.storage.models.task": NS(TaskModel=NS),
+                   "sqlalchemy.exc": NS(IntegrityError=type("IntegrityError", (Exception,), {}))}
+        trace = {"provider_response_id": "fixture", "research_tool_receipt":
+                 {"search_calls": 3, "count_status": "excess"}}
+        fetch = MagicMock(side_effect=ProviderResponseError(trace, "openai_research_tool_missing_or_excess"))
+        with patch.dict(sys.modules, modules), patch.dict("os.environ", self.opts):
+            with self.assertRaises(ProviderResponseError) as error:
+                research_once(AREA, TODAY, fetch, axis="referral_partners")
+            self.assertEqual(error.exception.trace, trace)
+            self.assertEqual(len(rows), 1)
+            row = next(iter(rows.values()))
+            self.assertEqual(row.status, "failed")
+            self.assertEqual(row.output_data["provider_trace"], trace)
+            with self.assertRaises(ProviderResponseError) as reused:
+                research_once(AREA, TODAY, fetch, axis="referral_partners")
+            self.assertEqual(reused.exception.trace, trace)
+            self.assertTrue(reused.exception.receipt_reused)
+            fetch.assert_called_once()
+            # Older uncertain in-flight receipts remain closed, never reset.
+            row.status = "running"
+            with self.assertRaises(ProviderAccessBlocked) as old:
+                research_once(AREA, TODAY, fetch, axis="referral_partners")
+            self.assertEqual(str(old.exception), "public_research_already_attempted_current_scope")
+            fetch.assert_called_once()

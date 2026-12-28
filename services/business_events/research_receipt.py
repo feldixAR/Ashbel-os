@@ -53,6 +53,24 @@ def _restore(data):
             "source_search_calls": data.get("search_calls", 0), "search_calls": 0}
 
 
+def _existing_receipt(row, scope):
+    if row is None or row.type != TYPE or row.input_data != scope:
+        raise ProviderAccessBlocked("public_research_receipt_unverified")
+    if row.status == "done":
+        return _restore(row.output_data)
+    if row.status == "failed":
+        # Replay the sanitized diagnostics, not the billable provider request.
+        data = row.output_data
+        if (isinstance(data, dict) and isinstance(data.get("provider_trace"), dict)
+                and isinstance(data.get("reason"), str)
+                and re.fullmatch(r"openai_research_[a-z_]{1,70}", data["reason"])):
+            from services.business_events.openai_responses import ProviderResponseError
+            error = ProviderResponseError(data["provider_trace"], data["reason"])
+            error.receipt_reused = True
+            raise error
+    raise ProviderAccessBlocked("public_research_already_attempted_current_scope")
+
+
 def research_once(areas, today, fetch, *, axis="all", can_fetch=None):
     """Return one current-scope receipt or obtain it once, then reuse without billing.
 
@@ -68,11 +86,7 @@ def research_once(areas, today, fetch, *, axis="all", can_fetch=None):
         with get_session() as session:
             row = session.get(TaskModel, ident)
             if row is not None:
-                if row.type != TYPE or row.input_data != scope:
-                    raise ProviderAccessBlocked("public_research_receipt_unverified")
-                if row.status == "done":
-                    return _restore(row.output_data)
-                raise ProviderAccessBlocked("public_research_already_attempted_current_scope")
+                return _existing_receipt(row, scope)
             if can_fetch is not None and not can_fetch():
                 raise ProviderAccessBlocked("public_research_time_budget_exhausted")
             session.add(TaskModel(id=ident, type=TYPE, action="public_research",
@@ -81,10 +95,24 @@ def research_once(areas, today, fetch, *, axis="all", can_fetch=None):
         # Another worker claimed before this transaction committed. Do not bill.
         with get_session() as session:
             row = session.get(TaskModel, ident)
-            if row is not None and row.type == TYPE and row.input_data == scope and row.status == "done":
-                return _restore(row.output_data)
+            if row is not None:
+                return _existing_receipt(row, scope)
         raise ProviderAccessBlocked("public_research_already_attempted_current_scope") from None
-    receipt = fetch()
+    from services.business_events.openai_responses import ProviderResponseError
+    try:
+        receipt = fetch()
+    except ProviderResponseError as exc:
+        # The failed provider response has already cost (or reserved) money.
+        # Record bounded receipt metadata only; never persist model prose or
+        # external page/query content, and never retry the claimed scope.
+        with get_session() as session:
+            row = session.get(TaskModel, ident)
+            if row is None or row.type != TYPE or row.status != "running" or row.input_data != scope:
+                raise ProviderAccessBlocked("public_research_receipt_unverified") from None
+            row.output_data = {"reason": exc.reason, "provider_trace": exc.trace,
+                               "searched_at": dt.datetime.now(dt.timezone.utc).isoformat()}
+            row.status = "failed"
+        raise
     data = {**receipt, "signals": [s for s in receipt["signals"] if _public_signal(s)],
             "consulted_urls": sorted(receipt["consulted_urls"]),
             "searched_at": dt.datetime.now(dt.timezone.utc).isoformat()}

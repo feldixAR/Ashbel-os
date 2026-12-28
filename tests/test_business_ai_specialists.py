@@ -421,3 +421,152 @@ def test_research_synthesis_candidate_selection_preserves_all_three_axes():
     rows += [{"revenue_axis": "private_homes"}, {"revenue_axis": "referral_partners"}]
     assert {r["revenue_axis"] for r in ai._research_candidates({"candidates": rows})} == {
         "private_homes", "residential_buildings", "referral_partners"}
+
+
+@pytest.mark.parametrize("failure", [None, "ceo_timeout", "qa_rejected", "reused_receipt", "disabled"])
+def test_project_six_specialists_revisions_ceo_qa_and_hold(monkeypatch, failure):
+    """Real provider adapter with a local fake transport, no paid request."""
+    import hashlib
+    import time
+    from contextlib import contextmanager
+    from types import SimpleNamespace
+    from uuid import uuid4
+    from routing import model_router as router
+    from services.business_events import openai_responses as adapter
+    from services.storage.db import create_all_tables, get_session
+    from services.storage.models.task import TaskModel
+
+    create_all_tables()
+    for key, value in {
+        "ASHBEL_AI_SPECIALISTS_ENABLED": "true", "ASHBEL_OWNER_DELIBERATION_ENABLED": "true",
+        "ASHBEL_OWNER_CEO_SYNTHESIS_ENABLED": "false" if failure == "disabled" else "true",
+        "ASHBEL_SPECIALIST_PROVIDER": "openai", "OPENAI_API_KEY": "offline-test-only",
+        "ASHBEL_OPENAI_SPECIALIST_MODEL": "fixture-specialist", "ASHBEL_OPENAI_QA_MODEL": "fixture-qa",
+    }.items():
+        monkeypatch.setenv(key, value)
+    e, ctx = event(), context()
+    e["source_ref"] = "ashbelos:owner-console"
+    report = {"status": "review_required", "pricing_source_version": "sha256:fixture",
+              "openings": [{"part": str(i), "issues": ["מידות לא אומתו", "חומרה חסרה"],
+                            "plan_ref": f"פתחים בתכנון!A{i}:N{i}"} for i in range(15)],
+              "recorded_gaps": [{"part": str(i), "gap": "חסר מפרט שקול ותנאי תשלום",
+                                 "action": "אימות הנדסי פנימי"} for i in range(13)],
+              "supplier_price_verified": False, "full_cost_ils": None, "profit_ils": None,
+              "missing": ["מפרט שקול", "התקנה", "תנאי תשלום"]}
+    ctx.update(project_spec_review=report, owner_model_deadline=time.monotonic() + 95)
+    e["facts"]["project_spec_review_sha256"] = hashlib.sha256(
+        json.dumps(report, ensure_ascii=False, sort_keys=True).encode()).hexdigest()
+    roles = ai.select_model_roles(e, ctx, list(ai.ROLES))
+    assert len(roles) == 6
+    observed, reserves = [], []
+    real_timeout = router.bounded_timeout
+    def timeout(preferred, deadline=None, *, reserve=0):
+        reserves.append(reserve)
+        bounded = real_timeout(preferred, deadline, reserve=reserve)
+        assert bounded <= preferred
+        return bounded
+    monkeypatch.setattr(router, "bounded_timeout", timeout)
+    real_invoke = adapter.invoke
+
+    def create(**kwargs):
+        schema = kwargs["text"]["format"]["schema"]
+        raw = json.loads(kwargs["input"])
+        is_qa = kwargs["model"] == "fixture-qa"
+        ceo = "owner_role" in schema["required"]
+        revision = "revision_reason" in schema["required"]
+        phase = "qa" if is_qa else "ceo" if ceo else "revision" if revision else "first"
+        observed.append(phase)
+        source = raw["source"] if is_qa or ceo else raw
+        assert source["project_spec_review"] == report
+        if ceo:
+            assert set(raw["revisions"]) == set(roles)
+            assert set(schema["properties"]["owner_role"]["enum"]) == set(roles)
+            if failure == "ceo_timeout":
+                raise TimeoutError("owner_model_budget_exhausted")
+            data = {"assessment": "נדרש מפרט שקול", "next_action": "אימות פנימי",
+                    "missing": ["התקנה"], "evidence_index": 1,
+                    "owner_role": "engineering", "followup": "בדוק תכולה ותנאי תשלום"}
+        elif is_qa:
+            assert len(raw["specialists"]) == 6
+            assert source["ceo_draft"].startswith("החלטה: HOLD")
+            assert set(source["deliberation"]["prior_task_ids"]) == set(roles)
+            data = {"passed": failure != "qa_rejected", "reason": "fixture",
+                    "ceo_passed": failure != "qa_rejected", "ceo_reason": "fixture"}
+        else:
+            data = {"assessment": "חסר מפרט", "next_action": "בדיקה פנימית",
+                    "missing": ["עלות לא מאומתת"], "evidence_index": 1}
+            if revision:
+                assert source["your_question"]
+                data.update(revision_reason="חסר מקור", reply_status="unresolved", reply="חסר תשלום מאומת")
+            else:
+                data["peer_question"] = "האם התכולה שקולה?"
+        return SimpleNamespace(status="completed", output_text=json.dumps(data), model=kwargs["model"],
+                               id="reused" if failure == "reused_receipt" else str(uuid4()),
+                               usage=SimpleNamespace(input_tokens=100, output_tokens=30, total_tokens=130))
+
+    @contextmanager
+    def factory(**kwargs):
+        assert kwargs["max_retries"] == 0
+        assert 0 < kwargs["timeout"] <= ai.OWNER_SPECIALIST_TIMEOUT
+        yield SimpleNamespace(responses=SimpleNamespace(create=create))
+    monkeypatch.setattr(adapter, "invoke", lambda *args, **kwargs:
+                        real_invoke(*args, **kwargs, client_factory=factory))
+    trace = str(uuid4())
+    result = ai.run_for_owner_review(e, ctx, roles, trace)
+    if failure == "disabled":
+        assert result["status"] == "blocked" and not observed
+        return
+    receipt = result["deliberation"]
+    assert observed[:12] == ["first"] * 6 + ["revision"] * 6
+    assert reserves[:12] == [58] * 6 + [38] * 6
+    assert result["external_execution"] is False
+    if failure == "ceo_timeout":
+        assert observed[-1] == "ceo" and "qa" not in observed
+        assert receipt["status"] == "blocked_ceo_synthesis"
+        assert receipt["ceo_synthesis"]["validation_code"] == "owner_model_budget_exhausted"
+    else:
+        assert observed[-2:] == ["ceo", "qa"] and reserves[-2:] == [18, 0]
+        assert receipt["status"] == ({"qa_rejected": "ceo_reconciliation_required",
+                                     "reused_receipt": "project_chain_receipts_unverified"}.get(failure)
+                                    or "qa_verified_hold_synthesis")
+        assert bool(ai.project_chain_verified(result, e["facts"], ctx["snapshot_sha256"])) == (failure is None)
+        assert receipt["ceo_synthesis"]["decision"] == "hold"
+        assert result["qa"]["ceo_draft_sha256"] == receipt["ceo_synthesis"]["proposal_sha256"]
+    assert result["status"] == ("qa_verified_advice_only" if failure is None else "unverified")
+    with get_session() as session:
+        tasks = session.query(TaskModel).filter_by(trace_id=trace).all()
+        assert len(tasks) == len(observed)
+        assert len({t.id for t in tasks}) == len(tasks)
+
+
+def test_project_six_roles_parallel_postgres_rounds_without_extra_calls(monkeypatch):
+    """Check the PostgreSQL dispatch shape with a dual-round six-party barrier."""
+    import hashlib
+    import threading
+    from types import SimpleNamespace
+    from services.storage import db
+    for name in ("ASHBEL_AI_SPECIALISTS_ENABLED", "ASHBEL_OWNER_DELIBERATION_ENABLED",
+                 "ASHBEL_OWNER_CEO_SYNTHESIS_ENABLED"):
+        monkeypatch.setenv(name, "true")
+    e, ctx = event(), context()
+    e["source_ref"] = "ashbelos:owner-console"
+    report = {"status": "review_required", "pricing_source_version": "fixture"}
+    ctx["project_spec_review"] = report
+    e["facts"]["project_spec_review_sha256"] = hashlib.sha256(
+        json.dumps(report, ensure_ascii=False, sort_keys=True).encode()).hexdigest()
+    monkeypatch.setattr(db, "engine", SimpleNamespace(dialect=SimpleNamespace(name="postgresql")))
+    barrier = threading.Barrier(6, timeout=3)
+    observed = []
+    def traced(role, event, context, trace_id, source):
+        barrier.wait()
+        rev = bool(source.get("deliberation"))
+        observed.append((role, rev))
+        return {"status": "completed_advice_only", "assessment": "fixture", "next_action": "check",
+                "missing": [], "evidence_refs": source["allowed_refs"], "task_id": str(role) + str(rev),
+                **({"revision_reason": "fixture"} if rev else {"peer_question": None})}
+    monkeypatch.setattr(ai, "_traced", traced)
+    monkeypatch.setattr(ai, "_traced_ceo_synthesis", Mock(return_value={"status": "failed"}))
+    result = ai.run_for_owner_review(e, ctx, ai.ROLES, "fixture")
+    assert len(observed) == 12
+    assert result["deliberation"]["status"] == "blocked_ceo_synthesis"
+    ai._traced_ceo_synthesis.assert_called_once()

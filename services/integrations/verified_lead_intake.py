@@ -500,7 +500,39 @@ def prepare_first_contact_preview(rows, data, *, phone_id, existing_outbound):
             "crm_written": False, "sent_outreach": False, "can_send": False}
 
 
-def canonical_whatsapp_intake(data, *, reply=False, gmail=False, draft=False, send=False, first_contact=False):
+def approve_first_contact_draft(rows, data, *, phone_id, existing_outbound, record_approval):
+    """Record only review of the exact draft, never permission to contact a lead.
+
+    Re-run the canonical preview against current rows and outbound history
+    before recording the explicitly confirmed digest. The existing approval
+    repository enforces one record per recipient and verifies its readback.
+    """
+    if data.get("confirm_first_contact_draft") is not True or not isinstance(data.get("approval_digest"), str):
+        return blocked("exact_first_contact_draft_confirmation_required")
+    preview = prepare_first_contact_preview(rows, data, phone_id=phone_id, existing_outbound=existing_outbound)
+    if preview["status"] != "first_contact_preview_only":
+        return preview
+    if not preview["exact_digest_matches"]:
+        return blocked("exact_first_contact_draft_confirmation_required")
+    details = {**preview["approval_details"], "approval_digest": preview["approval_digest"],
+               "draft_body": data["draft_body"], "channel": "whatsapp", "transport_authorized": False}
+    try:
+        approval_id = record_approval(details)
+    except ValueError:
+        return blocked("first_contact_existing_approval_changed_or_unverified")
+    except Exception:
+        return blocked("first_contact_approval_readback_failed")
+    if not isinstance(approval_id, str) or not re.fullmatch(r"[a-f0-9-]{36}", approval_id):
+        return blocked("first_contact_approval_readback_failed")
+    return {**preview, "status": "first_contact_draft_approval_recorded",
+            "approval_id": approval_id, "draft_approval_recorded": True,
+            "approval_scope": "draft_only", "transport_authorized": False,
+            "remaining_gates": ["verified_customer_opt_in", "meta_approved_template_and_parameters",
+                                "verified_first_contact_transport", "explicit_transport_approval"]}
+
+
+def canonical_whatsapp_intake(data, *, reply=False, gmail=False, draft=False, send=False, first_contact=False,
+                              first_contact_approval=False):
     """Existing canonical intake route for reviewed inbound provider receipts."""
 
     import datetime as dt
@@ -511,6 +543,8 @@ def canonical_whatsapp_intake(data, *, reply=False, gmail=False, draft=False, se
     from zoneinfo import ZoneInfo
     if not isinstance(data,dict):
         return blocked("invalid_intake_request")
+    if first_contact_approval and not first_contact:
+        return blocked("first_contact_approval_requires_canonical_preview")
     if first_contact and (reply or gmail or draft or send):
         return blocked("first_contact_is_preview_only")
     if send and (not reply or gmail or draft or data.get("action") not in ("send","reconcile")
@@ -616,6 +650,11 @@ def canonical_whatsapp_intake(data, *, reply=False, gmail=False, draft=False, se
                             except (ValueError, TypeError, AttributeError):
                                 continue
                     return False
+                if first_contact_approval:
+                    from services.storage.repositories.approval_repo import ApprovalRepository
+                    return approve_first_contact_draft(read_rows(), data, phone_id=phone_id,
+                            existing_outbound=existing_outbound,
+                            record_approval=ApprovalRepository().record_canonical_first_contact_draft)
                 return prepare_first_contact_preview(read_rows(), data, phone_id=phone_id,
                                                      existing_outbound=existing_outbound)
             def append_row(row):

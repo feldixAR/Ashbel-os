@@ -90,7 +90,7 @@ def enabled():
     return os.getenv("ASHBEL_AI_SPECIALISTS_ENABLED", "false").lower() == "true"
 
 
-def _invoke_model(name, system, prompt, max_tokens=360, timeout=7, *, structured=False, draft_review=False, revision_review=False, question_review=False, ceo_synthesis=False, revision_has_question=None):
+def _invoke_model(name, system, prompt, max_tokens=360, timeout=7, *, structured=False, draft_review=False, revision_review=False, question_review=False, ceo_synthesis=False, revision_has_question=None, ceo_owner_roles=None):
     provider = os.getenv("ASHBEL_SPECIALIST_PROVIDER", "anthropic").strip().lower()
     if provider not in {"anthropic", "openai"}:
         raise ValueError("unsupported_specialist_provider")
@@ -128,7 +128,8 @@ def _invoke_model(name, system, prompt, max_tokens=360, timeout=7, *, structured
                 options["output_schema"] = {
                     **OWNER_SPECIALIST_SCHEMA,
                     "properties": {**OWNER_SPECIALIST_SCHEMA["properties"],
-                                   "owner_role": {"type": "string"},
+                                   "owner_role": ({"type": "string", "enum": list(ceo_owner_roles)}
+                                                  if ceo_owner_roles else {"type": "string"}),
                                    "followup": {"type": "string"}},
                     "required": [*OWNER_SPECIALIST_SCHEMA["required"], "owner_role", "followup"],
                 }
@@ -180,6 +181,22 @@ def _provider_trace(answer, default_model):
                      measured_usage=answer.measured_usage,
                      stop_reason=getattr(answer, "stop_reason", None))
     return trace
+
+
+def _failure_details(exc):
+    # Persist bounded, known validation/guard reasons only. A raw provider
+    # exception could include credentials, contact information or model text.
+    code = str(exc)
+    safe = {"invalid_object", "wrong_role", "invalid_evidence_index", "invalid_advice_length",
+            "invalid_missing_fields", "invalid_source_reference", "unsupported_outbound_or_money_claim",
+            "unsupported_outbound_claim", "unverified_currency_claim", "invalid_revision_reason",
+            "invalid_peer_reply", "invalid_peer_question", "invalid_ceo_assignment",
+            "invalid_qa_result", "invalid_ceo_qa_result", "openai_request_budget_exceeded",
+            "owner_model_budget_exhausted", "openai_pilot_lifetime_limit",
+            "openai_pilot_budget_ledger_unverified", "openai_pilot_durable_budget_unavailable",
+            "openai_plan_access_pending"}
+    return {"error_code": type(exc).__name__,
+            **({"validation_code": code} if code in safe else {})}
 
 
 def _project_spec_review(event, context):
@@ -370,8 +387,15 @@ def _traced(role, event, context, trace_id, source):
         kwargs = {}
         if web:
             from routing.model_router import bounded_timeout
+            # Project review requires two complete specialist rounds, a
+            # CEO proposal and independent QA. Reserve all downstream
+            # stages rather than spending the final available seconds on
+            # advice which cannot be independently checked.
+            reserve = OWNER_QA_TIMEOUT
+            if source.get("project_spec_review"):
+                reserve += OWNER_SPECIALIST_TIMEOUT * (1 if exchange else 2)
             kwargs.update(timeout=bounded_timeout(
-                OWNER_SPECIALIST_TIMEOUT, context.get("owner_model_deadline"), reserve=OWNER_QA_TIMEOUT),
+                OWNER_SPECIALIST_TIMEOUT, context.get("owner_model_deadline"), reserve=reserve),
                           max_tokens=OWNER_SPECIALIST_TOKENS, structured=True)
         model_source = source
         if exchange:
@@ -383,7 +407,7 @@ def _traced(role, event, context, trace_id, source):
         elif peer:
             kwargs["question_review"] = True
         answer = _invoke_model("claude_haiku", system,
-                               json.dumps(model_source, ensure_ascii=False), **kwargs)
+                               json.dumps(model_source, ensure_ascii=False, separators=(",", ":")), **kwargs)
         output.update(_provider_trace(answer, "claude_haiku"))
         output = {**_validated(answer, role, source["allowed_refs"], indexed=indexed,
                                 currency_evidence=currency_evidence),
@@ -424,15 +448,7 @@ def _traced(role, event, context, trace_id, source):
                    "provider_response_id", "measured_usage", "stop_reason")}
         output["status"] = "failed"
         output.update(getattr(exc, "trace", {}))
-        output["error_code"] = type(exc).__name__
-        # Internal allowlisted validation reasons only; never raw model text.
-        if type(exc) is ValueError and str(exc) in {
-            "invalid_object", "wrong_role", "invalid_evidence_index", "invalid_advice_length",
-            "invalid_missing_fields", "invalid_source_reference", "unsupported_outbound_or_money_claim",
-            "unsupported_outbound_claim", "unverified_currency_claim", "invalid_revision_reason",
-            "invalid_peer_reply", "invalid_peer_question"
-        }:
-            output["validation_code"] = str(exc)
+        output.update(phase=phase, **_failure_details(exc))
     finally:
         # Log only role, outcome, exception class and latency, never prompts or secrets.
         log.info("owner_ai_specialist role=%s status=%s error=%s elapsed_ms=%d",
@@ -463,6 +479,7 @@ def _traced_ceo_synthesis(event, context, trace_id, source, accepted):
                               input_data={"event_id": event["id"], "source_fingerprint": source["source_fingerprint"],
                                           "revision_task_ids": revisions}))
     output = {"task_id": tid, "agent_id": "asif_llm_ceo", "status": "failed"}
+    project_hold = bool(source.get("project_spec_review"))
     try:
         inputs = {r: {k: v[k] for k in ("assessment", "next_action", "missing", "evidence_refs",
                                        "revision_reason", "peer_reply") if k in v} for r, v in accepted.items()}
@@ -472,11 +489,19 @@ def _traced_ceo_synthesis(event, context, trace_id, source, accepted):
             "followup. Use actual source evidence, not peer agreement. Resolve tradeoffs; state missing "
             "facts. If material evidence or peer answers are missing, make a specific HOLD decision, not clearance. "
             "Return assessment, next_action, missing, evidence_index, owner_role, followup. "
-            "Hebrew, concise. No amounts, URLs, external contact, commitment or write.",
-            json.dumps({"source": source, "revisions": inputs}, ensure_ascii=False),
+            "Use exactly one role key from revisions for owner_role, not a translated name. "
+            "Hebrew: at most 55 characters each for assessment and next_action, "
+            "at most three missing items of 30 characters each, and at most 120 characters for followup. "
+            "No amounts, URLs, external contact, commitment or write."
+            + (" This project source audit requires HOLD regardless of peer consensus. "
+               "Identify the actual missing equivalent scope, cost and payment evidence, and "
+               "assign the next internal action; never state quote, profit, procurement or execution clearance."
+               if project_hold else ""),
+            json.dumps({"source": source, "revisions": inputs}, ensure_ascii=False, separators=(",", ":")),
             max_tokens=480, timeout=bounded_timeout(OWNER_SPECIALIST_TIMEOUT,
                                                     context.get("owner_model_deadline"), reserve=OWNER_QA_TIMEOUT),
-            structured=True, ceo_synthesis=True)
+            structured=True, ceo_synthesis=True,
+            ceo_owner_roles=tuple(accepted) if project_hold else None)
         output.update(_provider_trace(raw, "claude_haiku"))
         data = json.loads(raw)
         advice = _validated(raw, "ceo", source["allowed_refs"], indexed=True)
@@ -484,15 +509,20 @@ def _traced_ceo_synthesis(event, context, trace_id, source, accepted):
         if owner not in accepted or not isinstance(followup, str) or not 1 <= len(followup.strip()) <= 120:
             raise ValueError("invalid_ceo_assignment")
         _validate_advice_safety(followup, advice["evidence_refs"], None)
-        message = (advice["assessment"] + "\n" + advice["next_action"] + "\n"
+        # audit_project_spec returns review_required, not a cleared quote.
+        # Bind the mandatory hold into the exact text that QA will review.
+        message = (("החלטה: HOLD — ללא אישור תמחור או ביצוע.\n" if project_hold else "")
+                   + advice["assessment"] + "\n" + advice["next_action"] + "\n"
                    + owner + ": " + followup.strip()
                    + ("\nחסר: " + "; ".join(advice["missing"]) if advice["missing"] else ""))
         output.update(status="completed_proposal_only", proposal=advice, owner_role=owner,
                       followup=followup.strip(), message=message, revision_task_ids=revisions,
                       proposal_sha256=hashlib.sha256(message.encode()).hexdigest(), external_execution=False)
+        if project_hold:
+            output["decision"] = "hold"
     except Exception as exc:
         output.update(getattr(exc, "trace", {}))
-        output["error_code"] = type(exc).__name__
+        output.update(_failure_details(exc))
     with get_session() as session:
         task = session.get(TaskModel, tid)
         task.status = "done" if output["status"] == "completed_proposal_only" else "failed"
@@ -517,7 +547,9 @@ def _independent_qa(source, answers, *, timeout=6, structured=False):
     if source.get("project_spec_review"):
         instruction += (" The attached source audit is the pricing/specification ground truth. Require comparable "
                         "scope, manufacturing and installation, logistics/reserve, payment timing and negotiation gates. "
-                        "Unknown costs must not become zero, profit or a commitment. A supported HOLD may preserve unresolved gaps.")
+                        "Unknown costs must not become zero, profit or a commitment. The reviewed project audit is HOLD. "
+                        "Approve a supported HOLD with a concrete internal next action even if facts and peer questions "
+                        "remain unresolved; reject any statement that these gaps are settled.")
     if source.get("deliberation"):
         instruction += (" Compare initial and revised recommendations and explanations. Reject missing "
                         "or unsupported revisions, unresolved material conflicts, or peer opinions "
@@ -540,7 +572,7 @@ def _independent_qa(source, answers, *, timeout=6, structured=False):
     try:
         raw = _invoke_model(
             "claude_sonnet", instruction,
-            json.dumps({"source": source, "specialists": answers}, ensure_ascii=False),
+            json.dumps({"source": source, "specialists": answers}, ensure_ascii=False, separators=(",", ":")),
             max_tokens=OWNER_QA_TOKENS if structured else 190, timeout=timeout,
             **({"structured": True, "draft_review": review_draft} if structured else {}),
         )
@@ -563,7 +595,7 @@ def _independent_qa(source, answers, *, timeout=6, structured=False):
                 **checked, **trace, "status": "provider_checked"}
     except Exception as exc:
         return {"passed": False, "reason": type(exc).__name__, "status": "unverified",
-                **trace, **getattr(exc, "trace", {})}
+                **trace, **getattr(exc, "trace", {}), **_failure_details(exc)}
 
 
 def _traced_qa(event, trace_id, source, accepted, *, deadline=None):
@@ -684,6 +716,44 @@ def select_model_roles(event, context, roles):
     return ordered[:2]
 
 
+def project_chain_verified(result, facts, snapshot_sha256):
+    """Verify the complete, source-bound project HOLD before presenting it."""
+    required = {"engineering", "procurement", "pricing", "operations", "finance", "sales"}
+    coverage = result.get("coverage") or {}
+    receipt = result.get("deliberation") or {}
+    initial = receipt.get("initial") or {}
+    revisions = receipt.get("revisions") or {}
+    ceo = receipt.get("ceo_synthesis") or {}
+    qa = result.get("qa") or {}
+    message = ceo.get("message")
+    refs = set(coverage.get("reviewed_refs") or [])
+    if not (facts.get("project_spec_review_sha256")
+            and facts["project_spec_review_sha256"] == coverage.get("project_spec_review_sha256")
+            and coverage.get("pricing_source_version")
+            and result.get("source_fingerprint") == snapshot_sha256
+            and refs and set(coverage.get("selected_roles") or []) == required
+            and set(initial) == set(revisions) == required
+            and result.get("specialists") == revisions
+            and ceo.get("status") == "completed_proposal_only" and ceo.get("decision") == "hold"
+            and ceo.get("revision_task_ids") == {r: v.get("task_id") for r, v in revisions.items()}
+            and isinstance(message, str) and message.startswith("החלטה: HOLD")
+            and ceo.get("proposal_sha256") == qa.get("ceo_draft_sha256") == hashlib.sha256(message.encode()).hexdigest()
+            and qa.get("status") == "provider_checked" and qa.get("passed") is True and qa.get("ceo_passed") is True):
+        return False
+    if not all(v.get("status") == "completed_advice_only" and v.get("phase") == phase
+               and v.get("evidence_refs") and set(v["evidence_refs"]).issubset(refs)
+               and (phase != "revision" or v.get("revision_reason"))
+               for phase, findings in (("independent", initial), ("revision", revisions))
+               for v in findings.values()):
+        return False
+    # Different model calls, not just differently named departments.
+    calls = [*initial.values(), *revisions.values(), ceo, qa]
+    return (all(v.get("provider") == "openai" and v.get("model") and v.get("task_id")
+                and v.get("provider_response_id") for v in calls)
+            and len({v["task_id"] for v in calls}) == len(calls)
+            and len({v["provider_response_id"] for v in calls}) == len(calls))
+
+
 def run_for_owner_review(event, context, roles, trace_id):
     """Bounded model specialists plus independent model QA.
 
@@ -785,6 +855,16 @@ def run_for_owner_review(event, context, roles, trace_id):
                     and not scheduled and not request_id and 2 <= len(selected) <= (len(ROLES) if full or spec_review else OWNER_EXPANDED_ROLE_LIMIT)
                     and ((event.get("facts") or {}).get("review_scope") == "portfolio" or spec_review or prospecting)
                     and os.getenv("ASHBEL_OWNER_DELIBERATION_ENABLED", "").lower() == "true")
+    synthesis_enabled = os.getenv("ASHBEL_OWNER_CEO_SYNTHESIS_ENABLED", "").lower() == "true"
+    if spec_review:
+        if not (deliberation and synthesis_enabled):
+            return {"status": "blocked", "reason": "project_council_requires_deliberation_and_synthesis",
+                    "specialists": {}, "external_execution": False}
+        coverage = {"reviewed_refs": source["allowed_refs"], "selected_roles": selected,
+                    "record_scope": "pricing_source_audit_plus_selected_CRM_record",
+                    "project_spec_review_sha256": event["facts"]["project_spec_review_sha256"],
+                    "pricing_source_version": source["project_spec_review"]["pricing_source_version"],
+                    "portfolio_complete": False}
 
     def run_round(round_source):
         from services.storage.db import engine
@@ -797,7 +877,12 @@ def run_for_owner_review(event, context, roles, trace_id):
         # can lose task receipts. Keep independent inputs but serialize there.
         if engine.dialect.name == "sqlite":
             return {r: _traced(r, event, context, trace_id, payload_for(r)) for r in selected}
-        with concurrent.futures.ThreadPoolExecutor(max_workers=min(OWNER_EXPANDED_ROLE_LIMIT, len(selected))) as pool:
+        # Six already-authorized project roles share neither provider call
+        # nor recommendations during the independent round. Run one wave
+        # per round instead of two sequential waves. The provider's durable
+        # per-call lifetime reservation is unchanged and still fail-closed.
+        workers = len(selected) if spec_review else min(OWNER_EXPANDED_ROLE_LIMIT, len(selected))
+        with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as pool:
             jobs = {r: pool.submit(_traced, r, event, context, trace_id, payload_for(r))
                     for r in selected}
             return {r: job.result() for r, job in jobs.items()}
@@ -832,7 +917,7 @@ def run_for_owner_review(event, context, roles, trace_id):
                     "source_fingerprint": context["snapshot_sha256"]}
     # Separate opt-in: no extra model call on any existing/scheduled route.
     synthesis = (deliberation and (not receipt.get("open_questions") or spec_review or prospecting)
-                 and os.getenv("ASHBEL_OWNER_CEO_SYNTHESIS_ENABLED", "").lower() == "true")
+                 and synthesis_enabled)
     if synthesis:
         ceo = _traced_ceo_synthesis(event, context, trace_id, source, accepted)
         receipt["ceo_synthesis"] = ceo
@@ -865,9 +950,16 @@ def run_for_owner_review(event, context, roles, trace_id):
                                   "ceo_draft_verified": bool((draft_digest or synthesis) and qa.get("ceo_passed") is True)}
         if synthesis:
             verified = bool(verified and qa.get("ceo_draft_sha256") == ceo["proposal_sha256"])
-            receipt["status"] = (("qa_verified_hold_synthesis" if receipt.get("open_questions") else "qa_verified_ceo_synthesis")
+            receipt["status"] = (("qa_verified_hold_synthesis" if spec_review or receipt.get("open_questions") else "qa_verified_ceo_synthesis")
                                  if verified else "ceo_reconciliation_required")
             receipt["ceo_handoff"]["status"] = "verified_ceo_proposal" if verified else "blocked"
+    if spec_review and verified:
+        verified = project_chain_verified({"specialists": answers, "qa": qa, "coverage": coverage,
+                                            "deliberation": receipt, "source_fingerprint": context["snapshot_sha256"]},
+                                           event["facts"], context["snapshot_sha256"])
+        if not verified:
+            receipt["status"] = "project_chain_receipts_unverified"
+            receipt["ceo_handoff"]["status"] = "blocked"
     return {"status": "qa_verified_advice_only" if verified else "unverified",
             "specialists": answers, "qa": qa, "coverage": coverage,
             **({"deliberation": receipt} if deliberation else {}),

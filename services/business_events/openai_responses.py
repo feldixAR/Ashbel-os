@@ -216,15 +216,59 @@ def research_public_opportunities(areas, today, *, client_factory=None, timeout=
             text={"format": {"type": "json_schema", "name": "ashbel_public_research",
                              "strict": True, "schema": PUBLIC_RESEARCH_SCHEMA}},
         )
-        _settle(ident, response)
+    # Measure every tool item before rejecting or releasing the reservation.
+    # Persist counts/enums only: no webpage contents, search queries or URLs
+    # from an unverified response. Keep the existing one-to-two call gate.
+    items = getattr(response, "output", []) or []
+
+    def member(item, key, default=None):
+        # SDK output items normally expose attributes, but nested JSON records
+        # may remain mappings (e.g. SDK/provider schema-version skew).
+        return item.get(key, default) if isinstance(item, dict) else getattr(item, key, default)
+
+    tool_actions = {}
+    output_types = {}
+    searches = completed = 0
+    for item in items:
+        item_type = member(item, "type")
+        known_type = item_type if item_type in ("web_search_call", "message", "reasoning") else "other"
+        output_types[known_type] = output_types.get(known_type, 0) + 1
+        if item_type != "web_search_call":
+            continue
+        searches += 1
+        status = member(item, "status")
+        status = status if status in ("completed", "failed", "incomplete", "in_progress", "searching") else "unknown"
+        if status == "completed":
+            completed += 1
+        action_type = member(member(item, "action"), "type")
+        action_type = action_type if action_type in ("search", "open_page", "find_in_page") else "unknown"
+        label = action_type + ":" + status
+        tool_actions[label] = tool_actions.get(label, 0) + 1
+    response_status = getattr(response, "status", None)
+    incomplete_reason = member(getattr(response, "incomplete_details", None), "reason")
     trace = {"model": getattr(response, "model", None), "provider": "openai",
-             "provider_response_id": getattr(response, "id", None), "measured_usage": _metadata(response)}
-    if (getattr(response, "status", None) != "completed" or not trace["model"]
-            or not trace["provider_response_id"]):
+             "provider_response_id": getattr(response, "id", None), "measured_usage": _metadata(response),
+             "research_tool_receipt": {
+                 "requested_max_tool_calls": 2,
+                 "search_calls": searches,
+                 "completed_search_calls": completed,
+                 "count_status": "missing" if not searches else "excess" if searches > 2 else "within_limit",
+                 "action_status_counts": tool_actions, "output_type_counts": output_types,
+                 "response_status": response_status if response_status in
+                     {"completed", "failed", "incomplete", "in_progress", "queued", "cancelled"} else "unknown",
+                 "incomplete_reason": incomplete_reason if incomplete_reason in
+                     {"max_output_tokens", "content_filter"} else None,
+             }}
+    if response_status != "completed" or not trace["model"] or not trace["provider_response_id"]:
         raise ProviderResponseError(trace, "openai_research_response_incomplete")
+    if not 1 <= searches <= 2:
+        raise ProviderResponseError(trace, "openai_research_tool_missing_or_excess")
+    if not completed:
+        raise ProviderResponseError(trace, "openai_research_tool_incomplete")
+    # The fixed two-call fee in pilot.settle is valid only once the receipt
+    # confirms no excess/unmeasured calls. Source qualification is separate.
+    _settle(ident, response)
     consulted = set()
-    searches = 0
-    completed = 0
     annotated = []
 
     def accept_url(raw):
@@ -236,33 +280,25 @@ def research_public_opportunities(areas, today, *, client_factory=None, timeout=
         except (TypeError, ValueError):
             pass
 
-    for item in getattr(response, "output", []) or []:
-        if getattr(item, "type", None) == "web_search_call":
-            searches += 1
-            if getattr(item, "status", None) != "completed":
+    for item in items:
+        if member(item, "type") == "web_search_call":
+            if member(item, "status") != "completed":
                 continue
-            completed += 1
-            action = getattr(item, "action", None)
-            for source in getattr(action, "sources", []) or []:
-                accept_url(getattr(source, "url", None))
-            if getattr(action, "type", None) in {"open_page", "find_in_page"}:
-                accept_url(getattr(action, "url", None))
-        elif getattr(item, "type", None) == "message":
+            action = member(item, "action")
+            for source in member(action, "sources", []) or []:
+                accept_url(member(source, "url"))
+            if member(action, "type") in ("open_page", "find_in_page"):
+                accept_url(member(action, "url"))
+        elif member(item, "type") == "message":
             # Provider-generated citation annotations are a consultation receipt,
             # not evidence from arbitrary URLs inside the model's JSON.
-            for part in getattr(item, "content", []) or []:
-                for annotation in getattr(part, "annotations", []) or []:
-                    if getattr(annotation, "type", None) == "url_citation":
-                        annotated.append(getattr(annotation, "url", None))
-    if not 1 <= searches <= 2:
-        raise ProviderResponseError(trace, "openai_research_tool_missing_or_excess")
-    if not completed:
-        raise ProviderResponseError(trace, "openai_research_tool_incomplete")
+            for part in member(item, "content", []) or []:
+                for annotation in member(part, "annotations", []) or []:
+                    if member(annotation, "type") == "url_citation":
+                        annotated.append(member(annotation, "url"))
     if completed == searches:
         for url in annotated:
             accept_url(url)
-    if not 1 <= searches <= 2:
-        raise ProviderResponseError(trace, "openai_research_tool_missing_or_excess")
     if not consulted:
         raise ProviderResponseError(trace, "openai_research_no_allowed_source")
     try:
@@ -391,23 +427,30 @@ def screen_live_opportunities(context, areas, *, timeout=45, axis="all"):
     from engines.lead_acquisition_engine import review_public_opportunities
     from services.business_events.research_receipt import AXES, research_once, recently_reviewed
     today = datetime.now(ZoneInfo("Asia/Jerusalem")).date()
-    check = review_public_opportunities(context, [], areas, today=today)
-    if check["status"] == "blocked":
-        return check
     if axis not in AXES:
         raise ValueError("invalid_revenue_axis")
+    check = review_public_opportunities(context, [], areas, today=today, axis=axis)
+    if check["status"] == "blocked":
+        return check
     # Start with the previously missing referral axis; search each axis only
     # when requested, and retain completed receipts if time or budget runs out.
     targets = ("referral_partners", "private_homes", "residential_buildings") if axis == "all" else (axis,)
     deadline = time.monotonic() + timeout
     receipts, signals, consulted, failures, checks = {}, [], set(), {}, {}
+    failure_receipts = {}
     pilot = os.getenv("ASHBEL_OPENAI_PILOT_ENABLED", "").lower() == "true"
     try:
         if pilot:
             from services.business_events.openai_pilot import authorize
             authorize(os.getenv("ASHBEL_OPENAI_SPECIALIST_MODEL", "").strip())
     except ProviderAccessBlocked as exc:
-        return {"status": "blocked", "reason": str(exc), "crm_written": False, "sent_outreach": False}
+        reason = str(exc)
+        for target in targets:
+            check["revenue_axis_coverage"][target].update(status="research_blocked", reason=reason)
+            failures[target] = reason
+        return {**check, "status": "blocked", "reason": reason, "axis_failures": failures,
+                "research": {"search_calls": 0, "consulted_sources": 0,
+                             "axis_receipts": {}, "axis_failures": failures, "axis_failure_receipts": {}}}
     for target in targets:
         def fetch():
             remaining = deadline - time.monotonic()
@@ -424,6 +467,10 @@ def screen_live_opportunities(context, areas, *, timeout=45, axis="all"):
                         if pilot else fetch())
         except (ProviderAccessBlocked, ProviderResponseError) as exc:
             failures[target] = getattr(exc, "reason", None) or str(exc)
+            failure_receipts[target] = {"reason": failures[target],
+                                        "receipt_reused": getattr(exc, "receipt_reused", False)}
+            if isinstance(exc, ProviderResponseError):
+                failure_receipts[target]["provider_trace"] = exc.trace
             continue
         except Exception as exc:
             failures[target] = type(exc).__name__
@@ -441,10 +488,13 @@ def screen_live_opportunities(context, areas, *, timeout=45, axis="all"):
         signals.extend(s for s in research["signals"] if s.get("kind") in kinds[target])
         consulted.update(research["consulted_urls"])
         checks.update(research.get("source_checks") or {})
-    if not receipts:
-        return {"status": "blocked", "reason": next(iter(failures.values()), "public_research_unavailable"),
-                "axis_failures": failures, "crm_written": False, "sent_outreach": False}
-    result = review_public_opportunities(context, signals, areas, today=today, consulted_urls=consulted, axis=axis, source_checks=checks)
+    # An all-failed screen is still evidence of which axes were blocked,
+    # not evidence they have no opportunities. Never discard failure receipts.
+    result = (review_public_opportunities(context, signals, areas, today=today,
+                                          consulted_urls=consulted, axis=axis, source_checks=checks)
+              if receipts else {**check, "status": "blocked",
+                                "reason": next(iter(failures.values()), "public_research_unavailable"),
+                                "axis_failures": failures})
     for target, reason in failures.items():
         result["revenue_axis_coverage"][target].update(status="research_blocked", reason=reason)
     for target, receipt in receipts.items():
@@ -452,6 +502,7 @@ def screen_live_opportunities(context, areas, *, timeout=45, axis="all"):
             result["revenue_axis_coverage"][target]["partial_tool_receipt"] = True
     return {**result, "research": {"search_calls": sum(r["search_calls"] for r in receipts.values()),
                                   "consulted_sources": len(consulted),
-                                  "receipt_reused": all(r["receipt_reused"] for r in receipts.values()),
+                                  "receipt_reused": bool(receipts) and all(r["receipt_reused"] for r in receipts.values()),
                                   "axis_receipts": receipts, "axis_failures": failures,
-                                  "provider_trace": next(iter(receipts.values()))["provider_trace"]}}
+                                  "axis_failure_receipts": failure_receipts,
+                                  "provider_trace": next(iter(receipts.values()))["provider_trace"] if receipts else None}}

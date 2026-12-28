@@ -283,10 +283,12 @@ def draft_message():
     extra       = data.get("extra") or {}
 
     try:
-        if action_type == "first_contact_preview":
+        if action_type in ("first_contact_preview", "first_contact_approval"):
             from services.integrations.verified_lead_intake import canonical_whatsapp_intake
-            result = canonical_whatsapp_intake(data, first_contact=True)
-            success = result["status"] == "first_contact_preview_only"
+            approve = action_type == "first_contact_approval"
+            result = canonical_whatsapp_intake(data, first_contact=True, first_contact_approval=approve)
+            success = result["status"] == ("first_contact_draft_approval_recorded" if approve
+                                          else "first_contact_preview_only")
             return jsonify({"success": success, **result}), 200 if success else 409
         from skills.outreach_intelligence import (
             draft_first_contact, draft_followup,

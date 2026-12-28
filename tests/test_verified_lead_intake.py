@@ -125,3 +125,103 @@ def test_first_contact_mock_target_approval_digest_and_duplicates():
     assert preview({**data, "draft_body": "changed", "approval_digest": initial["approval_digest"]})["status"] == "blocked"
     assert preview({**data, "recipient": "0500000002"})["status"] == "blocked"
     assert preview(data, existing=True)["reason"] == "first_contact_already_attempted_or_followup_required"
+
+
+class TestFirstContactDraftApproval(unittest.TestCase):
+    def setUp(self):
+        row = [""] * len(HEADERS)
+        row[7], row[12], row[15] = "Fixture only", "fixture-lead", "0500000001"
+        self.rows = [list(HEADERS), row]
+        self.request = {"lead_id": "fixture-lead", "recipient": "0500000001",
+                        "draft_body": "Fixture only", "template_name": "fixture_template",
+                        "template_language": "he"}
+        from services.integrations.verified_lead_intake import prepare_first_contact_preview
+        preview = prepare_first_contact_preview(self.rows, self.request, phone_id="123456789",
+                                               existing_outbound=lambda *args: False)
+        self.request["approval_digest"] = preview["approval_digest"]
+        self.request["confirm_first_contact_draft"] = True
+
+    def approve(self, data=None, *, existing=False, record=None):
+        from services.integrations.verified_lead_intake import approve_first_contact_draft
+        return approve_first_contact_draft(self.rows, data or self.request, phone_id="123456789",
+                                           existing_outbound=lambda *args: existing, record_approval=record)
+
+    def test_exact_confirmation_is_draft_only(self):
+        calls = []
+        def record(details):
+            calls.append(details)
+            return "11111111-2222-3333-4444-555555555555"
+        result = self.approve(record=record)
+        self.assertEqual(result["status"], "first_contact_draft_approval_recorded")
+        self.assertEqual(len(calls), 1)
+        self.assertEqual(calls[0]["draft_body"], self.request["draft_body"])
+        self.assertEqual(calls[0]["approval_digest"], self.request["approval_digest"])
+        self.assertFalse(calls[0]["transport_authorized"])
+        for flag in ("sent_outreach", "can_send", "transport_authorized", "crm_written"):
+            self.assertFalse(result[flag])
+
+    def test_wrong_target_digest_body_or_confirmation_never_recorded(self):
+        def fail(*args):
+            self.fail("approval recording must not run")
+        for change in ({"confirm_first_contact_draft": False}, {"approval_digest": "wrong"},
+                       {"recipient": "0500000002"}, {"draft_body": "changed"},
+                       {"template_name": "changed"}, {"template_language": "en"}):
+            self.assertEqual(self.approve({**self.request, **change}, record=fail)["status"], "blocked")
+        self.assertEqual(self.approve(existing=True, record=fail)["status"], "blocked")
+        self.rows[1][1] = "סגור"
+        self.assertEqual(self.approve(record=fail)["status"], "blocked")
+
+    def test_persistence_failure_does_not_claim_approval(self):
+        def fail(*args):
+            raise ValueError("simulated conflicting previous approval")
+        self.assertEqual(self.approve(record=fail)["status"], "blocked")
+        self.assertEqual(self.approve(record=lambda *args: None)["status"], "blocked")
+
+    def test_existing_approval_repository_readback_and_dedup(self):
+        # Isolated DB fixture: uses only the existing approval table and no
+        # customer, CRM, provider, event or message service.
+        from contextlib import contextmanager
+        from unittest.mock import patch
+        from sqlalchemy import create_engine
+        from sqlalchemy.orm import sessionmaker
+        from services.storage.models.approval import ApprovalModel
+        from services.storage.repositories.approval_repo import ApprovalRepository
+        from services.integrations.verified_lead_intake import prepare_first_contact_preview
+        engine = create_engine("sqlite://")
+        self.addCleanup(engine.dispose)
+        ApprovalModel.__table__.create(engine)
+        Session = sessionmaker(bind=engine, expire_on_commit=False)
+
+        @contextmanager
+        def isolated():
+            with Session() as session:
+                try:
+                    yield session
+                    session.commit()
+                except Exception:
+                    session.rollback()
+                    raise
+
+        with patch("services.storage.repositories.approval_repo.get_session", isolated):
+            repo = ApprovalRepository()
+            first = self.approve(record=repo.record_canonical_first_contact_draft)
+            again = self.approve(record=repo.record_canonical_first_contact_draft)
+            self.assertEqual(first["status"], "first_contact_draft_approval_recorded")
+            self.assertEqual(first["approval_id"], again["approval_id"])
+            self.assertIsNone(repo.resolve(first["approval_id"], "approved"))
+            with isolated() as session:
+                row = session.query(ApprovalModel).one()
+                self.assertEqual(row.action, "canonical_whatsapp_first_contact_draft")
+                self.assertFalse(row.details["transport_authorized"])
+                self.assertEqual(row.status, "approved")
+
+            revised = {**self.request, "draft_body": "revised"}
+            revised.pop("approval_digest")
+            revised["approval_digest"] = prepare_first_contact_preview(
+                self.rows, revised, phone_id="123456789",
+                existing_outbound=lambda *args: False)["approval_digest"]
+            self.assertEqual(self.approve(revised, record=repo.record_canonical_first_contact_draft)["status"],
+                             "blocked")
+            with isolated() as session:
+                self.assertEqual(session.query(ApprovalModel).count(), 1)
+                self.assertEqual(session.query(ApprovalModel).one().details["draft_body"], "Fixture only")

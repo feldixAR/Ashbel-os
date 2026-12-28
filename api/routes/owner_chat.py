@@ -696,11 +696,15 @@ def _source_project_audit(message, *, source=None, context=None):
             if review:
                 result.update({k: v for k, v in review.items() if k not in {"intent", "message"}})
                 ai = review.get("ai_specialists") or {}
+                from services.business_events.ai_specialists import project_chain_verified
                 receipt = ai.get("deliberation") or {}
                 proposal = receipt.get("ceo_synthesis") or {}
                 qa = ai.get("qa") or {}
                 if (ai.get("status") == "qa_verified_advice_only"
-                        and receipt.get("status") in {"qa_verified_ceo_synthesis", "qa_verified_hold_synthesis"}
+                        and receipt.get("status") == "qa_verified_hold_synthesis"
+                        and project_chain_verified(ai, {"project_spec_review_sha256": hashlib.sha256(
+                            json.dumps(report, ensure_ascii=False, sort_keys=True).encode()).hexdigest()},
+                            context["snapshot_sha256"])
                         and qa.get("ceo_passed") is True
                         and proposal.get("proposal_sha256") == qa.get("ceo_draft_sha256")
                         and proposal.get("message")):
@@ -1413,6 +1417,7 @@ def _web_evidence(response, status, source, context):
     advice = []
     council_replacements = {}
     full_synthesis_displayed = False
+    project_synthesis_displayed = False
     for eid in ids:
         event = runtime.get_event(eid) or {}
         if event.get("source") != source or event.get("source_ref") != "ashbelos:owner-console":
@@ -1432,8 +1437,9 @@ def _web_evidence(response, status, source, context):
         declared_refs = facts.get("owner_review_refs") or []
         # An expanded council must cover every explicitly requested role in its
         # bounded batch; never present a partial batch as verified coverage.
-        from services.business_events.ai_specialists import full_council_requested, ROLES as COUNCIL_ROLES
+        from services.business_events.ai_specialists import full_council_requested, project_chain_verified, ROLES as COUNCIL_ROLES
         full = full_council_requested(event)
+        project = bool(facts.get("project_spec_review_sha256"))
         blocked = coverage.get("blocked_roles") or {}
         required_roles = ([r for r in COUNCIL_ROLES if r not in blocked] if full
                           else (facts.get("review_roles") or [])[:4 if len(selected_roles) > 2 else 2])
@@ -1457,12 +1463,23 @@ def _web_evidence(response, status, source, context):
                          and ai.get("status") == "qa_verified_advice_only" and audit.get("passed") is True
                          and data.get("event_id") == eid and len(ids) == 1
                          and _full_council_proposal_verified(ai, event, context, selected_roles, source_refs))
+        if project:
+            # Pricing audit has its own source digest, not the generic
+            # whole-CRM portfolio draft contract. Revalidate the actual
+            # independent calls and exact HOLD before exposing advice.
+            assurance = (audit.get("passed") is True
+                         and ai.get("status") == "qa_verified_advice_only"
+                         and facts.get("snapshot_sha256") == context["snapshot_sha256"]
+                         and facts.get("spec_revision") == context["governing_spec"]["revision"]
+                         and project_chain_verified(ai, facts, context["snapshot_sha256"])
+                         and (ai.get("deliberation") or {}).get("status") == "qa_verified_hold_synthesis"
+                         and coverage.get("pricing_source_version") == data.get("pricing_source_version"))
         run = {"event_id": eid, "trace_id": event.get("trace_id"),
                "status": event.get("status"),
                "deterministic_roles": sorted(out.get("departments", {})),
                "deterministic_qa": audit.get("passed") is True,
                "model_status": ai.get("status", "not_run"),
-               "model_qa": ai_qa.get("passed") is True and (not (facts.get("ceo_draft_sha256") or full) or assurance),
+               "model_qa": ai_qa.get("passed") is True and (not (facts.get("ceo_draft_sha256") or full or project) or assurance),
                "qa_task_id": ai_qa.get("task_id"),
                "qa_provider_response_id": ai_qa.get("provider_response_id"),
                "qa_model": ai_qa.get("model"),
@@ -1470,6 +1487,7 @@ def _web_evidence(response, status, source, context):
                "qa_status": ai_qa.get("status"),
                "qa_stop_reason": ai_qa.get("stop_reason"),
                "qa_reason": ai_qa.get("reason"),
+               "qa_validation_code": ai_qa.get("validation_code"),
                "ceo_draft_passed": ai_qa.get("ceo_passed") is True,
                "ceo_draft_sha256": ai_qa.get("ceo_draft_sha256"),
                "ceo_draft_reason": ai_qa.get("ceo_reason"),
@@ -1518,6 +1536,31 @@ def _web_evidence(response, status, source, context):
                 full_synthesis_displayed = True
         deliberation = ai.get("deliberation") or {}
         proposal = deliberation.get("ceo_synthesis") or {}
+        if deliberation or project:
+            run["deliberation_status"] = deliberation.get("status")
+            run["ceo_synthesis_status"] = proposal.get("status", "not_run")
+            # Failure diagnostics are transport/validation metadata only,
+            # never unverified recommendations or raw exception text.
+            run["ceo_synthesis_task_id"] = proposal.get("task_id")
+            run["ceo_synthesis_provider_response_id"] = proposal.get("provider_response_id")
+            run["ceo_synthesis_error_code"] = proposal.get("error_code")
+            run["ceo_synthesis_validation_code"] = proposal.get("validation_code")
+            run["ceo_synthesis_stop_reason"] = proposal.get("stop_reason")
+            run["initial_specialists"] = [
+                {"role": role, **{k: finding.get(k) for k in (
+                    "phase", "status", "task_id", "model", "provider_response_id",
+                    "measured_usage", "error_code", "validation_code", "stop_reason")}}
+                for role, finding in (deliberation.get("initial") or {}).items()]
+        if project:
+            project_synthesis_displayed = bool(assurance and proposal.get("message")
+                                               and proposal["message"] in data["message"])
+            evidence["ceo_synthesis_status"] = "verified_hold" if project_synthesis_displayed else "not_verified"
+            if not project_synthesis_displayed and isinstance(proposal.get("message"), str) and proposal["message"]:
+                # A stale/tampered persisted event cannot leave model prose
+                # marked verified by the earlier source-audit handler.
+                data["message"] = data["message"].replace(
+                    "\n\nהמלצת מנכ״ל מבוקרת, פנימית בלבד:\n" + proposal["message"],
+                    "\nדיון המומחים לא אומת; החלטה מחייבת חסומה.")
         proposal_message = proposal.get("message")
         # Bind the replacement to the current event, original draft, source,
         # specialist receipts, independent CEO invocation and separate QA.
@@ -1537,7 +1580,7 @@ def _web_evidence(response, status, source, context):
             run["ceo_synthesis_task_id"] = proposal["task_id"]
             run["ceo_synthesis_provider_response_id"] = proposal["provider_response_id"]
         for role, finding in (ai.get("specialists") or {}).items():
-            run["specialists"].append({"role": role, "status": finding.get("status"),
+            run["specialists"].append({"role": role, "status": finding.get("status"), "phase": finding.get("phase"),
                                        "task_id": finding.get("task_id"),
                                        "model": finding.get("model"),
                                        "provider_response_id": finding.get("provider_response_id"),
@@ -1561,7 +1604,8 @@ def _web_evidence(response, status, source, context):
                     }
                     initial = (deliberation.get("initial") or {}).get(role) or {}
                     revision = (deliberation.get("revisions") or {}).get(role) or {}
-                    if (deliberation.get("status") in {"qa_verified_two_pass", "qa_verified_ceo_synthesis"}
+                    if (deliberation.get("status") in {"qa_verified_two_pass", "qa_verified_ceo_synthesis",
+                                                       "qa_verified_hold_synthesis"}
                             and initial.get("status") == "completed_advice_only"
                             and initial.get("task_id") and initial.get("provider_response_id")
                             and initial["task_id"] not in [ai_qa.get("task_id"), *[specialists[r]["task_id"] for r in actual_roles]]
@@ -1581,7 +1625,7 @@ def _web_evidence(response, status, source, context):
            for r in evidence["runs"]):
         evidence["model_status"] = "specialist_advice_qa_verified"
         evidence["qa_scope"] = "specialist_advice_only"
-    if full_synthesis_displayed:
+    if full_synthesis_displayed or project_synthesis_displayed:
         evidence["qa_scope"] = "ceo_proposal_and_specialist_advice"
     generated_reply = data.pop("owner_model_prose", False)
     if generated_reply:
@@ -1610,7 +1654,7 @@ def _web_evidence(response, status, source, context):
                 data["message"] += "\n\n" + "\n\n".join(receipts)
             else:
                 data["message"] += "\n\nלא אציג המלצה או נתון שלא אומתו לבקשה זו."
-    if advice and not generated_reply and not full_synthesis_displayed and "מומחים עצמאיים (ייעוץ פנימי" not in data["message"]:
+    if advice and not generated_reply and not (full_synthesis_displayed or project_synthesis_displayed) and "מומחים עצמאיים (ייעוץ פנימי" not in data["message"]:
         data["message"] += "\n\nהמלצות מומחים שעברו בקרת איכות (ייעוץ בלבד):\n" + "\n".join(advice[:4])
     elif not advice and evidence.get("ceo_draft_status") != "verified":
         data["message"] += "\n\nהפעלת מומחי AI ובקרתם לא אומתה בבקשה זו."
