@@ -257,11 +257,22 @@ def screen_live_opportunities(context, areas, *, timeout=45):
     if check["status"] == "blocked":
         return check
     try:
-        research = research_public_opportunities(areas, today, timeout=timeout)
+        # For the live pilot, reuse a durable same-scope/day source receipt;
+        # always re-screen against the current canonical CRM below.
+        if os.getenv("ASHBEL_OPENAI_PILOT_ENABLED", "").lower() == "true":
+            from services.business_events.openai_pilot import authorize
+            from services.business_events.research_receipt import research_once
+            authorize(os.getenv("ASHBEL_OPENAI_SPECIALIST_MODEL", "").strip())
+            research = research_once(areas, today, lambda: research_public_opportunities(areas, today, timeout=timeout))
+        else:
+            research = research_public_opportunities(areas, today, timeout=timeout)
         result = review_public_opportunities(context, research["signals"], areas,
                                              today=today, consulted_urls=research["consulted_urls"])
         return {**result, "research": {"search_calls": research["search_calls"],
                                        "consulted_sources": len(research["consulted_urls"]),
+                                       "receipt_reused": research.get("reused", False),
+                                       "searched_at": research.get("searched_at"),
+                                       "source_search_calls": research.get("source_search_calls", research["search_calls"]),
                                        "provider_trace": research["provider_trace"]}}
     except ProviderAccessBlocked as exc:
         return {"status": "blocked", "reason": str(exc),
