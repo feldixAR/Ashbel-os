@@ -235,13 +235,15 @@ def public_opportunity_url(value):
     return urlunsplit(("https", host, u.path.rstrip("/") or "/", "", ""))
 
 
-def review_public_opportunities(context, signals, areas, *, today=None, consulted_urls=None, axis="all"):
+def review_public_opportunities(context, signals, areas, *, today=None, consulted_urls=None, axis="all", source_checks=None):
     """Bounded evidence screening against the canonical CRM, strictly read-only.
 
     A provided excerpt or provider consultation is NOT independent confirmation
     of a live RFQ. Never create local leads, call a model, or send messages here.
     """
     import re
+    import hashlib
+    import json
     import unicodedata
     from zoneinfo import ZoneInfo
     from skills.lead_intelligence import normalize, enrich, score_lead
@@ -329,8 +331,16 @@ def review_public_opportunities(context, signals, areas, *, today=None, consulte
                 raise ValueError("residential_scope_not_evidenced")
             if key(city) not in key(excerpt) or key(stage) not in key(excerpt):
                 raise ValueError("location_or_stage_not_evidenced")
-            published, observed = date(signal.get("published_date")), date(signal.get("observed_date"))
-            if not published <= observed <= today or (today - observed).days > 7 or (today - published).days > 90:
+            digest = hashlib.sha256(json.dumps(signal, ensure_ascii=False, sort_keys=True).encode()).hexdigest()
+            check = (source_checks or {}).get(digest, {})
+            corroborated = (check.get("status") == "verified_current_page" and check.get("source_url") == url)
+            observed = date(signal.get("observed_date"))
+            if opportunity == "referral_partner" and signal.get("published_date") == "" and corroborated:
+                published = None  # verified current professional activity, not a dated demand signal
+            else:
+                published = date(signal.get("published_date"))
+            if (observed > today or (today - observed).days > 7
+                    or (published is not None and (published > observed or (today - published).days > 90))):
                 raise ValueError("stale_or_future_source")
             deadline = None
             if opportunity == "aluminum_rfq":
@@ -384,9 +394,11 @@ def review_public_opportunities(context, signals, areas, *, today=None, consulte
                 "category": category,
                 "revenue_axis": ("private_homes" if opportunity == "private_home" else
                                  "referral_partners" if opportunity == "referral_partner" else "residential_buildings"),
-                "source_url": url, "published_date": published.isoformat(),
+                "source_url": url, "published_date": published.isoformat() if published else None,
                 "observed_date": observed.isoformat(), "deadline": deadline.isoformat() if deadline else None,
-                "evidence_status": "provider_consulted_unverified" if consulted_urls is not None else "supplied_unverified",
+                "evidence_status": ("source_verified_candidate" if corroborated else
+                                    "provider_consulted_unverified" if consulted_urls is not None else "supplied_unverified"),
+                **({"source_checked_at": check["checked_at"]} if corroborated else {}),
                 "score": score.score, "dedup_status": "no_exact_project_identity_match_review_required",
                 "next_action": next_action,
                 "approval_draft": draft.body, "approval_required": True, "contact_route": contact,

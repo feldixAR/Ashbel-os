@@ -398,3 +398,26 @@ def test_full_council_is_explicit_gated_and_blocks_incomplete_coverage(monkeypat
     ctx["source_freshness"] = "not_verified"
     assert ai.select_model_roles(e, ctx, ai.ROLES) == []
 
+
+
+def test_spec_review_binds_exact_report_and_only_relevant_roles():
+    import hashlib
+    ev = event()
+    ev["source_ref"] = "ashbelos:owner-console"
+    report = {"status": "review_required", "pricing_source_version": "sha256:test",
+              "missing": ["installation"], "supplier_price_verified": False}
+    ctx = {**context(), "project_spec_review": report}
+    ev["facts"]["project_spec_review_sha256"] = hashlib.sha256(
+        json.dumps(report, ensure_ascii=False, sort_keys=True).encode()).hexdigest()
+    assert set(ai.select_model_roles(ev, ctx, ai.ROLES)) == {
+        "sales", "finance", "operations", "engineering", "pricing", "procurement"}
+    assert ai._payload(ev, ctx)["project_spec_review"] == report
+    ctx["project_spec_review"] = {**report, "supplier_price_verified": True}
+    assert ai.select_model_roles(ev, ctx, ai.ROLES) == []
+
+
+def test_research_synthesis_candidate_selection_preserves_all_three_axes():
+    rows = [{"revenue_axis": "residential_buildings", "project_name": str(i)} for i in range(5)]
+    rows += [{"revenue_axis": "private_homes"}, {"revenue_axis": "referral_partners"}]
+    assert {r["revenue_axis"] for r in ai._research_candidates({"candidates": rows})} == {
+        "private_homes", "residential_buildings", "referral_partners"}

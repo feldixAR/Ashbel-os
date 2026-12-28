@@ -14,17 +14,23 @@ import uuid
 from routing.provider_access import ProviderAccessBlocked
 
 TYPE = "public_opportunity_research_receipt"
-PROMPT_REVISION = "three-revenue-channels-v3"
+PROMPT_REVISION = "three-revenue-channels-v4"
 AXES = {"all", "private_homes", "residential_buildings", "referral_partners"}
 
 
-def _identity(areas, today, axis="all"):
+def configured_domains(axis, *, include_partner=True):
+    values = os.getenv("ASHBEL_OPPORTUNITY_ALLOWED_DOMAINS", "")
+    if include_partner and axis in {"all", "referral_partners"}:
+        values += "," + os.getenv("ASHBEL_OPPORTUNITY_PARTNER_DOMAINS", "")
+    return sorted({d.strip().lower() for d in values.split(",") if d.strip()})
+
+
+def _identity(areas, today, axis="all", revision=PROMPT_REVISION):
     if axis not in AXES:
         raise ValueError("invalid_revenue_axis")
-    domains = sorted({d.strip().lower() for d in os.getenv(
-        "ASHBEL_OPPORTUNITY_ALLOWED_DOMAINS", "").split(",") if d.strip()})
+    domains = configured_domains(axis, include_partner=revision != "three-revenue-channels-v3")
     payload = {"areas": sorted(set(areas)), "domains": domains,
-               "day": today.isoformat(), "revision": PROMPT_REVISION, "axis": axis,
+               "day": today.isoformat(), "revision": revision, "axis": axis,
                "model": os.getenv("ASHBEL_OPENAI_SPECIALIST_MODEL", "").strip()}
     digest = hashlib.sha256(json.dumps(payload, ensure_ascii=False, sort_keys=True).encode()).hexdigest()
     return str(uuid.uuid5(uuid.NAMESPACE_URL, TYPE + ":" + digest)), payload
@@ -47,7 +53,7 @@ def _restore(data):
             "source_search_calls": data.get("search_calls", 0), "search_calls": 0}
 
 
-def research_once(areas, today, fetch, *, axis="all"):
+def research_once(areas, today, fetch, *, axis="all", can_fetch=None):
     """Return one current-scope receipt or obtain it once, then reuse without billing.
 
     Exact area/domain/model/prompt/day matches are reusable. The next local day
@@ -67,6 +73,8 @@ def research_once(areas, today, fetch, *, axis="all"):
                 if row.status == "done":
                     return _restore(row.output_data)
                 raise ProviderAccessBlocked("public_research_already_attempted_current_scope")
+            if can_fetch is not None and not can_fetch():
+                raise ProviderAccessBlocked("public_research_time_budget_exhausted")
             session.add(TaskModel(id=ident, type=TYPE, action="public_research",
                                   input_data=scope, status="running", max_retries=0))
     except IntegrityError:
@@ -101,19 +109,20 @@ def recently_reviewed(areas, today, *, axis="all"):
     with get_session() as db:
         for days in (0, 1, 2):
             for candidate_axis in (("all", axis) if axis != "all" else tuple(sorted(AXES))):
-                if days == 0 and candidate_axis == axis:
-                    continue  # current claim is not a completed receipt
-                ident, scope = _identity(areas, today - dt.timedelta(days=days), candidate_axis)
-                row = db.get(TaskModel, ident)
-                if row is None or row.type != TYPE or row.input_data != scope or row.status != "done":
-                    continue
-                for signal in _restore(row.output_data)["signals"]:
-                    if not isinstance(signal, dict) or not _public_signal(signal):
+                for revision in (PROMPT_REVISION, "three-revenue-channels-v3"):
+                    if days == 0 and candidate_axis == axis and revision == PROMPT_REVISION:
+                        continue  # current claim is not a completed receipt
+                    ident, scope = _identity(areas, today - dt.timedelta(days=days), candidate_axis, revision)
+                    row = db.get(TaskModel, ident)
+                    if row is None or row.type != TYPE or row.input_data != scope or row.status != "done":
                         continue
-                    item = {k: signal.get(k, "") for k in ("project_name","city","project_stage",
-                                                           "source_url","published_date","deadline","kind")}
-                    if item not in result:
-                        result.append(item)
+                    for signal in _restore(row.output_data)["signals"]:
+                        if not isinstance(signal, dict) or not _public_signal(signal):
+                            continue
+                        item = {k: signal.get(k, "") for k in ("project_name","city","project_stage",
+                                                               "source_url","published_date","deadline","kind")}
+                        if item not in result:
+                            result.append(item)
     return result
 
 

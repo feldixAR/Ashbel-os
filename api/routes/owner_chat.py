@@ -634,7 +634,7 @@ def _explicit_source_status(message, items):
     return {"subject": safe_subject, "status": safe_status, "ref": ref}
 
 
-def _source_project_audit(message):
+def _source_project_audit(message, *, source=None, context=None):
     """Explicit internal read-only diagnostic, not a substitute for AI."""
     match = re.fullmatch(r"(?:בדוק פערי מפרט של|מה פערי המפרט של|בדוק מפרט ועלויות של|השווה הצעות ספקים של|השווה הצעות מחיר של) (.{1,80}?)\s*[?]?", message)
     if not match:
@@ -681,10 +681,37 @@ def _source_project_audit(message):
     lines.append("אין רווח או הצעה מחייבת: חסרים " + "; ".join(report["missing"]) + ".")
     detail = "\n".join(lines)
     detail = _URL.sub("[קישור הוסר]", _PRIVATE.sub("[פרטי קשר הוסרו]", detail))
-    return _receipt({"intent": "owner_source_project_audit", "source_read_only": True,
-                     "pricing_source_version": report["pricing_source_version"],
-                     "quote_comparisons": report.get("quote_comparisons", []),
-                     "procurement_routes": report.get("procurement_routes", {})}, detail)
+    result = {"intent": "owner_source_project_audit", "source_read_only": True,
+              "pricing_source_version": report["pricing_source_version"],
+              "quote_comparisons": report.get("quote_comparisons", []),
+              "procurement_routes": report.get("procurement_routes", {})}
+    if context is not None and source is not None:
+        item = _spoken_item(report["project"], context.get("actions", []), None)
+        if item and item.get("kind") == "customer" and item.get("evidence", {}).get("range"):
+            # Bind the complete audited report to the existing business event;
+            # no inferred supplier price or model-derived evidence is written.
+            review = _review(source, {**context, "project_spec_review": report}, item, "deal",
+                             roles=("engineering", "procurement", "pricing", "operations", "finance", "sales"),
+                             question=message, source_ref="ashbelos:owner-console")
+            if review:
+                result.update({k: v for k, v in review.items() if k not in {"intent", "message"}})
+                ai = review.get("ai_specialists") or {}
+                receipt = ai.get("deliberation") or {}
+                proposal = receipt.get("ceo_synthesis") or {}
+                qa = ai.get("qa") or {}
+                if (ai.get("status") == "qa_verified_advice_only"
+                        and receipt.get("status") in {"qa_verified_ceo_synthesis", "qa_verified_hold_synthesis"}
+                        and qa.get("ceo_passed") is True
+                        and proposal.get("proposal_sha256") == qa.get("ceo_draft_sha256")
+                        and proposal.get("message")):
+                    detail += "\n\nהמלצת מנכ״ל מבוקרת, פנימית בלבד:\n" + proposal["message"]
+                else:
+                    detail += "\nדיון המומחים לא אומת; החלטה מחייבת חסומה."
+            else:
+                detail += "\nדיון המומחים לא הושלם."
+        else:
+            detail += "\nלא נמצאה התאמה ייחודית לעסקה פעילה ב־CRM; אין שילוב מומחים."
+    return _receipt(result, detail)
 
 
 def _lifecycle_target(context, state, message, selected=None, item=None, *, use_context=False, allow_read_alias=False):
@@ -968,7 +995,7 @@ def _respond_context(message, state, source, context, source_ref):
         kpi = _source_kpi_reply(message, context)
         if kpi is not None:
             return kpi
-        audit = _source_project_audit(message)
+        audit = _source_project_audit(message, source=source, context=context)
         if audit is not None:
             return audit
     items, item, candidates = _conversation_scope(context, state, message)
@@ -1069,6 +1096,12 @@ def _respond_context(message, state, source, context, source_ref):
             event_ids.append(data["event_id"])
             event = runtime.get_event(data["event_id"]) or {}
             output = event.get("output") or {}
+            research = output.get("public_opportunity_research")
+            if research is not None:
+                # The same durable research is supplied to the CEO BEFORE its
+                # final synthesis and to QA, not appended to an earlier draft.
+                results[-1]["public_opportunity_research"] = research
+                context = {**context, "public_opportunity_research": research}
             results[-1]["findings"] = {
                 role: {"summary": finding.get("summary"), "status": finding.get("status")}
                 for role, finding in output.get("departments", {}).items()

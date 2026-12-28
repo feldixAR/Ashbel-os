@@ -453,7 +453,54 @@ def execute_verified_reply(data, receipt, rows, event, phone_id, send_text, *, n
         return unknown
 
 
-def canonical_whatsapp_intake(data, *, reply=False, gmail=False, draft=False, send=False):
+def prepare_first_contact_preview(rows, data, *, phone_id, existing_outbound):
+    """Read-only preflight. Never grant transport permission or send a template.
+
+    Bind the exact target, body and template request. A prior outbound to the
+    same canonical lead or phone requires a follow-up/reconciliation instead.
+    The actual approved template and recorded consent are separate live gates.
+    """
+    import json
+    import uuid
+    if not isinstance(rows, list) or not rows or tuple(rows[0]) != HEADERS:
+        return blocked("crm_schema_unverified")
+    lead_id, recipient = data.get("lead_id"), phone(data.get("recipient"))
+    body, template, language = data.get("draft_body"), data.get("template_name"), data.get("template_language")
+    if (not literal(lead_id, 70) or not recipient or recipient == BUSINESS_PHONE
+            or not isinstance(body, str) or not 1 <= len(body.strip()) <= 3000
+            or not isinstance(template, str) or not re.fullmatch(r"[a-z0-9_]{1,128}", template)
+            or not isinstance(language, str) or not re.fullmatch(r"[a-z]{2}(?:_[A-Z]{2})?", language)
+            or not isinstance(phone_id, str) or not re.fullmatch(r"[0-9]{5,30}", phone_id)):
+        return blocked("first_contact_exact_target_and_template_required")
+    matches = []
+    for row in rows[1:]:
+        if not isinstance(row, list) or len(row) > len(HEADERS):
+            return blocked("crm_row_invalid")
+        row = row + [""] * (len(HEADERS) - len(row))
+        if row[12] == lead_id or phone(row[15]) == recipient:
+            matches.append(row)
+    if (len(matches) != 1 or matches[0][12] != lead_id or phone(matches[0][15]) != recipient
+            or not matches[0][7] or matches[0][1] in ("סגור", "נסגר", "לא רלוונטי", "סגר אצל אחר")):
+        return blocked("first_contact_target_unverified_or_ambiguous")
+    ident = str(uuid.uuid5(uuid.NAMESPACE_URL, "ashbel:whatsapp:first-contact:" + recipient))
+    if existing_outbound(lead_id, recipient, ident):
+        return blocked("first_contact_already_attempted_or_followup_required")
+    details = {"lead_id": lead_id, "recipient": recipient, "business_phone": BUSINESS_PHONE,
+               "phone_id": phone_id, "template_name": template, "template_language": language,
+               "draft_sha256": hashlib.sha256(body.encode()).hexdigest(), "action": "first_contact"}
+    digest = hashlib.sha256(json.dumps(details, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+    supplied = data.get("approval_digest")
+    if supplied is not None and supplied != digest:
+        return blocked("first_contact_approval_details_changed")
+    return {"status": "first_contact_preview_only", "approval_details": details,
+            "approval_digest": digest, "approval_required": True,
+            "duplicate_attempt_id": ident, "exact_digest_matches": supplied == digest,
+            "remaining_gates": ["durable_owner_approval", "verified_customer_opt_in",
+                                "meta_approved_template_and_parameters", "verified_first_contact_transport"],
+            "crm_written": False, "sent_outreach": False, "can_send": False}
+
+
+def canonical_whatsapp_intake(data, *, reply=False, gmail=False, draft=False, send=False, first_contact=False):
     """Existing canonical intake route for reviewed inbound provider receipts."""
 
     import datetime as dt
@@ -464,6 +511,8 @@ def canonical_whatsapp_intake(data, *, reply=False, gmail=False, draft=False, se
     from zoneinfo import ZoneInfo
     if not isinstance(data,dict):
         return blocked("invalid_intake_request")
+    if first_contact and (reply or gmail or draft or send):
+        return blocked("first_contact_is_preview_only")
     if send and (not reply or gmail or draft or data.get("action") not in ("send","reconcile")
                  or (data.get("action") == "send" and (data.get("confirm_send") is not True
                      or data.get("confirm_customer_consent") is not True
@@ -483,7 +532,14 @@ def canonical_whatsapp_intake(data, *, reply=False, gmail=False, draft=False, se
         from google.oauth2.service_account import Credentials
         from google.auth.transport.requests import AuthorizedSession
         today=dt.datetime.now(ZoneInfo("Asia/Jerusalem")).date()
-        if gmail:
+        if first_contact:
+            phone_id = _configured_phone()
+            a = os.getenv("WA_ACCESS_TOKEN", "").strip()
+            b = os.getenv("WHATSAPP_ACCESS_TOKEN", "").strip()
+            if (_configured_display_phone() != BUSINESS_PHONE or not (a or b) or (a and b and a != b)
+                    or not verify_business_phone(phone_id, a or b, BUSINESS_PHONE)):
+                return blocked("meta_phone_binding_unverified")
+        elif gmail:
             if reply:
                 return blocked("unsupported_gmail_reply_mode")
             from services.integrations.gmail_listener import read_verified_message
@@ -542,6 +598,26 @@ def canonical_whatsapp_intake(data, *, reply=False, gmail=False, draft=False, se
                 if not isinstance(rows,list) or len(rows)>10000:
                     raise ValueError("bounded_source_required")
                 return rows
+            if first_contact:
+                def existing_outbound(lead_id, recipient, ident):
+                    with get_session() as db:
+                        if db.get(MessageModel, ident):
+                            return True
+                        from sqlalchemy import or_
+                        rows = db.query(MessageModel).filter_by(channel="whatsapp", direction="outbound").filter(
+                            or_(MessageModel.lead_id == lead_id, MessageModel.raw_payload.contains(recipient))).all()
+                        for row in rows:
+                            if row.lead_id == lead_id:
+                                return True
+                            try:
+                                meta = json.loads(row.raw_payload or "{}")
+                                if phone(meta.get("recipient")) == recipient:
+                                    return True
+                            except (ValueError, TypeError, AttributeError):
+                                continue
+                    return False
+                return prepare_first_contact_preview(read_rows(), data, phone_id=phone_id,
+                                                     existing_outbound=existing_outbound)
             def append_row(row):
                 r=session.post(values_url+":append",params={"valueInputOption":"RAW","insertDataOption":"INSERT_ROWS"},
                                json={"values":[row]},timeout=(5,15),allow_redirects=False)

@@ -182,6 +182,29 @@ def _provider_trace(answer, default_model):
     return trace
 
 
+def _project_spec_review(event, context):
+    report = context.get("project_spec_review")
+    digest = (event.get("facts") or {}).get("project_spec_review_sha256")
+    if (event.get("source_ref") != "ashbelos:owner-console" or not digest
+            or not isinstance(report, dict) or report.get("status") != "review_required"
+            or not report.get("pricing_source_version")):
+        return None
+    if hashlib.sha256(json.dumps(report, ensure_ascii=False, sort_keys=True).encode()).hexdigest() != digest:
+        return None
+    return report
+
+
+def _research_candidates(research):
+    rows = research.get("candidates", [])
+    # Preserve one candidate from each revenue axis before additional results.
+    chosen = []
+    for axis in ("private_homes", "residential_buildings", "referral_partners"):
+        candidate = next((r for r in rows if r.get("revenue_axis") == axis), None)
+        if candidate:
+            chosen.append(candidate)
+    return (chosen + [r for r in rows if r not in chosen])[:3]
+
+
 def _payload(event, context):
     subject = (event.get("facts") or {}).get("work_item_subject")
     work = context.get("actions") or []
@@ -240,10 +263,12 @@ def _payload(event, context):
         "scope": (event.get("facts") or {}).get("review_scope"),
         "owner_question": str((event.get("facts") or {}).get("owner_question") or "")[:1800 if event.get("source_ref") == "ashbelos:owner-console" else 650],
         "items": evidence, "allowed_refs": refs,
+        **({"project_spec_review": _project_spec_review(event, context)}
+           if _project_spec_review(event, context) is not None else {}),
         **({"public_research": {"status": research.get("status"), "reason": research.get("reason"),
              "revenue_axis_coverage": research.get("revenue_axis_coverage", {}),
-             "candidates": [{k: row.get(k) for k in ("project_name", "city", "project_stage", "source_url", "category", "revenue_axis", "evidence_status", "next_action", "contact_route")} for row in research.get("candidates", [])[:3]],
-             "verification_limit": "Provider consultation only; not verified lead, RFQ, permission or completed action."}}
+             "candidates": [{k: row.get(k) for k in ("project_name", "city", "project_stage", "source_url", "category", "revenue_axis", "evidence_status", "next_action", "contact_route")} for row in _research_candidates(research)],
+             "verification_limit": "Screened candidates, some independently corroborated pages; never a verified lead, RFQ, permission or completed action."}}
            if research is not None else {}),
     }
 
@@ -440,12 +465,13 @@ def _traced_ceo_synthesis(event, context, trace_id, source, accepted):
     output = {"task_id": tid, "agent_id": "asif_llm_ceo", "status": "failed"}
     try:
         inputs = {r: {k: v[k] for k in ("assessment", "next_action", "missing", "evidence_refs",
-                                       "revision_reason", "peer_reply")} for r, v in accepted.items()}
+                                       "revision_reason", "peer_reply") if k in v} for r, v in accepted.items()}
         raw = _invoke_model("claude_haiku",
             "You are the CEO synthesizing the revised specialist advice, not a specialist or QA. "
             "Choose one internal priority with reasoning, action, assigned specialist role and internal "
             "followup. Use actual source evidence, not peer agreement. Resolve tradeoffs; state missing "
-            "facts. Return assessment, next_action, missing, evidence_index, owner_role, followup. "
+            "facts. If material evidence or peer answers are missing, make a specific HOLD decision, not clearance. "
+            "Return assessment, next_action, missing, evidence_index, owner_role, followup. "
             "Hebrew, concise. No amounts, URLs, external contact, commitment or write.",
             json.dumps({"source": source, "revisions": inputs}, ensure_ascii=False),
             max_tokens=480, timeout=bounded_timeout(OWNER_SPECIALIST_TIMEOUT,
@@ -485,9 +511,13 @@ def _independent_qa(source, answers, *, timeout=6, structured=False):
                    "money, outward action and missing source. Reply strict JSON with "
                    "passed (boolean) and reason (one short Hebrew phrase, up to 45 characters). Read-only.")
     if source.get("public_research") is not None:
-        instruction += (" Public research results are consultation receipts only. Assess whether the advice correctly "
+        instruction += (" Public research results are screened candidates only. Assess whether the advice correctly "
                         "distinguishes screened candidates from independently verified leads, without inventing contacts, "
                         "RFQs, or actions. A blocker must not be presented as success.")
+    if source.get("project_spec_review"):
+        instruction += (" The attached source audit is the pricing/specification ground truth. Require comparable "
+                        "scope, manufacturing and installation, logistics/reserve, payment timing and negotiation gates. "
+                        "Unknown costs must not become zero, profit or a commitment. A supported HOLD may preserve unresolved gaps.")
     if source.get("deliberation"):
         instruction += (" Compare initial and revised recommendations and explanations. Reject missing "
                         "or unsupported revisions, unresolved material conflicts, or peer opinions "
@@ -612,6 +642,11 @@ def select_model_roles(event, context, roles):
     facts = event.get("facts") or {}
     requested = facts.get("review_roles") or []
     scope = facts.get("review_scope")
+    if facts.get("project_spec_review_sha256"):
+        if _project_spec_review(event, context) is None:
+            return []
+        required = ("engineering", "procurement", "pricing", "operations", "finance", "sales")
+        return list(required) if set(required).issubset(eligible) else []
     preferred = []
     if event.get("source") == "scheduled_management":
         from services.integrations.business_source import context_plan
@@ -740,11 +775,15 @@ def run_for_owner_review(event, context, roles, trace_id):
         qa_source = {**source, "ceo_draft": draft, "ceo_draft_sha256": draft_digest,
                      "selected_live_records": records, "verified_tool_receipts": receipts,
                      "coverage": coverage}
+    spec_review = _project_spec_review(event, context) is not None
+    prospecting = ((event.get("facts") or {}).get("review_scope") == "prospecting"
+                   and source.get("public_research") is not None)
+    # Focused prospecting/specification use the existing specialist and QA gates.
     # Owner-console portfolio only; retain scheduled and ordinary review budgets.
     # This gate neither grants provider access nor enables paid inference.
     deliberation = (event.get("source_ref") == "ashbelos:owner-console"
-                    and not scheduled and not request_id and 2 <= len(selected) <= (len(ROLES) if full else OWNER_EXPANDED_ROLE_LIMIT)
-                    and (event.get("facts") or {}).get("review_scope") == "portfolio"
+                    and not scheduled and not request_id and 2 <= len(selected) <= (len(ROLES) if full or spec_review else OWNER_EXPANDED_ROLE_LIMIT)
+                    and ((event.get("facts") or {}).get("review_scope") == "portfolio" or spec_review or prospecting)
                     and os.getenv("ASHBEL_OWNER_DELIBERATION_ENABLED", "").lower() == "true")
 
     def run_round(round_source):
@@ -792,7 +831,7 @@ def run_for_owner_review(event, context, roles, trace_id):
                     "coverage": coverage, "external_execution": False,
                     "source_fingerprint": context["snapshot_sha256"]}
     # Separate opt-in: no extra model call on any existing/scheduled route.
-    synthesis = (deliberation and not receipt.get("open_questions")
+    synthesis = (deliberation and (not receipt.get("open_questions") or spec_review or prospecting)
                  and os.getenv("ASHBEL_OWNER_CEO_SYNTHESIS_ENABLED", "").lower() == "true")
     if synthesis:
         ceo = _traced_ceo_synthesis(event, context, trace_id, source, accepted)
@@ -811,7 +850,7 @@ def run_for_owner_review(event, context, roles, trace_id):
                        if event.get("source_ref") == "ashbelos:owner-console" else {}))
     verified = qa["passed"] and len(accepted) == len(selected)
     if deliberation:
-        if receipt.get("open_questions"):
+        if receipt.get("open_questions") and not (synthesis and (spec_review or prospecting)):
             verified = False
             receipt["status"] = "unresolved_peer_questions"
         elif (draft_digest or synthesis) and qa.get("ceo_passed") is not True:
@@ -826,7 +865,8 @@ def run_for_owner_review(event, context, roles, trace_id):
                                   "ceo_draft_verified": bool((draft_digest or synthesis) and qa.get("ceo_passed") is True)}
         if synthesis:
             verified = bool(verified and qa.get("ceo_draft_sha256") == ceo["proposal_sha256"])
-            receipt["status"] = "qa_verified_ceo_synthesis" if verified else "ceo_reconciliation_required"
+            receipt["status"] = (("qa_verified_hold_synthesis" if receipt.get("open_questions") else "qa_verified_ceo_synthesis")
+                                 if verified else "ceo_reconciliation_required")
             receipt["ceo_handoff"]["status"] = "verified_ceo_proposal" if verified else "blocked"
     return {"status": "qa_verified_advice_only" if verified else "unverified",
             "specialists": answers, "qa": qa, "coverage": coverage,

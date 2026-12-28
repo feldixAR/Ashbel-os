@@ -436,7 +436,7 @@ def process_event(event_id, context=None, clock=None):
                                and not facts.get("project_request_id")
                                and context.get("as_of_date_il") == event["source_event_id"].removeprefix("daily-plan:"))
         owner_discovery = (event.get("source_ref") == "ashbelos:owner-console"
-                           and event_scope == "prospecting" and not facts.get("owner_defer_models"))
+                           and event_scope == "prospecting")
         if (auditor.get("passed") and (scheduled_discovery or owner_discovery)
                 and os.getenv("ASHBEL_OPENAI_PILOT_RESEARCH_ENABLED", "").lower() == "true"):
             try:
@@ -469,6 +469,7 @@ def process_event(event_id, context=None, clock=None):
                     by_axis = "".join("\n- " + label + ": " +
                         (str(coverage[axis]["candidate_count"]) + " מועמדויות לבדיקה" if coverage[axis]["candidate_count"]
                          else "לא נסרק באצווה זו" if coverage[axis]["status"] == "not_searched_in_this_batch"
+                         else "המחקר נחסם ולא הושלם" if coverage[axis]["status"] == "research_blocked"
                          else "לא נמצאה ראיה מתאימה באצווה זו")
                         for axis, label in labels.items() if axis in coverage)
                     decision["review_message"] += (
@@ -510,7 +511,7 @@ def process_event(event_id, context=None, clock=None):
             proposal = deliberation.get('ceo_synthesis') or {}
             independent = ai_specialists.get('qa') or {}
             if (ai_specialists.get('status') == 'qa_verified_advice_only'
-                    and deliberation.get('status') == 'qa_verified_ceo_synthesis'
+                    and deliberation.get('status') in {'qa_verified_ceo_synthesis', 'qa_verified_hold_synthesis'}
                     and proposal.get('status') == 'completed_proposal_only'
                     and proposal.get('provider_response_id') and independent.get('provider_response_id')
                     and independent.get('passed') is True and independent.get('ceo_passed') is True

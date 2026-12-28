@@ -48,14 +48,14 @@ def _source_evidence_discovery(data, mode, *, client_factory=None):
                 if not isinstance(axis, str) or axis not in AXES:
                     raise ValueError("invalid_revenue_axis")
                 if client_factory is None:
-                    import os
-                    from services.business_events.openai_pilot import authorize
-                    from services.business_events.research_receipt import research_once, recently_reviewed
-                    authorize(os.getenv("ASHBEL_OPENAI_SPECIALIST_MODEL", "").strip())
-                    research = research_once(areas, today, lambda: research_public_opportunities(
-                        areas, today, axis=axis, recent=recently_reviewed(areas, today, axis=axis)), axis=axis)
-                else:
-                    research = research_public_opportunities(areas, today, client_factory=client_factory, axis=axis)
+                    from services.business_events.openai_responses import screen_live_opportunities
+                    result = screen_live_opportunities(context, areas, axis=axis)
+                    if result["status"] == "blocked":
+                        return jsonify({"success": False, **result,
+                                        "reason": "openai_research_access_not_authorized"
+                                        if result.get("reason") == "openai_plan_access_pending" else result.get("reason")}), 503
+                    return jsonify({"success": True, **result}), 200
+                research = research_public_opportunities(areas, today, client_factory=client_factory, axis=axis)
                 result = review_public_opportunities(
                     context, research["signals"], areas, today=today,
                     consulted_urls=research["consulted_urls"], axis=axis)
@@ -283,6 +283,11 @@ def draft_message():
     extra       = data.get("extra") or {}
 
     try:
+        if action_type == "first_contact_preview":
+            from services.integrations.verified_lead_intake import canonical_whatsapp_intake
+            result = canonical_whatsapp_intake(data, first_contact=True)
+            success = result["status"] == "first_contact_preview_only"
+            return jsonify({"success": success, **result}), 200 if success else 409
         from skills.outreach_intelligence import (
             draft_first_contact, draft_followup,
             draft_meeting_request, draft_inbound_response, draft_comment_reply,

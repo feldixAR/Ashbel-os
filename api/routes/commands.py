@@ -256,6 +256,12 @@ def _business_review(runtime, source, context, item, review, source_ref, *, area
         key = hashlib.sha256((key + "\n" + draft_digest + "\n" + repr(refs)).encode()).hexdigest()
     if defer_models:
         key = hashlib.sha256((key + "\nintermediate-native-only").encode()).hexdigest()
+    import json
+    report = context.get("project_spec_review") if source_ref == "ashbelos:owner-console" else None
+    report_digest = (hashlib.sha256(json.dumps(report, ensure_ascii=False, sort_keys=True).encode()).hexdigest()
+                     if isinstance(report, dict) else None)
+    if report_digest:
+        key = hashlib.sha256((key + "\n" + report_digest).encode()).hexdigest()
     receipt = runtime.ingest_event({
         "source": source, "source_event_id": f"chat-review-{key}",
         "source_ref": source_ref, "event_type": "source.snapshot",
@@ -267,7 +273,8 @@ def _business_review(runtime, source, context, item, review, source_ref, *, area
                   **({"owner_question": owner_question} if owner_question else {}),
                   **({"spec_revision": spec_revision} if source_ref == "ashbelos:owner-console" and spec_revision else {}),
                   **({"ceo_draft_sha256": draft_digest, "owner_review_refs": refs, "spec_revision": spec_revision} if draft_digest else {}),
-                  **({"owner_defer_models": True} if defer_models else {})},
+                  **({"owner_defer_models": True} if defer_models else {}),
+                  **({"project_spec_review_sha256": report_digest} if report_digest else {})},
     })
     event_id = receipt["id"]
     runtime.process_event(event_id, context=context)

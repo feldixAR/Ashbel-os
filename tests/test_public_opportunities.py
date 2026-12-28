@@ -291,3 +291,84 @@ def test_contact_page_requires_consultation_and_never_claims_permission():
     result = review_public_opportunities(context(), [{**signal, "contact_evidence": "מאגר ספקים של עסק אחר"}], AREA,
                                          today=TODAY, consulted_urls=consulted)
     assert result["candidates"][0]["contact_route"]["status"] == "contact_route_unverified"
+
+
+def test_partial_search_receipt_never_trusts_uncompleted_citations():
+    factory = MagicMock()
+    completed = NS(type="web_search_call", status="completed",
+                   action=NS(type="open_page", url=SIGNAL["source_url"], sources=[]))
+    failed = NS(type="web_search_call", status="incomplete",
+                action=NS(sources=[NS(url="https://example.test/unsourced")]))
+    message = NS(type="message", content=[NS(annotations=[NS(type="url_citation", url="https://example.test/unsourced")])])
+    response = NS(status="completed", id="fixture", model="fixture", usage=NS(),
+                  output_text=json.dumps({"signals": [SIGNAL]}), output=[completed, failed, message])
+    factory.return_value.__enter__.return_value.responses.create.return_value = response
+    with patch.dict("os.environ", {"ASHBEL_AI_SPECIALISTS_ENABLED": "true",
+            "ASHBEL_SPECIALIST_PROVIDER": "openai", "ASHBEL_OPENAI_SPECIALIST_MODEL": "fixture",
+            "OPENAI_API_KEY": "fixture", "ASHBEL_OPPORTUNITY_ALLOWED_DOMAINS": "example.test"}):
+        result = research_public_opportunities(AREA, TODAY, client_factory=factory)
+    assert result["consulted_urls"] == {SIGNAL["source_url"]}
+    assert result["partial_tool_receipt"] is True
+
+
+def test_undated_partner_requires_independent_current_page():
+    import hashlib
+    partner = {**SIGNAL, "kind": "referral_partner", "project_name": "פיקוח בדיקה",
+               "project_stage": "פיקוח", "published_date": "",
+               "evidence_text": "פיקוח בדיקה פיקוח בנייה פרטית בפתח תקווה"}
+    consulted = {partner["source_url"]}
+    blocked = review_public_opportunities(context(), [partner], AREA, today=TODAY, consulted_urls=consulted)
+    assert not blocked["candidates"]
+    digest = hashlib.sha256(json.dumps(partner, ensure_ascii=False, sort_keys=True).encode()).hexdigest()
+    passed = review_public_opportunities(context(), [partner], AREA, today=TODAY, consulted_urls=consulted,
+        source_checks={digest: {"status": "verified_current_page", "source_url": partner["source_url"],
+                                "checked_at": "2026-12-27T10:00:00+00:00"}})
+    assert passed["candidates"][0]["evidence_status"] == "source_verified_candidate"
+    assert passed["candidates"][0]["published_date"] is None
+    assert passed["verified_new_leads"] == 0
+    assert not passed["sent_outreach"]
+
+
+def test_axis_failure_never_masquerades_as_evidence_screened(monkeypatch):
+    from services.business_events.openai_responses import screen_live_opportunities
+    monkeypatch.delenv("ASHBEL_OPENAI_PILOT_ENABLED", raising=False)
+    import datetime as dt
+    day = dt.datetime.now(dt.timezone.utc).astimezone(__import__("zoneinfo").ZoneInfo("Asia/Jerusalem")).date()
+    signal = {**SIGNAL, "published_date": day.isoformat(), "observed_date": day.isoformat()}
+    axes = []
+    def research(areas, today, *, axis, **kwargs):
+        axes.append(axis)
+        if axis == "referral_partners":
+            raise ProviderAccessBlocked("fixture_partner_blocked")
+        return {"signals": [signal] if axis == "residential_buildings" else [],
+                "consulted_urls": {SIGNAL["source_url"]}, "search_calls": 1,
+                "provider_trace": {"provider_response_id": "fixture"}}
+    monkeypatch.setattr("services.business_events.openai_responses.research_public_opportunities", research)
+    r = screen_live_opportunities(context(), AREA)
+    assert set(axes) == {"private_homes", "residential_buildings", "referral_partners"}
+    assert r["revenue_axis_coverage"]["referral_partners"]["status"] == "research_blocked"
+    assert r["revenue_axis_coverage"]["residential_buildings"]["candidate_count"] == 1
+    assert not r["sent_outreach"]
+
+
+def test_direct_source_verification_uses_exact_page_without_redirects(monkeypatch):
+    import sys
+    import time
+    import socket
+    from services.business_events.openai_responses import _verify_public_sources
+    signal = {**SIGNAL, "project_name": "פרויקט בדיקה",
+              "evidence_text": "פרויקט בדיקה פרויקט מגורים בפתח תקווה בשלב חפירת מרתף"}
+    body = ("<html><body>" + signal["evidence_text"] + " 02.12.2026</body></html>").encode()
+    session = MagicMock()
+    response = session.return_value.__enter__.return_value.get.return_value.__enter__.return_value
+    response.status_code = 200
+    response.headers = {"Content-Type": "text/html"}
+    response.encoding = "utf-8"
+    response.iter_content.return_value = [body]
+    monkeypatch.setitem(sys.modules, "requests", NS(Session=session, RequestException=RuntimeError))
+    monkeypatch.setattr(socket, "getaddrinfo", lambda *a, **kw: [(2, 1, 6, "", ("93.184.216.34", 443))])
+    checks = _verify_public_sources([signal], {signal["source_url"]}, ["example.test"], time.monotonic() + 10)
+    assert len(checks) == 1 and next(iter(checks.values()))["status"] == "verified_current_page"
+    assert session.return_value.__enter__.return_value.get.call_args.kwargs["allow_redirects"] is False
+    assert not _verify_public_sources([{**signal, "evidence_text": "invented"}],
+                                     {signal["source_url"]}, ["example.test"], time.monotonic() + 10)
