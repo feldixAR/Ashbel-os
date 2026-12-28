@@ -136,6 +136,27 @@ class PublicOpportunityTest(unittest.TestCase):
                                         consulted_urls={"https://example.test/other"})
         self.assertEqual(r["rejected"][0]["reason"], "source_not_consulted")
 
+    def test_pilot_screen_live_opportunities_never_promotes_candidates(self):
+        from services.business_events.openai_responses import screen_live_opportunities
+        receipt = {"signals": [SIGNAL], "consulted_urls": {SIGNAL["source_url"]},
+                   "search_calls": 1, "provider_trace": {"provider_response_id": "fixture"}}
+        with patch("services.business_events.openai_responses.research_public_opportunities",
+                   return_value=receipt) as search:
+            blocked = screen_live_opportunities({**context(), "health": "blocked"}, AREA)
+            self.assertEqual(blocked["status"], "blocked")
+            search.assert_not_called()
+        # Use an offline clock matching the fixture's publication date.
+        import datetime as dt
+        day = dt.datetime.now(dt.timezone.utc).astimezone(__import__("zoneinfo").ZoneInfo("Asia/Jerusalem")).date()
+        receipt["signals"] = [{**SIGNAL, "published_date": day.isoformat(), "observed_date": day.isoformat()}]
+        with patch("services.business_events.openai_responses.research_public_opportunities", return_value=receipt):
+            result = screen_live_opportunities(context(), AREA)
+        self.assertEqual(result["status"], "screened_read_only")
+        self.assertEqual(result["verified_new_leads"], 0)
+        self.assertFalse(result["crm_written"])
+        self.assertFalse(result["sent_outreach"])
+        self.assertEqual(result["research"]["provider_trace"]["provider_response_id"], "fixture")
+
     def test_authenticated_route_source_evidence_no_paid_transport(self):
         try:
             from flask import Flask

@@ -120,3 +120,53 @@ print(json.dumps(result))
     assert sum(result == {"executed": True} for result in results) == 1
     replay = json.loads(run(script))
     assert "already_claimed" in json.dumps(replay)
+
+
+def test_postgres_openai_pilot_budget_concurrent_and_restart():
+    # No network, no real key. Exercise the real durable ledger with parallel
+    # workers and the same advisory lock used by production.
+    setup = """import os
+from services.business_events import openai_pilot as p
+os.environ["ASHBEL_OPENAI_PILOT_ENABLED"] = "true"
+os.environ["ASHBEL_SPECIALIST_PROVIDER"] = "openai"
+p.LIMIT_MICRO_USD = p.TEXT_HOLD * 2
+"""
+    script = setup + """
+import json
+from routing.provider_access import ProviderAccessBlocked
+try:
+    print(json.dumps({"id": p.reserve(p.MODEL)}))
+except ProviderAccessBlocked as exc:
+    print(json.dumps({"blocked": str(exc)}))
+"""
+    results = compete(script)
+    ids = [r["id"] for r in results if "id" in r]
+    assert len(ids) == 2 and len(set(ids)) == 2
+    assert all(r.get("blocked") == "openai_pilot_lifetime_limit" for r in results if "blocked" in r)
+    # A different month and process cannot reset a failed/unsettled hold.
+    assert json.loads(run(setup + """
+from datetime import datetime, timezone
+from services.storage.db import get_session
+from services.storage.models.task import TaskModel
+with get_session() as s:
+    row = s.get(TaskModel, %r)
+    row.created_at = datetime(2026, 11, 1, tzinfo=timezone.utc)
+""" % ids[0] + script[len(setup):])) == {"blocked": "openai_pilot_lifetime_limit"}
+    # A receipt settles only the measured call, not an unknown or failed one.
+    result = json.loads(run(setup + """
+from types import SimpleNamespace as NS
+p.settle(%r, NS(status="completed", model=p.MODEL, id="fixture-only",
+                usage=NS(input_tokens=100, output_tokens=20, total_tokens=120)))
+p.settle(%r, NS(status="failed", model=p.MODEL, id="fixture-failed",
+                usage=NS(input_tokens=100, output_tokens=20, total_tokens=120)))
+from services.storage.db import get_session
+from services.storage.models.task import TaskModel
+import json
+with get_session() as s:
+    first=s.get(TaskModel, %r)
+    second=s.get(TaskModel, %r)
+    print(json.dumps([first.output_data["guard_micro_usd"], second.output_data["guard_micro_usd"]]))
+""" % (ids[0], ids[1], ids[0], ids[1])))
+    assert result == [40, 270_000]
+    # Reservation still cannot overshoot the tiny configured limit.
+    assert json.loads(run(script)) == {"blocked": "openai_pilot_lifetime_limit"}

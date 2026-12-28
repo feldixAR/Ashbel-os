@@ -476,6 +476,48 @@ def process_event(event_id, context=None, clock=None):
                     + " | ".join(advice)[:320])
         if event["facts"].get("project_request_id") and decision.get("management_reconciliation"):
             decision["management_reconciliation"]["ai_specialists_status"] = ai_specialists.get("status")
+        # Opt-in public discovery reuses the existing scheduled event and
+        # owner prospecting path. Source-screened candidates are NOT verified
+        # leads; persist the exact read-only result alongside the same event.
+        public_research = None
+        facts = event.get("facts") or {}
+        scheduled_discovery = (event["source"] == "scheduled_management"
+                               and not facts.get("project_request_id")
+                               and context.get("as_of_date_il") == event["source_event_id"].removeprefix("daily-plan:"))
+        owner_discovery = (event.get("source_ref") == "ashbelos:owner-console"
+                           and event_scope == "prospecting" and not facts.get("owner_defer_models"))
+        if (auditor.get("passed") and (scheduled_discovery or owner_discovery)
+                and os.getenv("ASHBEL_OPENAI_PILOT_RESEARCH_ENABLED", "").lower() == "true"):
+            try:
+                from services.business_events.openai_responses import screen_live_opportunities
+                from routing.model_router import bounded_timeout
+                from zoneinfo import ZoneInfo
+                if scheduled_discovery and clock.astimezone(ZoneInfo("Asia/Jerusalem")).weekday() in (4, 5):
+                    public_research = {"status": "not_applicable", "reason": "non_workday"}
+                else:
+                    configured = [a.strip() for a in os.getenv("ASHBEL_OPPORTUNITY_AREAS", "").split(",") if a.strip()]
+                    areas = facts.get("areas") or configured
+                    # Public search receives only configured public city names,
+                    # never arbitrary owner text or private CRM information.
+                    areas = [a for a in areas if a in configured]
+                    if not areas:
+                        public_research = {"status": "blocked", "reason": "public_research_areas_not_configured"}
+                    else:
+                        public_research = screen_live_opportunities(
+                            context, areas, timeout=bounded_timeout(45, context.get("owner_model_deadline"), reserve=10))
+            except Exception as exc:
+                public_research = {"status": "blocked", "reason": type(exc).__name__}
+            if decision.get("review_message"):
+                if public_research["status"] == "screened_read_only":
+                    candidates = public_research["candidates"]
+                    decision["review_message"] += (
+                        "\n\nמחקר ציבורי: " + str(len(candidates)) + " הזדמנויות פוטנציאליות (טרם אומתו כלידים)."
+                        + "".join("\n- " + row["project_name"] + " · " + row["city"] + " · "
+                                  + row["project_stage"] + " · " + row["source_url"]
+                                  + "\n  " + row["next_action"] for row in candidates)
+                        + "\nלא נפתחה פנייה ולא נשמר ליד לא מאומת.")
+                elif public_research["status"] == "blocked":
+                    decision["review_message"] += "\nמחקר ציבורי לא הושלם: " + public_research["reason"]
         from services.integrations.crm_writeback import write_review_note
         writeback = (write_review_note(event, context, decision) if auditor['passed']
                      else {'status': 'not_attempted', 'reason': 'audit_rejected'})
@@ -486,6 +528,7 @@ def process_event(event_id, context=None, clock=None):
                   'independent_auditor': auditor, 'source_fingerprint': context['snapshot_sha256'],
                   'not_run_roles': [role for role in ROLES if role not in departments and role != 'auditor'],
                   'source_writeback': writeback,
+                  **({'public_opportunity_research': public_research} if public_research is not None else {}),
                   'external_execution': False}
         status = 'analyzed' if auditor['passed'] and writeback['status'] != 'blocked' else 'review_required'
         committed = _finish(event_id, token, status=status, trace_id=trace_id, output=output,
