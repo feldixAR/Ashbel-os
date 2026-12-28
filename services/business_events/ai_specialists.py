@@ -319,7 +319,7 @@ def _traced(role, event, context, trace_id, source):
             "in action or status of the one chosen evidence record. Never calculate, infer, "
             "relabel a cost as a sale, or claim an amount is approved. "
             if currency_evidence is not None else "No currency symbols. ")
-        system = ("You are Asif Aluminum independent specialist for " + role +
+        system = ("You are Ashbel Aluminum independent specialist for " + role +
                   ". Contract: " + CONTRACTS[role] +
                   ". Evidence-only, no fabricated values or completed actions. "
                   "No contact, spending, changing records or binding quotes. " + contract +

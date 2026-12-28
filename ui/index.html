@@ -2,10 +2,10 @@
 <html lang="he" dir="rtl">
 <head>
   <meta charset="UTF-8" />
-  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <meta http-equiv="Cache-Control" content="no-cache, no-store, must-revalidate" />
   <title>AshbelOS — מנכ״ל</title>
-  <link rel="stylesheet" href="/ui/css/app.css?v=p29" />
+  <link rel="stylesheet" href="/ui/css/app.css?v=p30" />
   <link rel="stylesheet" href="/ui/css/import_review.css?v=bir1" />
   <style>
     #cmdResultText { min-width: 0; white-space: pre-line; overflow-wrap: anywhere; }
@@ -16,10 +16,13 @@
     .business-chat-header h1 { font-size: 18px; }
     .chat-header-actions { display: flex; gap: 6px; flex-wrap: wrap; justify-content: flex-end; }
     .chat-status { font-size: 13px; margin: 0; padding: 0 16px; color: var(--muted); }
-    .chat-evidence { font-size: 12px; color: var(--muted); margin: 0 8px; max-width: 100%; overflow-wrap: anywhere; }
+    .chat-evidence { font-size: 14px; color: var(--muted); margin: 0 8px; max-width: 100%; overflow-wrap: anywhere; }
+    .chat-evidence summary { cursor:pointer; padding:8px 0; font-weight:600; }
+    .chat-evidence ul { margin:6px 0; padding-inline-start:22px; }
+    .chat-evidence p { margin:6px 0; }
     .chat-evidence pre { white-space: pre-wrap; overflow-wrap: anywhere; font: inherit; direction: ltr; text-align: left; }
     @media (max-width: 450px) { .business-chat-header { gap: 5px; padding: 10px; }
-      .business-chat-header h1 { font-size: 16px; } .chat-header-actions .btn { padding: 6px 7px; font-size: 12px; } }
+      .business-chat-header h1 { font-size: 16px; } .chat-header-actions .btn { min-height:44px;padding: 6px 7px; font-size: 13px; } }
 
     .business-chat-thread { flex: 1; min-height: 0; overflow-y: auto; display: flex; flex-direction: column;
       align-items: flex-start; gap: 12px; padding: 16px; }
@@ -34,7 +37,7 @@
   #deskOpen{border:0;background:#e1f2ef;color:#104e49;padding:10px;font:inherit;font-weight:600;cursor:pointer}
 #ownerDesk{margin:auto;width:min(94vw,690px);max-height:90dvh;border:0;border-radius:18px;padding:0;background:#f5f8fa;color:#152e3b;text-align:right;line-height:1.5;overflow:auto}
 #ownerDesk::backdrop{background:#0b223b99}
-#ownerDesk button{cursor:pointer;font:inherit;padding:7px 11px;border:1px solid #c6d4dc;border-radius:12px;background:white;color:#154852}
+#ownerDesk button{cursor:pointer;font:inherit;min-height:44px;padding:7px 11px;border:1px solid #c6d4dc;border-radius:12px;background:white;color:#154852}
 #ownerDesk button[aria-pressed=true]{background:#12665e;color:white}
 .deskHead,#deskNav{display:flex;align-items:center;gap:6px;padding:10px 14px;flex-wrap:wrap}
 .deskHead{justify-content:space-between;background:#13394a;color:white;position:sticky;top:0;z-index:1}
@@ -42,7 +45,10 @@
 #deskBody{padding:0 14px 18px;overflow-wrap:anywhere}
 #deskBody h3{font-size:18px;margin:12px 0 6px}
 #deskBody p{margin:6px 0 12px}
-#deskBody small{display:block;color:#486575}
+#deskBody small{display:block;color:#486575;font-size:13px;line-height:1.5}
+#deskBody details{margin:10px 0;}
+#deskBody summary{cursor:pointer;font-weight:600;padding:8px 0;}
+@media (max-width:450px){#ownerDesk{width:96vw;}#deskNav{gap:5px;}#deskBody{padding:0 12px 18px;}.deskGrid{gap:6px;}}
 .deskGrid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:8px;margin:10px 0}
 .deskTile{background:white;border:1px solid #dde6eb;border-radius:12px;padding:10px;display:grid;align-content:start;gap:4px;font-size:14px}
 .deskTile b{font-size:17px;color:#11645c;white-space:pre-line}
@@ -57,7 +63,7 @@
 <div class="modal-overlay hidden" id="apiModal">
   <div class="modal">
     <h2>AshbelOS</h2>
-    <p style="font-family:var(--mono);font-size:11px;color:var(--muted);letter-spacing:.5px">כניסה מאובטחת לניהול העסק</p>
+    <p style="font-family:var(--mono);font-size:14px;color:var(--muted);letter-spacing:0">כניסה מאובטחת לניהול העסק</p>
     <input class="modal-input" id="apiKeyInput" type="password" placeholder="מפתח הגישה הקיים" autocomplete="off" />
     <button class="btn btn-primary" id="apiKeySubmit" style="width:100%">התחברות</button>
     <div id="apiLoginError" role="alert" class="modal-note"></div>
@@ -88,7 +94,7 @@
         <div id="umReviewTitle" class="um-review-title">נמצאו רשומות</div>
         <div class="um-review-actions">
           <span class="um-approved-count" id="umApprovedCount">0 אושרו</span>
-          <button class="btn btn-ghost" style="font-size:11px" id="umApproveAllBtn">אשר הכל הרלוונטי</button>
+          <button class="btn btn-ghost" style="font-size:14px" id="umApproveAllBtn">אשר הכל הרלוונטי</button>
           <button class="btn btn-primary" id="umCommitBtn">ייבא אושרו →</button>
         </div>
       </div>
@@ -110,7 +116,7 @@
   </header>
   <button type="button" id="deskOpen" aria-haspopup="dialog">לוח הנהלה ומחלקות · נתוני העסק</button>
   <dialog id="ownerDesk" dir="rtl" aria-label="לוח הנהלה ומחלקות">
-    <div class="deskHead"><strong>אסיף אלומיניום</strong><button id="deskClose" type="button">חזרה לשיחה</button></div>
+    <div class="deskHead"><strong>אשבל מערכות אלומיניום</strong><button id="deskClose" type="button">חזרה לשיחה</button></div>
     <nav id="deskNav" aria-label="מחלקות"></nav>
     <div id="deskBody" aria-live="polite"></div>
   </dialog>
@@ -284,7 +290,7 @@
 <script src="/ui/js/components/ui.js?v=p29"></script>
 <script src="/ui/js/components/upload_modal.js?v=bir1"></script>
 <script src="/ui/js/components/draft_modal.js?v=p29"></script>
-<script src="/ui/js/shell.js?v=desk62"></script>
+<script src="/ui/js/shell.js?v=desk63"></script>
 <script src="/ui/js/panels/console.js?v=p29"></script>
 
 </body>

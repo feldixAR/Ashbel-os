@@ -79,7 +79,7 @@ _OWNER_PLAN_SCHEMA = _strict_plan_schema(_object_schema({
 
 # Conversation requirements from the unified AshbelOS specification, §2–5.
 _OPERATING_RULES = (
-    "נהל את אסיף אלומיניום לפי מטרת הבעלים והקשר השיחה. "
+    "נהל את אשבל מערכות אלומיניום לפי מטרת הבעלים והקשר השיחה. "
     "עובדה מאומתת ומתוארכת מה־CRM גוברת על היסטוריה; סתירה מהותית דורשת בירור. "
     "בחן חלופות, חסמים והשלכות עסקיות. הפעל רק כלים שתורמים להחלטה. "
     "הבדל בין תכנון, ביצוע ואימות ובין אומדן, הצעה, חתימה וגבייה. "
@@ -1448,6 +1448,7 @@ def _web_evidence(response, status, source, context):
                 "status": public_research.get("status"), "reason": public_research.get("reason"),
                 "research": public_research.get("research"),
                 "screened_candidates": len(public_research.get("candidates", [])),
+                "revenue_axis_coverage": public_research.get("revenue_axis_coverage", {}),
                 "verified_new_leads": public_research.get("verified_new_leads", 0),
             }
         if full:

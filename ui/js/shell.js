@@ -161,8 +161,8 @@ const Shell = (() => {
       parent.appendChild(el);
       return el;
     }
-    function cards(rows) {
-      const grid = add(body, 'div', null, 'deskGrid');
+    function cards(rows, parent = body) {
+      const grid = add(parent, 'div', null, 'deskGrid');
       for (const [label, value, note] of rows) {
         const tile = add(grid, 'div', null, 'deskTile');
         add(tile, 'span', label);
@@ -284,16 +284,18 @@ const Shell = (() => {
         metrics('actual_profit','monthly_profit_target','collected','cashflow');
       }
       if (section === 'מכירות' || section === 'הנהלה') {
-        add(body,'h3','מעקב אחר '+c.active_unclosed_records+' רשומות שאינן סגורות');
+        const pipeline=section === 'הנהלה' ? add(body,'details') : body;
+        if (section === 'הנהלה') add(pipeline,'summary','פירוט הצבר ומועדי המעקב');
+        add(pipeline,'h3','מעקב אחר '+c.active_unclosed_records+' רשומות שאינן סגורות');
         const stages=Object.entries(data.pipeline || {});
-        if (stages.length) cards(stages);
-        else add(body,'small','חלוקה לפי סטטוס לא אומתה.');
-        add(body,'h3','מועדים ואיכות הנתונים');
+        if (stages.length) cards(stages, pipeline);
+        else add(pipeline,'small','חלוקה לפי סטטוס לא אומתה.');
+        add(pipeline,'h3','מועדים ואיכות הנתונים');
         for (const [key,label] of [['dated_overdue','עבר המועד'],['dated_due_today','להיום'],['missing_next_action','ללא פעולה'],['missing_followup_date','ללא מועד']]) {
-          const row=add(body,'label',label+' · '+c[key]);
+          const row=add(pipeline,'label',label+' · '+c[key]);
           const bar=add(row,'progress'); bar.max=Math.max(1,c.active_unclosed_records); bar.value=c[key];
         }
-        add(body,'small','הקבוצות עשויות לחפוף. מועד פנימי אינו התחייבות ללקוח.');
+        add(pipeline,'small','הקבוצות עשויות לחפוף. מועד פנימי אינו התחייבות ללקוח.');
       }
       if (section === 'שיווק ואסטרטגיה') {
         cards([['יכולת ביצוע',data.capacity],['רשומות שאינן סגורות',c.active_unclosed_records]]);
@@ -375,9 +377,40 @@ const Shell = (() => {
       const title = document.createElement('summary');
       title.textContent = evidence.model_status === 'specialist_advice_qa_verified'
         ? 'מקורות ומומחים — הייעוץ עבר בקרת איכות' : 'מקורות ומצב הבקרה';
-      const body = document.createElement('pre');
-      body.textContent = JSON.stringify(evidence, null, 2);
-      details.append(title, body);
+      details.append(title);
+      add(details,'p','מקור העסק: '+(evidence.as_of || 'מועד לא אומת')+' · גרסת אפיון: '+(evidence.spec_revision || 'לא אומתה'));
+      const runs = Array.isArray(evidence.runs) ? evidence.runs : [];
+      const verified = new Set();
+      for (const run of runs) {
+        for (const specialist of run.specialists || []) {
+          if (run.model_qa === true && run.source_and_role_assurance === true && specialist.department_result) {
+            verified.add(roleNames[specialist.role] || specialist.role);
+          }
+        }
+      }
+      add(details,'p',verified.size ? 'מומחים עם תוצר מאומת: '+Array.from(verified).join(', ') : 'אין תוצר מומחים מאומת בתשובה זו.');
+      for (const run of runs) {
+        if (run.qa_status === 'provider_checked' && !run.model_qa) {
+          const why=[run.qa_reason,run.ceo_draft_reason].filter(x=>typeof x==='string' && x).join(' · ');
+          add(details,'p','בקרת האיכות לא אישרה המלצה מלאה'+(why ? ': '+why : '.'));
+        }
+        const research=run.public_opportunity_research;
+        if (research?.revenue_axis_coverage) {
+          const list=add(details,'ul');
+          const labels={private_homes:'בתים פרטיים',residential_buildings:'בנייני מגורים',referral_partners:'שותפי הפניה'};
+          for (const [axis,label] of Object.entries(labels)) {
+            const item=research.revenue_axis_coverage[axis];
+            if (!item) continue;
+            const status=item.status==='not_searched_in_this_batch' ? 'טרם נסרק באצווה זו' :
+              item.candidate_count ? item.candidate_count+' מועמדויות לבירור, לא לידים מאומתים' : 'לא נמצאה ראיה מתאימה באצווה';
+            add(list,'li',label+': '+status);
+          }
+        }
+      }
+      const technical=add(details,'details');
+      add(technical,'summary','אסמכתאות טכניות מלאות');
+      const raw=add(technical,'pre');
+      raw.textContent=JSON.stringify(evidence,null,2);
       thread.appendChild(details);
     }
     function render(turns) {
