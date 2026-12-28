@@ -191,6 +191,7 @@ def _failure_details(exc):
             "invalid_missing_fields", "invalid_source_reference", "unsupported_outbound_or_money_claim",
             "unsupported_outbound_claim", "unverified_currency_claim", "invalid_revision_reason",
             "invalid_peer_reply", "invalid_peer_question", "invalid_ceo_assignment",
+            "invalid_ceo_coverage_source",
             "invalid_qa_result", "invalid_ceo_qa_result", "openai_request_budget_exceeded",
             "owner_model_budget_exhausted", "openai_pilot_lifetime_limit",
             "openai_pilot_budget_ledger_unverified", "openai_pilot_durable_budget_unavailable",
@@ -463,6 +464,104 @@ def _traced(role, event, context, trace_id, source):
     return output
 
 
+def _ceo_coverage(source, accepted):
+    """Keep material facts and open questions in the exact QA-reviewed draft.
+
+    The brief model recommendation is not a replacement for the already
+    verified audit/research results. Rendering them costs no provider call.
+    """
+    lines = []
+
+    def checked(value, limit=240):
+        if (not isinstance(value, str) or not 1 <= len(value.strip()) <= limit
+                or _PRIVATE_CONTACT.search(value)):
+            raise ValueError("invalid_ceo_coverage_source")
+        _validate_advice_safety(value, source["allowed_refs"], None)
+        return value.strip()
+
+    def unique(values, limit):
+        if not isinstance(values, list):
+            raise ValueError("invalid_ceo_coverage_source")
+        result = list(dict.fromkeys(checked(v) for v in values))
+        if len(result) > limit:
+            raise ValueError("invalid_ceo_coverage_source")
+        return result
+
+    report = source.get("project_spec_review")
+    research = source.get("public_research")
+    if report:
+        missing = unique(report.get("missing"), 12)
+        if not missing:
+            raise ValueError("invalid_ceo_coverage_source")
+        issues = [issue for row in report.get("openings", []) for issue in row.get("issues", [])]
+        commercial = []
+        for comparison in report.get("quote_comparisons", []):
+            commercial.extend(comparison.get("missing_commercial_scope", []))
+            issues.extend(issue for row in comparison.get("differences", []) for issue in row.get("issues", []))
+        issues, commercial = unique(issues, 48), unique(commercial, 24)
+        lines.append("פערי חובה לפי בדיקת המקור: " + "; ".join(missing))
+        if issues:
+            lines.append("פערי תכולה ונתונים שנמצאו: " + "; ".join(issues))
+        if commercial:
+            lines.append("תכולה מסחרית שטרם אומתה: " + "; ".join(commercial))
+        lines.append("סדר האימות הפנימי המוצע: הנדסה — מפרט ומידות ייצור אחידים; "
+                     "רכש ותמחור — הצעות ספק על תכולה זהה והפרדת ייצור והתקנה; "
+                     "ביצוע — מדידה, התקנה, הובלה ואחריות; כספים — עלות מלאה, רזרבה ותנאי תשלום ומכירה; "
+                     "מכירות — החלטת מו״מ רק לאחר השלמת הנתונים. עד אז אין רווח, מחיר מחייב או אישור ביצוע.")
+    if research is not None:
+        axes = (
+            ("private_homes", "בתים פרטיים", "אימות פרויקט פעיל, שלב בנייה וצורך ממשי באלומיניום"),
+            ("residential_buildings", "בנייני מגורים", "אימות בנייה קונבנציונלית של 12–30 דירות, שלב וצורך ומקבל החלטה"),
+            ("referral_partners", "שותפי הפניה", "אימות זהות עסקית, התאמה מקצועית וערוץ התקשרות עסקי, בכפוף למוכנות הספקים"),
+        )
+        coverage = research.get("revenue_axis_coverage") or {}
+        lines.append("החלטה ופעולה פנימית בכל ציר — מועמדות בלבד, לא ליד מאומת:")
+        for axis, label, question in axes:
+            row = coverage.get(axis) or {}
+            status = row.get("status")
+            count = row.get("candidate_count")
+            if status == "candidate_needs_verification" and type(count) is int and count > 0:
+                state = f"{count} מועמדים לבדיקה; אין צורך מאומת"
+                step = "בדיקת הראיות הקיימות, כפילות מול CRM ו" + question
+            elif status == "no_qualified_evidence_in_batch" and research.get("status") == "screened_read_only":
+                state = "לא נמצאה ראיה מתאימה באצווה שהושלמה; אין מסקנה על היעדר ביקוש"
+                step = "בחינת ראיות חדשות רק בחיפוש מותר ובמסגרת התקציב; " + question
+            elif status == "not_searched_in_this_batch":
+                state = "לא נבדק באצווה זו"
+                step = "להשלים רק בהיקף ובמועד המותרים; " + question
+            else:
+                state = "מחקר חסום או לא אומת; אין מסקנה על ביקוש"
+                if row.get("reason") == "public_research_already_attempted_current_scope":
+                    state += "; כבר בוצע ניסיון באצווה זו, ללא תוצאה מאומתת"
+                step = "להמשיך ביום חיפוש חדש רק אם מותר ובתקציב הקיים, בלי חיפוש חוזר היום; " + question
+            lines.append(f"• {label}: {state}. פעולה: {step}.")
+        lines.append("אין פנייה או שינוי CRM; נדרש מקור מאומת לפני קידום מועמד.")
+    # Original questions are paired with the accepted revision receipt, not
+    # reconstructed by a new model. Unresolved never means answered.
+    if report or research is not None:
+        questions = (source.get("deliberation") or {}).get("questions") or {}
+        for role, revision in accepted.items():
+            missing = unique(revision.get("missing", []), 3)
+            if missing:
+                lines.append(f"פערים שסימנה מחלקת {role} (לבדיקה): " + "; ".join(missing))
+            if ((revision.get("peer_reply") or {}).get("status") in {"answered", "unresolved"}
+                    and role not in questions):
+                raise ValueError("invalid_ceo_coverage_source")
+        for role, q in questions.items():
+            reply = accepted.get(role, {}).get("peer_reply") or {}
+            if (role not in accepted or q.get("to") != role or q.get("from") not in accepted
+                    or not q.get("id") or q["id"] != reply.get("question_id")
+                    or reply.get("status") not in {"answered", "unresolved"}):
+                raise ValueError("invalid_ceo_coverage_source")
+            question = checked(q.get("text"), 120)
+            response = checked(reply.get("text"), 120)
+            if reply["status"] == "unresolved":
+                lines.append(f"שאלה פתוחה ({q['from']} אל {role}): {question} — טרם הוכרעה: {response}")
+            else:
+                lines.append(f"שאלה ({q['from']} אל {role}): {question} — מענה מומחה לבדיקה: {response}")
+    return "\n".join(lines)
+
+
 def _traced_ceo_synthesis(event, context, trace_id, source, accepted):
     """Produce a NEW internal proposal after specialist revisions, before QA."""
     from services.storage.db import get_session
@@ -481,6 +580,7 @@ def _traced_ceo_synthesis(event, context, trace_id, source, accepted):
     output = {"task_id": tid, "agent_id": "asif_llm_ceo", "status": "failed"}
     project_hold = bool(source.get("project_spec_review"))
     try:
+        coverage_text = _ceo_coverage(source, accepted)
         inputs = {r: {k: v[k] for k in ("assessment", "next_action", "missing", "evidence_refs",
                                        "revision_reason", "peer_reply") if k in v} for r, v in accepted.items()}
         raw = _invoke_model("claude_haiku",
@@ -496,8 +596,14 @@ def _traced_ceo_synthesis(event, context, trace_id, source, accepted):
             + (" This project source audit requires HOLD regardless of peer consensus. "
                "Identify the actual missing equivalent scope, cost and payment evidence, and "
                "assign the next internal action; never state quote, profit, procurement or execution clearance."
-               if project_hold else ""),
-            json.dumps({"source": source, "revisions": inputs}, ensure_ascii=False, separators=(",", ":")),
+               if project_hold else "")
+            + (" The exact source-bound coverage will appear in the final draft. "
+               "Base your concise priority and dependencies on it; never contradict the gaps or "
+               "research status, claim unresolved questions are settled, or omit the needed internal reconciliation."
+               if coverage_text else ""),
+            json.dumps({"source": source, "revisions": inputs,
+                        **({"mandatory_coverage": coverage_text} if coverage_text else {})},
+                       ensure_ascii=False, separators=(",", ":")),
             max_tokens=480, timeout=bounded_timeout(OWNER_SPECIALIST_TIMEOUT,
                                                     context.get("owner_model_deadline"), reserve=OWNER_QA_TIMEOUT),
             structured=True, ceo_synthesis=True,
@@ -514,7 +620,8 @@ def _traced_ceo_synthesis(event, context, trace_id, source, accepted):
         message = (("החלטה: HOLD — ללא אישור תמחור או ביצוע.\n" if project_hold else "")
                    + advice["assessment"] + "\n" + advice["next_action"] + "\n"
                    + owner + ": " + followup.strip()
-                   + ("\nחסר: " + "; ".join(advice["missing"]) if advice["missing"] else ""))
+                   + ("\nחסר: " + "; ".join(advice["missing"]) if advice["missing"] else "")
+                   + ("\n\n" + coverage_text if coverage_text else ""))
         output.update(status="completed_proposal_only", proposal=advice, owner_role=owner,
                       followup=followup.strip(), message=message, revision_task_ids=revisions,
                       proposal_sha256=hashlib.sha256(message.encode()).hexdigest(), external_execution=False)
@@ -919,7 +1026,8 @@ def run_for_owner_review(event, context, roles, trace_id):
     synthesis = (deliberation and (not receipt.get("open_questions") or spec_review or prospecting)
                  and synthesis_enabled)
     if synthesis:
-        ceo = _traced_ceo_synthesis(event, context, trace_id, source, accepted)
+        ceo_source = {**source, "deliberation": exchange} if (spec_review or prospecting) else source
+        ceo = _traced_ceo_synthesis(event, context, trace_id, ceo_source, accepted)
         receipt["ceo_synthesis"] = ceo
         if ceo["status"] != "completed_proposal_only":
             receipt["status"] = "blocked_ceo_synthesis"

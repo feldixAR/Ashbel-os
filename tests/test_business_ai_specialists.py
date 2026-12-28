@@ -423,6 +423,89 @@ def test_research_synthesis_candidate_selection_preserves_all_three_axes():
         "private_homes", "residential_buildings", "referral_partners"}
 
 
+@pytest.mark.parametrize("batch", ["blocked", "mixed", "unsearched"])
+@pytest.mark.parametrize("ceo_passed", [True, False])
+def test_prospecting_ceo_includes_all_axis_decisions_and_peer_questions(monkeypatch, batch, ceo_passed):
+    """Replay collected research and specialist messages offline; separate QA
+    sees the exact expanded draft, not the short model fields alone."""
+    import hashlib
+    from services.storage.db import create_all_tables
+    create_all_tables()
+    for key in ("ASHBEL_AI_SPECIALISTS_ENABLED", "ASHBEL_OWNER_DELIBERATION_ENABLED",
+                "ASHBEL_OWNER_CEO_SYNTHESIS_ENABLED"):
+        monkeypatch.setenv(key, "true")
+    e, ctx = event(), context()
+    e["source_ref"] = "ashbelos:owner-console"
+    e["facts"].update(review_scope="prospecting", owner_question="בדוק את שלושת צירי ההכנסה")
+    axes = ("private_homes", "residential_buildings", "referral_partners")
+    states = (["research_blocked"] * 3 if batch == "blocked" else
+              ["candidate_needs_verification", "no_qualified_evidence_in_batch",
+               "not_searched_in_this_batch" if batch == "unsearched" else "research_blocked"])
+    ctx["public_opportunity_research"] = {
+        "status": "blocked" if batch == "blocked" else "screened_read_only",
+        "reason": "public_research_already_attempted_current_scope" if batch == "blocked" else None,
+        "revenue_axis_coverage": {axis: {"status": status,
+                                        "candidate_count": 2 if status == "candidate_needs_verification" else 0,
+                                        **({"reason": "public_research_already_attempted_current_scope"}
+                                           if status == "research_blocked" else {})}
+                                  for axis, status in zip(axes, states)},
+        "candidates": [], "verified_new_leads": 0}
+    phases = []
+    def invoke(name, system, prompt, **kw):
+        payload = json.loads(prompt)
+        if name == "claude_sonnet":
+            phases.append("qa")
+            draft = payload["source"]["ceo_draft"]
+            assert hashlib.sha256(draft.encode()).hexdigest() == payload["source"]["ceo_draft_sha256"]
+            assert all(label in draft for label in ("בתים פרטיים:", "בנייני מגורים:", "שותפי הפניה:"))
+            assert draft.count("פעולה:") == 3
+            assert "12–30 דירות" in draft and "מוכנות הספקים" in draft
+            assert draft.count("שאלה פתוחה") == 2 and "מה חסר לאימות?" in draft
+            assert "פערים שסימנה מחלקת sales" in draft and "פערים שסימנה מחלקת marketing" in draft
+            assert "חסר מקור לצורך" in draft and "אין פנייה או שינוי CRM" in draft
+            if batch == "blocked":
+                assert draft.count("מחקר חסום או לא אומת") == 3
+                assert draft.count("כבר בוצע ניסיון באצווה זו") == 3
+                assert "לא נמצאה ראיה מתאימה" not in draft
+            else:
+                assert "2 מועמדים לבדיקה; אין צורך מאומת" in draft
+                assert "לא נמצאה ראיה מתאימה באצווה שהושלמה" in draft
+                assert ("לא נבדק באצווה זו" in draft) == (batch == "unsearched")
+            return json.dumps({"passed": True, "reason": "בדיקת ראיות",
+                               "ceo_passed": ceo_passed, "ceo_reason": "בדיקה עצמאית"})
+        data = {"assessment": "נדרש אימות", "next_action": "בדיקה פנימית",
+                "missing": ["חסר מקור"], "evidence_index": 1}
+        if kw.get("ceo_synthesis"):
+            phases.append("ceo")
+            assert "mandatory_coverage" in payload
+            assert set(payload["source"]["deliberation"]["questions"]) == {"sales", "marketing"}
+            data.update(owner_role="sales", followup="בדיקת הצורך")
+        elif kw.get("revision_review"):
+            phases.append("revision")
+            data.update(revision_reason="נדרש מקור", reply_status="unresolved", reply="חסר מקור לצורך")
+        else:
+            phases.append("initial")
+            data["peer_question"] = "מה חסר לאימות?"
+        return json.dumps(data)
+    monkeypatch.setattr(ai, "_invoke_model", invoke)
+    result = ai.run_for_owner_review(e, ctx, ["sales", "marketing"], "trace-prospecting")
+    assert phases == ["initial", "initial", "revision", "revision", "ceo", "qa"]
+    proposal = result["deliberation"]["ceo_synthesis"]
+    assert result["qa"]["ceo_draft_sha256"] == proposal["proposal_sha256"]
+    assert result["status"] == ("qa_verified_advice_only" if ceo_passed else "unverified")
+    assert result["external_execution"] is False
+
+
+def test_ceo_coverage_rejects_unlinked_question_instead_of_inventing_answer():
+    source = {"allowed_refs": ["fixture"], "public_research": {"status": "blocked"},
+              "deliberation": {"questions": {"sales": {"id": "original", "from": "marketing",
+                                                       "to": "sales", "text": "מה חסר?"}}}}
+    accepted = {"marketing": {}, "sales": {"peer_reply": {"question_id": "different",
+                      "status": "answered", "text": "הושלם"}}}
+    with pytest.raises(ValueError, match="invalid_ceo_coverage_source"):
+        ai._ceo_coverage(source, accepted)
+
+
 @pytest.mark.parametrize("failure", [None, "ceo_timeout", "qa_rejected", "reused_receipt", "disabled"])
 def test_project_six_specialists_revisions_ceo_qa_and_hold(monkeypatch, failure):
     """Real provider adapter with a local fake transport, no paid request."""
@@ -452,7 +535,11 @@ def test_project_six_specialists_revisions_ceo_qa_and_hold(monkeypatch, failure)
               "recorded_gaps": [{"part": str(i), "gap": "חסר מפרט שקול ותנאי תשלום",
                                  "action": "אימות הנדסי פנימי"} for i in range(13)],
               "supplier_price_verified": False, "full_cost_ils": None, "profit_ils": None,
-              "missing": ["מפרט שקול", "התקנה", "תנאי תשלום"]}
+              "quote_comparisons": [{"differences": [{"part": "1", "issues": ["גובה שונה", "זיגוג שונה"]}],
+                                     "missing_commercial_scope": ["מדידה", "הובלה ופריקה", "אחריות וזמינות",
+                                                                  "רזרבה ויתר עלויות"]}],
+              "missing": ["מפרט ומידות ייצור מאושרים", "הצעת ספק על מפרט שקול",
+                          "התקנה ומדידה, הובלה, יתר עלויות ורזרבה", "תנאי תשלום ומכירה מאומתים"]}
     ctx.update(project_spec_review=report, owner_model_deadline=time.monotonic() + 95)
     e["facts"]["project_spec_review_sha256"] = hashlib.sha256(
         json.dumps(report, ensure_ascii=False, sort_keys=True).encode()).hexdigest()
@@ -481,6 +568,8 @@ def test_project_six_specialists_revisions_ceo_qa_and_hold(monkeypatch, failure)
         if ceo:
             assert set(raw["revisions"]) == set(roles)
             assert set(schema["properties"]["owner_role"]["enum"]) == set(roles)
+            assert all(gap in raw["mandatory_coverage"] for gap in report["missing"])
+            assert len(source["deliberation"]["questions"]) == 6
             if failure == "ceo_timeout":
                 raise TimeoutError("owner_model_budget_exhausted")
             data = {"assessment": "נדרש מפרט שקול", "next_action": "אימות פנימי",
@@ -490,7 +579,16 @@ def test_project_six_specialists_revisions_ceo_qa_and_hold(monkeypatch, failure)
             assert len(raw["specialists"]) == 6
             assert source["ceo_draft"].startswith("החלטה: HOLD")
             assert set(source["deliberation"]["prior_task_ids"]) == set(roles)
-            data = {"passed": failure != "qa_rejected", "reason": "fixture",
+            draft = source["ceo_draft"]
+            assert all(gap in draft for gap in report["missing"])
+            assert all(gap in draft for gap in report["quote_comparisons"][0]["missing_commercial_scope"])
+            assert "גובה שונה" in draft and "זיגוג שונה" in draft
+            assert "סדר האימות הפנימי" in draft and "מכירות — החלטת מו״מ רק לאחר השלמת הנתונים" in draft
+            assert draft.count("שאלה פתוחה") == 6
+            assert "האם התכולה שקולה?" in draft and "חסר תשלום מאומת" in draft
+            assert hashlib.sha256(draft.encode()).hexdigest() == source["ceo_draft_sha256"]
+            # The independent QA may accept expert facts while rejecting CEO.
+            data = {"passed": True, "reason": "fixture",
                     "ceo_passed": failure != "qa_rejected", "ceo_reason": "fixture"}
         else:
             data = {"assessment": "חסר מפרט", "next_action": "בדיקה פנימית",
