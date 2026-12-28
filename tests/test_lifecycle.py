@@ -436,3 +436,92 @@ def test_lifecycle_manifest_requires_good_chain_and_exact_row():
     assert lifecycle_document_manifest(row,stamp(30),gate) is None
     gate=_canonical_evaluate(_attest_fixture(fixture()[1:]))
     assert lifecycle_document_manifest({**row,"_row":858},stamp(30),gate) is None
+
+
+def _review_folder_fixture():
+    from services.business_events.lifecycle import lifecycle_review_target,canonical_lifecycle
+    import hashlib
+    root="root-fixture-folder-0001"
+    spec="spec-fixture-folder-0001"
+    quotes="quote-fixture-folder-0001"
+    archive="archive-fixture-folder-0001"
+    def item(id,name,parent,mime="application/pdf",modified="2026-01-02T00:00:00Z"):
+        return {"id":id,"name":name,"parents":[parent],"version":"3",
+                "mimeType":mime,"modifiedTime":modified,"trashed":False}
+    files={root:[item(spec,"02 מפרטים ושרטוטים",root,"application/vnd.google-apps.folder"),
+                 item(quotes,"03 הצעות מחיר",root,"application/vnd.google-apps.folder"),
+                 item(archive,"תיקייה היסטורית",root,"application/vnd.google-apps.folder")],
+           spec:[item("spec-fixture-document-001","מפרט לאישור.pdf",spec)],
+           quotes:[item("quote-fixture-document-001","הצעת מחיר גרסה 1.pdf",quotes),
+                   item("quote-fixture-document-002","הצעת מחיר גרסה 2.pdf",quotes,modified="2026-01-03T00:00:00Z")]}
+    row=_canonical_fixture_row(**{"קישור לתיקיית לקוח":"https://drive.google.com/drive/folders/"+root,
+        "פעולה הבאה":"להמתין לסיום שלד", "תאריך פעולה":"31/01/2027"})
+    gate=canonical_lifecycle(row,"canonical-sheet-fixture-id","a"*64,stamp(30),snapshot_complete=True)
+    target=lifecycle_review_target(row,gate)
+    assert target["recorded_next_action"]=="להמתין לסיום שלד" and target["recorded_followup_date"]=="31/01/2027"
+    assert target["folder_id"]==root and target["next_gate"]=="spec_quote"
+    all_docs={j["id"]:j for k,v in files.items() for j in v if j["mimeType"]=="application/pdf"}
+    listed,read=[],[]
+    def listing(parent):
+        listed.append(parent)
+        return {"files":files[parent]}
+    def reader(id,folder,budget):
+        assert folder==root and budget<=4*1024*1024
+        read.append(id)
+        data=("source content "+id).encode()
+        return {"status":"read_ok","folder_verified":True,"version":"3","mime":all_docs[id]["mimeType"],
+                "bytes":len(data),"content":data,"sha256":hashlib.sha256(data).hexdigest()}
+    return row,gate,target,files,listing,reader,listed,read
+
+
+def test_pre_attestation_review_reads_actual_candidate_bytes_not_stage_or_money():
+    from services.business_events.lifecycle import inspect_lifecycle_candidates,owner_lifecycle_view
+    row,gate,target,files,listing,reader,listed,read=_review_folder_fixture()
+    out=inspect_lifecycle_candidates(target,listing,reader,
+            lambda content,mime:{"text_read":True,"text_chars":len(content),"text_partial":False})
+    assert out["status"]=="candidate_documents_read" and out["inventory_count"]==3
+    assert out["verified_count"]==3 and out["text_read_count"]==3
+    assert read==["spec-fixture-document-001","quote-fixture-document-002","quote-fixture-document-001"]
+    assert not any("archive" in x for x in listed)
+    assert all(x["ref"].startswith("drive:") and x["visual_qa_required"] for x in out["candidate_documents"])
+    assert out["source_write"] is False and out["financial_recognition"] is False and out["semantic_qa_verified"] is False
+    assert out["business_acceptance"] is False
+    ctx={"health":"read_ok","source_freshness":"verified_same_version","snapshot_sha256":"a"*64,
+         "lifecycle_by_lead":{LEAD:gate},"lifecycle_review_targets":{LEAD:target}}
+    view=owner_lifecycle_view(ctx,LEAD)
+    assert view["recorded_next_action"]=="להמתין לסיום שלד"
+    assert view["recorded_followup_date"]=="31/01/2027" and view["candidate_stage"] is None
+    assert view["next_gate"]=="spec_quote"
+
+
+def test_pre_attestation_review_rejects_cross_folder_and_changed_version_no_model():
+    from services.business_events.lifecycle import inspect_lifecycle_candidates,lifecycle_review_target
+    row,gate,target,files,listing,reader,listed,read=_review_folder_fixture()
+    bad={**target,"folder_id":"https://untrusted.example"}
+    assert inspect_lifecycle_candidates(bad,listing,reader,lambda *_:{})["status"]=="blocked" and not listed
+    assert lifecycle_review_target({**row,"_row":999},gate) is None
+    foreign=files[target["folder_id"]][0]
+    foreign["parents"]=["wrong-parent-fixture-001"]
+    out=inspect_lifecycle_candidates(target,listing,reader,lambda *_:{})
+    assert out["status"]=="blocked" and not read
+    foreign["parents"]=[target["folder_id"]]
+    def changed(id,folder,budget):
+        return {**reader(id,folder,budget),"version":"4"}
+    out=inspect_lifecycle_candidates(target,listing,changed,lambda *_:{"text_read":True})
+    assert out["status"]=="candidate_inventory_only" and out["verified_count"]==0
+    assert out["source_write"] is False
+
+
+def test_pre_attestation_document_read_and_partial_folder_coverage():
+    from services.business_events.lifecycle import inspect_lifecycle_candidates
+    from skills.document_intelligence import read_lifecycle_evidence_text
+    _,_,target,files,listing,reader,listed,read=_review_folder_fixture()
+    def partial(parent):
+        return {**listing(parent),"nextPageToken":"unread"}
+    out=inspect_lifecycle_candidates(target,partial,reader,read_lifecycle_evidence_text)
+    assert out["listing_partial"] is True and out["text_read_count"]==0 and out["verified_count"]==3
+    assert all(x["status"]=="bytes_read" for x in out["candidate_documents"])
+    txt=read_lifecycle_evidence_text("מסמך בדיקה".encode(),"application/vnd.google-apps.document")
+    assert txt=={"text_read":True,"text_chars":10,"text_partial":False}
+    assert read_lifecycle_evidence_text(b"not a file","application/pdf")["text_read"] is False
+    assert read_lifecycle_evidence_text(b"test","application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")["text_read"] is False

@@ -402,3 +402,49 @@ def review_owner_spec(content, extension):
                   "לא נוצר מחיר או עדכון לקוח. הקובץ עצמו לא נשמר.",
                   "מזהה מקור " + digest[:12]])
     return {"intent": "document_review", "message": "\n".join(lines), "evidence": evidence}
+
+
+
+def read_lifecycle_evidence_text(content, mime):
+    """Read a bounded textual sample of an existing client document.
+
+    Separate from approval/semantic QA. Never return extracted customer text
+    to broad portfolio context. Scanned pages and drawings require visual QA.
+    Reuses the same PDF reader as review_owner_spec; no OCR/model charge.
+    """
+    if not isinstance(content,bytes) or not 0<len(content)<=4*1024*1024:
+        return {"text_read":False,"text_partial":True}
+    limit=12000
+    try:
+        if mime=="application/pdf" and content.startswith(b"%PDF-"):
+            import pdfplumber
+            parts=[]
+            length=0
+            partial=False
+            with pdfplumber.open(io.BytesIO(content)) as doc:
+                pages=len(doc.pages)
+                if not 1<=pages<=50:
+                    return {"text_read":False,"text_partial":True}
+                partial=pages>8
+                for page in doc.pages[:8]:
+                    txt=page.extract_text() or ""
+                    if not txt.strip():
+                        partial=True
+                        continue
+                    if length+len(txt)>limit:
+                        txt=txt[:limit-length]
+                        partial=True
+                    parts.append(txt)
+                    length+=len(txt)
+                    if length>=limit:
+                        break
+                if length>=limit:
+                    partial=True
+            return {"text_read":bool("".join(parts).strip()),"text_chars":length,"text_partial":partial}
+        if mime in {"text/plain","application/vnd.google-apps.document"}:
+            text=content.decode("utf-8",errors="strict")
+            return {"text_read":bool(text[:limit].strip()),"text_chars":min(len(text),limit),"text_partial":len(text)>limit}
+        # Do not pretend a binary CAD, Excel, image or other format was read.
+        return {"text_read":False,"text_partial":True}
+    except Exception:
+        return {"text_read":False,"text_partial":True}

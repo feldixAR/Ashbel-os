@@ -984,3 +984,40 @@ def test_short_real_owner_questions_use_existing_lifecycle_gate_and_isolated_con
     context["source_freshness"]="not_verified"
     r=send(client,csrf,cid,"הוא שילם?")
     assert r.status_code==503
+
+
+def test_owner_pre_attestation_evidence_checks_existing_folder_and_recorded_followup(app,monkeypatch):
+    from services.business_events import lifecycle
+    from services.integrations import governing_spec
+    from services.business_events import openai_responses
+    from tests.test_lifecycle import _review_folder_fixture,LEAD
+    row,gate,target,files,listing,reader,listed,read=_review_folder_fixture()
+    context={"health":"read_ok","source_freshness":"verified_same_version","snapshot_sha256":"a"*64,
+             "actions":[],"decisions":[],"capacity_state":"confirmed",
+             "prospect_records":[{"id":LEAD,"name":row["שם הלקוח"]}],
+             "lifecycle_by_lead":{LEAD:gate},"lifecycle_review_targets":{LEAD:target}}
+    monkeypatch.setenv("ASHBEL_CRM_WRITEBACK_SOURCE","fixture")
+    monkeypatch.setattr(owner_chat.runtime,"enabled",lambda:True)
+    monkeypatch.setattr(owner_chat,"load_business_context",lambda:context)
+    monkeypatch.setattr(governing_spec,"load_governing_spec",lambda:{"health":"read_ok","revision":"fixture-v1","text":"מדיניות בדיקה בלבד"})
+    monkeypatch.setattr(lifecycle,"_with_lifecycle_drive",lambda ctx,operation:operation(
+        listing,lambda file_id,folder,budget,retain=False:reader(file_id,folder,budget)))
+    planner=Mock(side_effect=AssertionError("source-only questions must not call provider"))
+    monkeypatch.setattr(openai_responses,"invoke_owner",planner)
+    c=app.test_client();csrf=login(c);cid=new(c,csrf)
+    reply=send(c,csrf,cid,"מה חסר כדי לסגור אצל "+row["שם הלקוח"]+"?")
+    assert reply.status_code==200,reply.json
+    assert "להמתין לסיום שלד" in reply.json["data"]["message"]
+    assert "31/01/2027" in reply.json["data"]["message"]
+    assert not read
+    r=send(c,csrf,cid,"בדוק אסמכתאות")
+    assert r.status_code==200,r.json
+    data=r.json["data"];proof=data["evidence"]["lifecycle"]["document_check"]
+    assert proof["status"]=="candidate_documents_read" and proof["verified_count"]==3
+    assert "מפרט לאישור.pdf" in data["message"] and "הצעת מחיר גרסה 2.pdf" in data["message"]
+    assert "נדרש אימות תוכני עצמאי" in data["message"]
+    assert proof["text_read_count"]==0 and proof["source_write"] is False and proof["financial_recognition"] is False
+    assert data["evidence"]["lifecycle"]["candidate_stage"] is None
+    r=send(c,csrf,cid,"אפשר להתחיל ייצור?")
+    assert r.status_code==200 and "לא אומת אישור רכש" in r.json["data"]["message"]
+    planner.assert_not_called()

@@ -723,13 +723,26 @@ def _lifecycle_reply(context, lead=None, *, check_documents=False, focus=None):
             lines.append("מועמד לפי תיעוד QA: " + OWNER_STAGE_LABELS[result["candidate_stage"]] + " — טרם אומתו מסמכי המקור.")
         if result.get("gate_status") == "hold_attestation_invalid":
             lines.append("ראיית המעבר אינה תקינה; אין להתקדם על פיה.")
-        lines.append("הצעד הבא: " + result["next_action"])
+        lines.append("הצעד הבא לאימות: " + result["next_action"])
+        if result.get("recorded_next_action") and (focus is None or check_documents):
+            lines.append("פעולה מתועדת ב-CRM: " + result["recorded_next_action"] +
+                         (" | מעקב פנימי: " + result["recorded_followup_date"] if result.get("recorded_followup_date") else ""))
         lines.append("גבייה ורווח בפועל לא אומתו; אין אישור להתחייב או לשחרר ייצור.")
         if check_documents:
             proof=check_owner_lifecycle_documents(context,lead["id"])
             result["document_check"]=proof
             if proof["status"]=="source_bytes_matched":
                 lines.append(f"טביעות המקור של {proof['verified_count']} מסמכים בשלב האחרון תואמות; עדיין נדרשת בדיקת תוכן עצמאית, לא הכרה כספית.")
+            elif proof["status"] in {"candidate_documents_read","candidate_inventory_only"}:
+                lines.append(f"בתיק הקיים אותרו {proof['inventory_count']} קבצים רלוונטיים לבדיקה לפי מיקום; "
+                             f"נקראו {proof['verified_count']} קבצים, מהם {proof['text_read_count']} עם טקסט קריא.")
+                for doc in proof.get("candidate_documents",[]):
+                    state_label={"text_read":"טקסט נקרא (נדרשת בקרה)","bytes_read":"קובץ נקרא, תוכן לא פוענח",
+                                 "not_read":"לא אומת"}[doc["status"]]
+                    lines.append("• " + doc["name"] + " — " + state_label)
+                if proof.get("listing_partial") or proof.get("sampled"):
+                    lines.append("בדיקה מדגמית/חלקית; אין להסיק שאין מסמכים נוספים.")
+                lines.append("הקבצים מועמדים לבדיקה בלבד. נדרש אימות תוכני עצמאי של גרסאות, אישורים וראיות לפני תיעוד שלב ב-CRM.")
             else:
                 lines.append("אסמכתאות המקור לא אומתו: " + str(proof.get("reason") or "חסר מקור") + ".")
     else:

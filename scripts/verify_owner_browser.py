@@ -282,17 +282,34 @@ with sync_playwright() as p:
     # Short, real-world owner questions through the actual source-only
     # lifecycle adapter and durable web conversation; no provider calls or
     # synthetic customer row inserted into any live source.
-    from services.business_events.lifecycle import canonical_lifecycle
+    from services.business_events import lifecycle as lifecycle_service
+    from services.business_events.lifecycle import canonical_lifecycle,lifecycle_review_target
     original_context = owner_chat.load_business_context
     lifecycle_row={"_row":42,"מזהה ליד":"SYNTHETIC-CASE","שם הלקוח":"משפחת בדיקה",
                    "סטטוס":"מעקב","סיכום ומעקב":"אישור קבלת ההצעה.",
                    "מצב הצעת מחיר":"אישור קבלת ההצעה.","סכום הצעה":"64000",
-                   "קישור לתיקיית לקוח":"","הערות / מעקב מקור":""}
+                   "קישור לתיקיית לקוח":"https://drive.google.com/drive/folders/fixture-client-folder-001",
+                   "הערות / מעקב מקור":"","פעולה הבאה":"להמתין לסיום שלד","תאריך פעולה":"31/01/2027"}
     lifecycle=canonical_lifecycle(lifecycle_row,"fixture-canonical-sheet-id","a"*64,
                                   "2026-12-27T12:00:00+00:00",snapshot_complete=True)
     owner_chat.load_business_context=lambda:{**original_context(),"snapshot_sha256":"a"*64,
         "prospect_records":[{"id":"SYNTHETIC-CASE","name":"משפחת בדיקה"}],
-        "lifecycle_by_lead":{"SYNTHETIC-CASE":lifecycle}}
+        "lifecycle_by_lead":{"SYNTHETIC-CASE":lifecycle},
+        "lifecycle_review_targets":{"SYNTHETIC-CASE":lifecycle_review_target(lifecycle_row,lifecycle)}}
+    fixture_folder="fixture-client-folder-001"
+    fixture_doc="fixture-client-document-001"
+    fixture_text="הצעת בדיקה בלבד; לא חתימה".encode()
+    def fixture_drive(context,operation):
+        def listing(parent):
+            assert parent==fixture_folder
+            return {"files":[{"id":fixture_doc,"name":"הצעת מחיר לבדיקת מקור.txt",
+                "mimeType":"text/plain","parents":[fixture_folder],"version":"1","trashed":False}]}
+        def read(file_id,folder,budget,retain=False):
+            assert file_id==fixture_doc and folder==fixture_folder and retain
+            return {"status":"read_ok","folder_verified":True,"version":"1","mime":"text/plain",
+                "bytes":len(fixture_text),"sha256":hashlib.sha256(fixture_text).hexdigest(),"content":fixture_text}
+        return operation(listing,read)
+    lifecycle_service._with_lifecycle_drive=fixture_drive
     prior_calls=owner_chat._review.call_count
     page.set_viewport_size({"width":393,"height":740})
     page.locator("#chatReset").click()
@@ -301,7 +318,7 @@ with sync_playwright() as p:
     page.wait_for_function("""()=>!document.querySelector('#chatSend').disabled &&
                !document.querySelector('#chatThread .business-chat-message.owner')""")
     page.get_by_text("מה תרצה לקדם היום?",exact=True).wait_for()
-    questions=("מה חסר כדי לסגור אצל משפחת בדיקה?", "הוא שילם?", "נחתם?", "אפשר להתחיל ייצור?", "כמה נכנס?")
+    questions=("מה חסר כדי לסגור אצל משפחת בדיקה?", "הוא שילם?", "נחתם?", "אפשר להתחיל ייצור?", "כמה נכנס?", "בדוק אסמכתאות")
     for index,question in enumerate(questions,1):
         page.locator("#chatInput").fill(question)
         with page.expect_response(lambda response: "/api/owner/conversations/" in response.url
@@ -318,6 +335,12 @@ with sync_playwright() as p:
         assert "גבייה ורווח בפועל לא אומתו" in page.locator("#chatThread .business-chat-message").last.inner_text()
         assert "הצעד הבא" in page.locator("#chatThread .business-chat-message").last.inner_text()
         assert "64000" not in page.locator("#chatThread .business-chat-message").last.inner_text()
+        if index==1:
+            assert "להמתין לסיום שלד" in receipt["message"] and "31/01/2027" in receipt["message"]
+        if question=="בדוק אסמכתאות":
+            proof=receipt["evidence"]["lifecycle"]["document_check"]
+            assert proof["text_read_count"]==1 and proof["source_write"] is False
+            assert "הצעת מחיר לבדיקת מקור.txt" in page.locator("#chatThread .business-chat-message").last.inner_text()
     assert owner_chat._review.call_count==prior_calls
     page.reload()
     page.get_by_text("גבייה ורווח בפועל לא אומתו",exact=False).last.wait_for()
