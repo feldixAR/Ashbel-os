@@ -109,6 +109,24 @@ def _spoken_item(message, items, active):
     return None
 
 
+def _read_alias_matches(message, leads):
+    """Read-only shorthand: explicit name token in a question, unique CRM identity required.
+    Never use this for owner-reported facts or stage writes."""
+    names = re.findall(r"(?:^|[?!.]\s*)מה (?:עם|לגבי|מצב) ([א-ת]{3,24})(?=[?!. ,]|$)", message)
+    if not names:
+        return []
+    return [row for row in leads if row.get("id") and row.get("name")
+            and any(name in _topic_words(row["name"]).split() for name in names)]
+
+
+def _read_lead_matches(message, leads):
+    text = " ".join(message.split())
+    exact = [r for r in leads if r.get("id") and r.get("name") and (
+        re.search(r"(?<![A-Za-z0-9_-])" + re.escape(r["id"]) + r"(?![A-Za-z0-9_-])", text)
+        or re.search(r"(?<!\w)(?:ו?[לכבמ]|ו)?" + re.escape(" ".join(r["name"].split())) + r"(?!\w)", text))]
+    return exact or _read_alias_matches(text, leads)
+
+
 def _lead_for_owner_fact(message, state, context):
     """Require one exact live lead identity, never fuzzy-match unrelated people."""
     leads = context.get("prospect_records") or []
@@ -303,9 +321,7 @@ def _model_answer(message, state, context, candidates, item, *, tool_results=Non
                              [state["subject"]] if state.get("subject") else []),
                          "matching_live_leads": [
                              {"id": row["id"], "name": row["name"]}
-                             for row in context.get("prospect_records", [])
-                             if ((row.get("id") and row["id"] in message)
-                                 or (row.get("name") and row["name"] in message))
+                             for row in _read_lead_matches(message, context.get("prospect_records", []))
                          ][:3],
                          "crm": evidence, "as_of": context.get("as_of_date_il"),
                          "links": sorted(links)[:15]}, ensure_ascii=False)
@@ -669,7 +685,7 @@ def _source_project_audit(message):
                      "procurement_routes": report.get("procurement_routes", {})}, detail)
 
 
-def _lifecycle_target(context, state, message, selected=None, item=None, *, use_context=False):
+def _lifecycle_target(context, state, message, selected=None, item=None, *, use_context=False, allow_read_alias=False):
     """Exact existing CRM identity; never let an ambiguous fresh name inherit a prior lead."""
     from services.business_events.lifecycle import lifecycle_for_item
     leads = [r for r in context.get("prospect_records", []) if r.get("id") and r.get("name")]
@@ -677,6 +693,8 @@ def _lifecycle_target(context, state, message, selected=None, item=None, *, use_
     explicit = [r for r in leads if
                 (re.search(r"(?<![A-Za-z0-9_-])" + re.escape(r["id"]) + r"(?![A-Za-z0-9_-])", text)
                  or re.search(r"(?<!\w)(?:ו?[לכבמ]|ו)?" + re.escape(" ".join(r["name"].split())) + r"(?!\w)", text))]
+    if allow_read_alias and not explicit:
+        explicit = _read_alias_matches(text, leads)
     if len({r["id"] for r in explicit}) > 1:
         return None, "ambiguous"
     chosen = [r for r in leads if selected and selected in (r["id"], r["name"])]
@@ -685,6 +703,11 @@ def _lifecycle_target(context, state, message, selected=None, item=None, *, use_
         if len(exact_items) == 1:
             gate = lifecycle_for_item(context, exact_items[0])
             chosen = [r for r in leads if r["id"] == gate.get("lead_id")]
+    if selected and not chosen and allow_read_alias and len(explicit) == 1:
+        # Only permit a selected shorthand actually present in the current
+        # question and the unique matched CRM name; no guessing or writes.
+        if selected in _topic_words(explicit[0]["name"]).split() and selected in _topic_words(text).split():
+            chosen = explicit
     if selected and len(chosen) != 1:
         return None, "unverified"
     if explicit and chosen and explicit[0]["id"] != chosen[0]["id"]:
@@ -793,7 +816,7 @@ def _source_lifecycle_reply(message, state, context):
         return None
     # Only explicit short queries. Statements such as "הוא שילם" or
     # "נחתם" without a question mark are not interpreted as a query.
-    lead, error = _lifecycle_target(context, state, message, use_context=True)
+    lead, error = _lifecycle_target(context, state, message, use_context=True, allow_read_alias=True)
     if lead:
         for value in (lead["name"], lead["id"]):
             query = query.replace(_topic_words(value), "").strip()
@@ -1096,7 +1119,7 @@ def _execute_plan(plan, source, context, items, item, state, message, *, source_
     route = plan["intent"]
     if route in {"lifecycle", "lifecycle_evidence"}:
         lead, error = _lifecycle_target(context, state, message, selected=plan.get("subject"),
-                                        item=item, use_context=bool(plan.get("subject")))
+                                        item=item, use_context=bool(plan.get("subject")), allow_read_alias=True)
         if error:
             return _error("לא זוהתה עסקה ייחודית. ציין לקוח אחד או מזהה ליד.", 422)
         return _lifecycle_reply(context, lead, check_documents=route=="lifecycle_evidence")
@@ -1417,6 +1440,14 @@ def _web_evidence(response, status, source, context):
                "ceo_draft_reason": ai_qa.get("ceo_reason"),
                "source_and_role_assurance": assurance, "coverage": coverage,
                "specialists": []}
+        public_research = out.get("public_opportunity_research")
+        if public_research is not None:
+            run["public_opportunity_research"] = {
+                "status": public_research.get("status"), "reason": public_research.get("reason"),
+                "research": public_research.get("research"),
+                "screened_candidates": len(public_research.get("candidates", [])),
+                "verified_new_leads": public_research.get("verified_new_leads", 0),
+            }
         if full:
             verified = actual_roles if assurance and ai_qa.get("passed") is True else []
             policy_blocked = {"marketing": "marketing_paused"} if context.get("marketing_paused") else {}

@@ -204,6 +204,10 @@ def test_owner_council_two_pass_offline_provider_and_persisted_receipts(monkeypa
                 assert set(source["deliberation"]["prior_task_ids"]) == set(roles)
                 q = source["deliberation"]["questions"].get(role)
                 assert (q is None) == (failure == "no_questions")
+                assert source["your_question"] == q
+                assert schema["properties"]["reply_status"]["enum"] == (["not_needed"] if q is None else ["answered", "unresolved"])
+                if q is None:
+                    assert schema["properties"]["reply"]["enum"] == [""]
             else:
                 assert "deliberation" not in source
             data = {"assessment": "initial", "next_action": "revise" if revision else "check",

@@ -203,3 +203,14 @@ def test_partial_or_cross_paired_model_extraction_cannot_return_total(variant):
     assert result["reason"] == "owner_opening_coverage_unverified"
     assert result["amount_ils"] is None and "reference_manufacturing_ils_ex_vat" not in result
 
+
+
+def test_explicit_hebrew_word_quantity_preserves_exact_source_total():
+    text = ("תמחור להשוואה: 7000 מונובלוק בידודית 1500×1200 מ״מ כמות 1, "
+            "ושני חלונות 4500 קיפ בידודית חלבית 600×800")
+    openings = [{"package": "7000 מונובלוק בידודית", "width_mm": 1500, "height_mm": 1200, "quantity": 1},
+                {"package": "4500 קיפ בידודית חלבית", "width_mm": 600, "height_mm": 800, "quantity": 2}]
+    result = pricing_reference.evaluate_openings(text, openings, rows=SOURCE)
+    assert result["status"] == "reference_only"
+    assert result["reference_manufacturing_ils_ex_vat"] == 4883
+    assert pricing_reference.evaluate_openings(text, [openings[0], {**openings[1], "quantity": 1}], rows=SOURCE)["status"] == "blocked"

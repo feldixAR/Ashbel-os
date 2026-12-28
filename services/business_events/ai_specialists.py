@@ -90,7 +90,7 @@ def enabled():
     return os.getenv("ASHBEL_AI_SPECIALISTS_ENABLED", "false").lower() == "true"
 
 
-def _invoke_model(name, system, prompt, max_tokens=360, timeout=7, *, structured=False, draft_review=False, revision_review=False, question_review=False, ceo_synthesis=False):
+def _invoke_model(name, system, prompt, max_tokens=360, timeout=7, *, structured=False, draft_review=False, revision_review=False, question_review=False, ceo_synthesis=False, revision_has_question=None):
     provider = os.getenv("ASHBEL_SPECIALIST_PROVIDER", "anthropic").strip().lower()
     if provider not in {"anthropic", "openai"}:
         raise ValueError("unsupported_specialist_provider")
@@ -113,8 +113,8 @@ def _invoke_model(name, system, prompt, max_tokens=360, timeout=7, *, structured
                     **OWNER_SPECIALIST_SCHEMA,
                     "properties": {**OWNER_SPECIALIST_SCHEMA["properties"],
                                    "revision_reason": {"type": "string"},
-                                   "reply_status": {"type": "string", "enum": ["answered", "unresolved", "not_needed"]},
-                                   "reply": {"type": "string"}},
+                                   "reply_status": {"type": "string", "enum": (["answered", "unresolved"] if revision_has_question is True else ["not_needed"] if revision_has_question is False else ["answered", "unresolved", "not_needed"])},
+                                   "reply": ({"type": "string", "enum": [""]} if revision_has_question is False else {"type": "string"})},
                     "required": [*OWNER_SPECIALIST_SCHEMA["required"], "revision_reason", "reply_status", "reply"],
                 }
             elif question_review and name != "claude_sonnet":
@@ -228,6 +228,7 @@ def _payload(event, context):
                 "ref": ref,
             })
     rules = context.get("governing_spec") or {}
+    research = context.get("public_opportunity_research")
     return {
         "source_ref": event.get("source_ref"),
         "source_fingerprint": context.get("snapshot_sha256"),
@@ -239,6 +240,10 @@ def _payload(event, context):
         "scope": (event.get("facts") or {}).get("review_scope"),
         "owner_question": str((event.get("facts") or {}).get("owner_question") or "")[:1800 if event.get("source_ref") == "ashbelos:owner-console" else 650],
         "items": evidence, "allowed_refs": refs,
+        **({"public_research": {"status": research.get("status"), "reason": research.get("reason"),
+             "candidates": [{k: row.get(k) for k in ("project_name", "city", "project_stage", "source_url", "category", "evidence_status", "next_action")} for row in research.get("candidates", [])[:3]],
+             "verification_limit": "Provider consultation only; not verified lead, RFQ, permission or completed action."}}
+           if research is not None else {}),
     }
 
 
@@ -320,14 +325,19 @@ def _traced(role, event, context, trace_id, source):
                   "Output only JSON. In Hebrew use at most 55 characters each for "
                   "assessment and next_action, at most one missing item under 30 "
                   "characters (or []). No URLs or completed-action claims. " + currency_rule)
+        if source.get("public_research") is not None:
+            system += (" Public research is separate from CRM evidence: consider status and screened candidates, "
+                       "never claim an independently verified lead or open RFQ; if research is blocked, say so. "
+                       "Do not copy URLs into advice.")
         if exchange:
             system += (" Second pass: compare all independent recommendations, resolve disagreements "
                        "or state remaining uncertainty. Peer opinions are not source evidence. "
                        "Return revision_reason (short Hebrew explanation). Keep advice if justified. "
-                       "Answer the question addressed to your own role, if any: reply_status answered "
-                       "only with source evidence, unresolved if missing evidence; reply explains why. "
-                       "If no question use not_needed and empty reply. Use the chosen evidence index "
-                       "for both advice and answer; no guesses.")
+                       "Answer only your own incoming question in your_question. For a question, "
+                       "reply_status answered only with source evidence, unresolved if missing evidence; "
+                       "reply must be nonempty and at most 120 characters. If your_question is null, "
+                       "return not_needed and exactly empty reply. revision_reason at most 120 characters. "
+                       "Use the chosen evidence index for both advice and answer; no guesses.")
         elif peer:
             system += (" Return peer_question: one material question for the designated peer, "
                        "or an empty string if no question is necessary. Do not infer the peer's answer.")
@@ -337,12 +347,17 @@ def _traced(role, event, context, trace_id, source):
             kwargs.update(timeout=bounded_timeout(
                 OWNER_SPECIALIST_TIMEOUT, context.get("owner_model_deadline"), reserve=OWNER_QA_TIMEOUT),
                           max_tokens=OWNER_SPECIALIST_TOKENS, structured=True)
+        model_source = source
         if exchange:
+            question = exchange["questions"].get(role)
             kwargs["revision_review"] = True
+            if web:
+                kwargs["revision_has_question"] = question is not None
+            model_source = {**source, "your_question": question}
         elif peer:
             kwargs["question_review"] = True
         answer = _invoke_model("claude_haiku", system,
-                               json.dumps(source, ensure_ascii=False), **kwargs)
+                               json.dumps(model_source, ensure_ascii=False), **kwargs)
         output.update(_provider_trace(answer, "claude_haiku"))
         output = {**_validated(answer, role, source["allowed_refs"], indexed=indexed,
                                 currency_evidence=currency_evidence),
@@ -468,6 +483,10 @@ def _independent_qa(source, answers, *, timeout=6, structured=False):
     instruction = ("You are independent QA. Reject unsupported specialist evidence, "
                    "money, outward action and missing source. Reply strict JSON with "
                    "passed (boolean) and reason (one short Hebrew phrase, up to 45 characters). Read-only.")
+    if source.get("public_research") is not None:
+        instruction += (" Public research results are consultation receipts only. Assess whether the advice correctly "
+                        "distinguishes screened candidates from independently verified leads, without inventing contacts, "
+                        "RFQs, or actions. A blocker must not be presented as success.")
     if source.get("deliberation"):
         instruction += (" Compare initial and revised recommendations and explanations. Reject missing "
                         "or unsupported revisions, unresolved material conflicts, or peer opinions "

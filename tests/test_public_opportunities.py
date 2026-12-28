@@ -6,7 +6,7 @@ from unittest.mock import patch, MagicMock
 from types import SimpleNamespace as NS
 
 from engines.lead_acquisition_engine import review_public_opportunities
-from services.business_events.openai_responses import research_public_opportunities
+from services.business_events.openai_responses import research_public_opportunities, ProviderResponseError
 from routing.provider_access import ProviderAccessBlocked
 
 
@@ -127,6 +127,7 @@ class PublicOpportunityTest(unittest.TestCase):
             research = research_public_opportunities(AREA, TODAY, client_factory=factory)
         kwargs = create.call_args.kwargs
         self.assertEqual(kwargs["max_tool_calls"], 2)
+        self.assertEqual(kwargs["tool_choice"], "required")
         self.assertFalse(kwargs["store"])
         self.assertEqual(kwargs["tools"], [{"type": "web_search", "filters": {"allowed_domains": ["example.test"]}}])
         r = review_public_opportunities(context(), research["signals"], AREA, today=TODAY,
@@ -156,6 +157,32 @@ class PublicOpportunityTest(unittest.TestCase):
         self.assertFalse(result["crm_written"])
         self.assertFalse(result["sent_outreach"])
         self.assertEqual(result["research"]["provider_trace"]["provider_response_id"], "fixture")
+
+    def test_provider_annotations_require_completed_search_and_allowed_source(self):
+        factory = MagicMock()
+        create = factory.return_value.__enter__.return_value.responses.create
+        receipt = NS(type="web_search_call", status="completed", action=NS(sources=[]))
+        annotation = NS(type="url_citation", url=SIGNAL["source_url"])
+        message = NS(type="message", content=[NS(annotations=[annotation])])
+        response = NS(status="completed", id="fixture_response", model="fixture_model", usage=NS(),
+                      output_text=json.dumps({"signals": [SIGNAL]}), output=[receipt, message])
+        create.return_value = response
+        opts = {"ASHBEL_AI_SPECIALISTS_ENABLED": "true", "ASHBEL_SPECIALIST_PROVIDER": "openai",
+                "ASHBEL_OPENAI_SPECIALIST_MODEL": "fixture_model", "OPENAI_API_KEY": "fixture_only",
+                "ASHBEL_OPPORTUNITY_ALLOWED_DOMAINS": "example.test"}
+        with patch.dict("os.environ", opts, clear=False):
+            research = research_public_opportunities(AREA, TODAY, client_factory=factory)
+            self.assertEqual(research["consulted_urls"], {SIGNAL["source_url"]})
+            response.output = [message]
+            with self.assertRaises(ProviderResponseError) as blocked:
+                research_public_opportunities(AREA, TODAY, client_factory=factory)
+            self.assertEqual(blocked.exception.reason, "openai_research_tool_missing_or_excess")
+            self.assertEqual(blocked.exception.trace["provider_response_id"], response.id)
+            response.output = [receipt, message]
+            annotation.url = "https://outside.test/project"
+            with self.assertRaises(ProviderResponseError) as blocked:
+                research_public_opportunities(AREA, TODAY, client_factory=factory)
+            self.assertEqual(blocked.exception.reason, "openai_research_no_allowed_source")
 
     def test_authenticated_route_source_evidence_no_paid_transport(self):
         try:

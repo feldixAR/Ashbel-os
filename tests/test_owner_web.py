@@ -1057,3 +1057,16 @@ def test_stage_record_request_cannot_use_readonly_question_or_unverified_source(
     assert reply.status_code==422,reply.json
     writer.assert_called_once()
     planner.assert_not_called()
+
+
+def test_short_read_alias_unique_and_never_used_for_write():
+    ctx = {"prospect_records": [
+        {"id": "fixture-a", "name": "שם משפחת איתן\nא. קשר: מיכל"},
+        {"id": "fixture-b", "name": "שם משפחת אחרת"}]}
+    query = "מה עם איתן? מה החסם הבא לסגירה?"
+    lead, error = owner_chat._lifecycle_target(ctx, {}, query, selected="איתן", allow_read_alias=True)
+    assert lead["id"] == "fixture-a" and error is None
+    assert owner_chat._read_lead_matches(query, ctx["prospect_records"]) == [lead]
+    assert owner_chat._lifecycle_target(ctx, {}, query, selected="איתן")[0] is None
+    ctx["prospect_records"].append({"id": "fixture-c", "name": "איתן נוסף"})
+    assert owner_chat._lifecycle_target(ctx, {}, query, selected="איתן", allow_read_alias=True) == (None, "ambiguous")

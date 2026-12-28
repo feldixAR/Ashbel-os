@@ -427,6 +427,48 @@ def process_event(event_id, context=None, clock=None):
                 else:
                     decision["review_message"] += "\nבקרת יעד חסומה: מקור או גרסת אפיון לא אומתו."
         auditor = _run_role('auditor', event, context, trace_id, {'departments': departments, 'ceo_decision': decision, 'trace_id': trace_id})
+        # Opt-in public discovery reuses the existing scheduled event and
+        # owner prospecting path. Source-screened candidates are NOT verified
+        # leads; persist the exact read-only result alongside the same event.
+        public_research = None
+        facts = event.get("facts") or {}
+        scheduled_discovery = (event["source"] == "scheduled_management"
+                               and not facts.get("project_request_id")
+                               and context.get("as_of_date_il") == event["source_event_id"].removeprefix("daily-plan:"))
+        owner_discovery = (event.get("source_ref") == "ashbelos:owner-console"
+                           and event_scope == "prospecting" and not facts.get("owner_defer_models"))
+        if (auditor.get("passed") and (scheduled_discovery or owner_discovery)
+                and os.getenv("ASHBEL_OPENAI_PILOT_RESEARCH_ENABLED", "").lower() == "true"):
+            try:
+                from services.business_events.openai_responses import screen_live_opportunities
+                from routing.model_router import bounded_timeout
+                from zoneinfo import ZoneInfo
+                if scheduled_discovery and clock.astimezone(ZoneInfo("Asia/Jerusalem")).weekday() in (4, 5):
+                    public_research = {"status": "not_applicable", "reason": "non_workday"}
+                else:
+                    configured = [a.strip() for a in os.getenv("ASHBEL_OPPORTUNITY_AREAS", "").split(",") if a.strip()]
+                    areas = facts.get("areas") or configured
+                    # Public search receives only configured public city names,
+                    # never arbitrary owner text or private CRM information.
+                    areas = [a for a in areas if a in configured]
+                    if not areas:
+                        public_research = {"status": "blocked", "reason": "public_research_areas_not_configured"}
+                    else:
+                        public_research = screen_live_opportunities(
+                            context, areas, timeout=bounded_timeout(45, context.get("owner_model_deadline"), reserve=38))
+            except Exception as exc:
+                public_research = {"status": "blocked", "reason": type(exc).__name__}
+            if decision.get("review_message"):
+                if public_research["status"] == "screened_read_only":
+                    candidates = public_research["candidates"]
+                    decision["review_message"] += (
+                        "\n\nמחקר ציבורי: " + str(len(candidates)) + " הזדמנויות פוטנציאליות (טרם אומתו כלידים)."
+                        + "".join("\n- " + row["project_name"] + " · " + row["city"] + " · "
+                                  + row["project_stage"] + " · " + row["source_url"]
+                                  + "\n  " + row["next_action"] for row in candidates)
+                        + "\nלא נפתחה פנייה ולא נשמר ליד לא מאומת.")
+                elif public_research["status"] == "blocked":
+                    decision["review_message"] += "\nמחקר ציבורי לא הושלם: " + public_research["reason"]
         # Genuine specialists are supplementary and can never override native
         # permission/cost QA or mutate the source of truth. Each completed
         # provider invocation (including separate QA) has a durable task trace.
@@ -434,7 +476,8 @@ def process_event(event_id, context=None, clock=None):
         if auditor.get('passed'):
             try:
                 from services.business_events.ai_specialists import run_for_owner_review
-                ai_specialists = run_for_owner_review(event, context, selected_roles, trace_id)
+                ai_context = {**context, "public_opportunity_research": public_research} if public_research is not None else context
+                ai_specialists = run_for_owner_review(event, ai_context, selected_roles, trace_id)
             except Exception as exc:
                 ai_specialists = {'status': 'unverified', 'error_code': type(exc).__name__,
                                   'specialists': {}, 'external_execution': False}
@@ -476,48 +519,6 @@ def process_event(event_id, context=None, clock=None):
                     + " | ".join(advice)[:320])
         if event["facts"].get("project_request_id") and decision.get("management_reconciliation"):
             decision["management_reconciliation"]["ai_specialists_status"] = ai_specialists.get("status")
-        # Opt-in public discovery reuses the existing scheduled event and
-        # owner prospecting path. Source-screened candidates are NOT verified
-        # leads; persist the exact read-only result alongside the same event.
-        public_research = None
-        facts = event.get("facts") or {}
-        scheduled_discovery = (event["source"] == "scheduled_management"
-                               and not facts.get("project_request_id")
-                               and context.get("as_of_date_il") == event["source_event_id"].removeprefix("daily-plan:"))
-        owner_discovery = (event.get("source_ref") == "ashbelos:owner-console"
-                           and event_scope == "prospecting" and not facts.get("owner_defer_models"))
-        if (auditor.get("passed") and (scheduled_discovery or owner_discovery)
-                and os.getenv("ASHBEL_OPENAI_PILOT_RESEARCH_ENABLED", "").lower() == "true"):
-            try:
-                from services.business_events.openai_responses import screen_live_opportunities
-                from routing.model_router import bounded_timeout
-                from zoneinfo import ZoneInfo
-                if scheduled_discovery and clock.astimezone(ZoneInfo("Asia/Jerusalem")).weekday() in (4, 5):
-                    public_research = {"status": "not_applicable", "reason": "non_workday"}
-                else:
-                    configured = [a.strip() for a in os.getenv("ASHBEL_OPPORTUNITY_AREAS", "").split(",") if a.strip()]
-                    areas = facts.get("areas") or configured
-                    # Public search receives only configured public city names,
-                    # never arbitrary owner text or private CRM information.
-                    areas = [a for a in areas if a in configured]
-                    if not areas:
-                        public_research = {"status": "blocked", "reason": "public_research_areas_not_configured"}
-                    else:
-                        public_research = screen_live_opportunities(
-                            context, areas, timeout=bounded_timeout(45, context.get("owner_model_deadline"), reserve=10))
-            except Exception as exc:
-                public_research = {"status": "blocked", "reason": type(exc).__name__}
-            if decision.get("review_message"):
-                if public_research["status"] == "screened_read_only":
-                    candidates = public_research["candidates"]
-                    decision["review_message"] += (
-                        "\n\nמחקר ציבורי: " + str(len(candidates)) + " הזדמנויות פוטנציאליות (טרם אומתו כלידים)."
-                        + "".join("\n- " + row["project_name"] + " · " + row["city"] + " · "
-                                  + row["project_stage"] + " · " + row["source_url"]
-                                  + "\n  " + row["next_action"] for row in candidates)
-                        + "\nלא נפתחה פנייה ולא נשמר ליד לא מאומת.")
-                elif public_research["status"] == "blocked":
-                    decision["review_message"] += "\nמחקר ציבורי לא הושלם: " + public_research["reason"]
         from services.integrations.crm_writeback import write_review_note
         writeback = (write_review_note(event, context, decision) if auditor['passed']
                      else {'status': 'not_attempted', 'reason': 'audit_rejected'})

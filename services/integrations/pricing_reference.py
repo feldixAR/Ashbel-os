@@ -205,8 +205,10 @@ _PACKAGE = re.compile(r"(?<!\w)(?:" + "|".join(
 ) + r")(?!\w)")
 _QUANTITY = re.compile(r"(?<!\d)(\d+)\s*(?:יחידות|חלונות|פתחים)(?!\w)|"
                        r"כמות\s*[:=]?\s*(\d+)(?!\d)")
+_WORD_COUNTS = {"שני": 2, "שתי": 2, "שלושה": 3, "שלוש": 3, "ארבעה": 4, "ארבע": 4}
+_WORD_QUANTITY = re.compile(r"(?<!\w)ו?(" + "|".join(_WORD_COUNTS) + r")\s+(?:חלונות|פתחים|יחידות)(?!\w)")
 _QTY_SUFFIX = re.compile(r"^\s*(?:×|x|X|\*)\s*(\d+)(?!\d|[.,]\d)")
-_CLAUSE_SPLIT = re.compile(r"[;\n]+|\.(?!\d)|\s+(?:וגם|ועוד)\s+|,\s*(?=(?:(?:סדרה|חלון|פתח|דלת)\s+)?(?:7000|4500)\s)")
+_CLAUSE_SPLIT = re.compile(r"[;\n]+|\.(?!\d)|\s+(?:וגם|ועוד)\s+|,\s*(?=(?:(?:סדרה|חלון|פתח|דלת)\s+|ו?(?:שני|שתי|שלושה|שלוש|ארבעה|ארבע)\s+(?:חלונות|פתחים|יחידות)\s+)?(?:7000|4500)\s)")
 
 
 def _owner_opening_evidence(message):
@@ -241,6 +243,7 @@ def _owner_opening_evidence(message):
                      r"כמות\s*[:=]?\s*(?:[-+]|\d+[.,]\d)", clause):
             return None
         explicit = [int(m.group(1) or m.group(2)) for m in _QUANTITY.finditer(clause)]
+        explicit.extend(_WORD_COUNTS[m.group(1)] for m in _WORD_QUANTITY.finditer(clause))
         multiplied = _QTY_SUFFIX.match(suffix)
         if multiplied:
             explicit.append(int(multiplied.group(1)))
@@ -248,7 +251,7 @@ def _owner_opening_evidence(message):
             return None
         if len(explicit) > 1 or any(not 1 <= q <= 30 for q in explicit):
             return None
-        if re.search(r"(?<!\w)(?:שני|שתי|שלושה|שלוש|ארבעה|ארבע|כמה|מספר)\s+(?:חלונות|פתחים|יחידות)", clause):
+        if re.search(r"(?<!\w)(?:כמה|מספר|כמות לא ידועה)\s+(?:חלונות|פתחים|יחידות)", clause):
             return None
         records.append((package, width, height, explicit[0] if explicit else 1))
     return Counter(records) if records else None
