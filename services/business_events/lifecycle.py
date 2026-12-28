@@ -900,3 +900,159 @@ def check_owner_lifecycle_documents(context,lead_id):
         return {"status":"blocked","reason":"google_credentials_missing" if str(exc)=="google_credentials_missing"
                 else "document_read_unavailable","verified_count":0,"financial_recognition":False,
                 "business_acceptance":False,"source_write":False,"external_execution":False}
+
+
+# Internal durable QA-to-CRM boundary. No model-provided "approved" boolean,
+# arbitrary user marker, or generic advisory QA receipt can advance a stage.
+def lifecycle_review_task_id(lead_id, stage, base_evidence_hash):
+    import uuid
+    return str(uuid.uuid5(uuid.NAMESPACE_URL,
+               "ashbel:lifecycle-stage-qa:"+lead_id+":"+stage+":"+base_evidence_hash))
+
+
+def lifecycle_proof(lead_id,row,stage,occurred_at,evidence):
+    """Stable identity for the exact proposed transition, before independent QA."""
+    core={"lead_id":lead_id,"row":row,"stage":stage,"occurred_at":occurred_at,"evidence":evidence}
+    return {**core,"event_id":"ASIF-LIFECYCLE-"+_hash(core)[:48]}
+
+
+def validate_stage_review_tasks(qa,specialist,gate,context,now):
+    """Validate ONLY independently persisted, stage-specific existing TaskModel records.
+
+    Both calls must be OpenAI, separate provider response IDs and task IDs,
+    exact source/policy/lead/stage/proof digest. The review still needs the
+    independently re-read source/QA artifact bytes before the writer may run.
+    Generic advisory QA and forged owner strings cannot satisfy this contract.
+    """
+    def blocked(reason):
+        return {"status":"blocked","reason":reason}
+    if not isinstance(qa,dict) or not isinstance(specialist,dict):
+        return blocked("independent_stage_qa_task_missing")
+    lead,stage,base=gate.get("lead_id"),gate.get("next_gate"),gate.get("evidence_hash")
+    if (stage not in STAGES[1:] or not LEAD_ID.fullmatch(str(lead or "")) or not HEX.fullmatch(str(base or ""))
+            or context.get("source_freshness")!="verified_same_version"
+            or (context.get("governing_spec") or {}).get("health")!="read_ok"):
+        return blocked("stage_source_or_policy_unverified")
+    expected=lifecycle_review_task_id(lead,stage,base)
+    common={"source_ref":"ashbelos:owner-console","source_fingerprint":context.get("snapshot_sha256"),
+            "spec_revision":(context.get("governing_spec") or {}).get("revision"),"lead_id":lead,"stage":stage,
+            "lifecycle_base_evidence_hash":base}
+    qi,qo=qa.get("input_data") or {},qa.get("output_data") or {}
+    si,so=specialist.get("input_data") or {},specialist.get("output_data") or {}
+    if (not common["spec_revision"] or not HEX.fullmatch(str(common["source_fingerprint"] or ""))
+            or not all(isinstance(x,dict) for x in (qi,qo,si,so))
+            or not all(qi.get(k)==v and si.get(k)==v for k,v in common.items())
+            or qa.get("id")!=expected or qa.get("type")!="business_event_ai_qa" or qa.get("action")!="auditor"
+            or qa.get("agent_id")!="asif_llm_qa" or qa.get("status")!="done"
+            or specialist.get("type")!="business_event_ai_specialist" or specialist.get("status")!="done"
+            or specialist.get("agent_id") not in {"asif_llm_"+r for r in ("sales","engineering","procurement","pricing","operations","finance")}
+            or specialist.get("agent_id")==qa.get("agent_id") or not specialist.get("id")
+            or specialist.get("id")==expected or not qa.get("trace_id") or qa.get("trace_id")!=specialist.get("trace_id")
+            or qo.get("specialist_task_id")!=specialist.get("id") or qo.get("task_id")!=expected
+            or so.get("task_id")!=specialist.get("id") or qo.get("provider")!="openai" or so.get("provider")!="openai"
+            or not qo.get("model") or qo.get("model")!=qa.get("model_used")
+            or not so.get("model") or so.get("model")!=specialist.get("model_used")
+            or not qo.get("provider_response_id") or not so.get("provider_response_id")
+            or qo["provider_response_id"]==so["provider_response_id"]
+            or qo.get("status")!="provider_checked" or qo.get("passed") is not True
+            or so.get("status")!="completed_stage_proposal_only"):
+        return blocked("independent_stage_qa_trace_mismatch")
+    proof=so.get("lifecycle_proof")
+    if not isinstance(proof,dict) or set(proof)!={"lead_id","row","stage","occurred_at","evidence","event_id"}:
+        return blocked("stage_proof_missing")
+    try:
+        digest=_hash(proof)
+        if (proof!=lifecycle_proof(lead,gate["row"],stage,proof["occurred_at"],proof["evidence"])
+                or qi.get("record_sha256")!=digest or qo.get("record_sha256")!=digest
+                or so.get("record_sha256")!=digest or not _doc_ref(qo.get("review_ref"))
+                or not qo["review_ref"].startswith("drive:")
+                or qo["review_ref"] in list(_source_refs(proof["evidence"]))):
+            return blocked("stage_proof_or_review_digest_mismatch")
+        occurred,reviewed=_stamp(proof["occurred_at"]),_stamp(qo.get("reviewed_at"))
+        qa_done,spec_done=_stamp(qa.get("completed_at")),_stamp(specialist.get("completed_at"))
+        if (occurred is None or reviewed is None or qa_done is None or spec_done is None
+                or not occurred<=spec_done<=reviewed<=qa_done<=now):
+            return blocked("stage_review_chronology_unverified")
+    except (KeyError,TypeError,ValueError):
+        return blocked("stage_proof_invalid")
+    record={**proof,"qa":{"role":"independent_chatgpt_qa","outcome":"pass","review_ref":qo["review_ref"],
+                           "reviewed_at":qo["reviewed_at"],"record_sha256":digest}}
+    artifact={"role":"independent_chatgpt_qa","outcome":"pass","lead_id":lead,"stage":stage,
+              "record_sha256":digest,"reviewed_at":qo["reviewed_at"],"qa_task_id":expected,
+              "qa_provider_response_id":qo["provider_response_id"],"specialist_task_id":specialist["id"],
+              "specialist_provider_response_id":so["provider_response_id"]}
+    refs=list(_source_refs(proof["evidence"]))
+    if not refs or len(set(refs))>15 or any(not _doc_ref(ref) for ref in refs):
+        return blocked("stage_document_refs_invalid")
+    return {"status":"stage_qa_trace_verified","record":record,"artifact":artifact,
+            "refs":sorted(set([*refs,qo["review_ref"]])),"base_evidence_hash":base}
+
+
+def verify_stage_review_sources(review,target,read_document):
+    """Independently bind persisted review to exact readable source and QA artifact.
+
+    The trusted completed model QA record is necessary; a JSON file alone is
+    never sufficient. All source bytes must still match their recorded hashes.
+    """
+    if (review.get("status")!="stage_qa_trace_verified" or not _DRIVE_ID.fullmatch(str(target.get("folder_id") or ""))
+            or review["record"]["lead_id"]!=target.get("lead_id")
+            or review["record"]["stage"]!=target.get("next_gate")
+            or review["base_evidence_hash"]!=target.get("evidence_hash")):
+        return {"status":"blocked","reason":"stage_review_or_folder_unverified"}
+    manifest={"lead_id":target["lead_id"],"stage":review["record"]["stage"],"evidence_hash":target["evidence_hash"],
+              "folder_id":target["folder_id"],"refs":review["refs"]}
+    qa_file,qa_sha=review["record"]["qa"]["review_ref"].removeprefix("drive:").split("@",1)
+    artifact_seen=False
+    def source_read(file_id,folder):
+        nonlocal artifact_seen
+        retain=file_id==qa_file
+        data=read_document(file_id,folder,64*1024 if retain else 4*1024*1024,retain=retain)
+        if retain:
+            content=data.get("content")
+            if not isinstance(content,bytes) or len(content)>64*1024 or hashlib.sha256(content).hexdigest()!=qa_sha:
+                return {"status":"blocked"}
+            try:
+                artifact=json.loads(content.decode("utf-8"),object_pairs_hook=_unique_json_fields)
+            except (ValueError,UnicodeError):
+                return {"status":"blocked"}
+            if artifact!=review["artifact"]:
+                return {"status":"blocked"}
+            artifact_seen=True
+        return data
+    check=verify_lifecycle_document_manifest(manifest,source_read)
+    if check.get("status")!="source_bytes_matched" or not artifact_seen:
+        return {"status":"blocked","reason":check.get("reason") or "qa_artifact_unverified"}
+    return {**review,"status":"stage_review_sources_verified","verified_count":check["verified_count"]}
+
+
+def prepare_lifecycle_append(row,verified,spreadsheet_id,fingerprint,at):
+    """Pure next-gate check and exact append to existing Z; no mutation."""
+    if verified.get("status")!="stage_review_sources_verified":
+        return {"status":"blocked","reason":"independent_stage_review_unverified"}
+    record=verified.get("record") or {}
+    current=canonical_lifecycle(row,spreadsheet_id,fingerprint,at,snapshot_complete=True)
+    previous=row.get("הערות / מעקב מקור")
+    if not isinstance(previous,str) or previous.lstrip().startswith("=") or not current.get("lead_id"):
+        return {"status":"blocked","reason":"canonical_note_or_row_unverified"}
+    try:
+        records=_parse_attestations(previous,current["lead_id"],current["row"],_stamp(at))
+    except (ValueError,TypeError):
+        return {"status":"blocked","reason":"existing_lifecycle_chain_invalid"}
+    matches=[r for r in records if r["event_id"]==record.get("event_id")]
+    if matches:
+        if len(matches)==1 and matches[0]==record and current.get("status") in ("hold_attested_gate","qa_attested_chain_complete"):
+            return {"status":"ready","before":previous,"after":previous,"replayed":True,"gate":current}
+        return {"status":"blocked","reason":"stage_event_conflict"}
+    if (current.get("evidence_hash")!=verified.get("base_evidence_hash") or current.get("next_gate")!=record.get("stage")
+            or current.get("lead_id")!=record.get("lead_id") or current.get("row")!=record.get("row")):
+        return {"status":"blocked","reason":"stage_or_source_changed"}
+    line=MARKER+json.dumps(record,ensure_ascii=False,separators=(",",":"),sort_keys=True,allow_nan=False)
+    after=previous+("\n" if previous and not previous.endswith("\n") else "")+line
+    if len(after)>36000:
+        return {"status":"blocked","reason":"canonical_note_limit"}
+    changed={**row,"הערות / מעקב מקור":after}
+    gate=canonical_lifecycle(changed,spreadsheet_id,fingerprint,at,snapshot_complete=True)
+    if (gate.get("status") not in ("hold_attested_gate","qa_attested_chain_complete")
+            or gate.get("attested_candidate_stage")!=record.get("stage")):
+        return {"status":"blocked","reason":"stage_chain_or_evidence_invalid"}
+    return {"status":"ready","before":previous,"after":after,"replayed":False,"gate":gate}

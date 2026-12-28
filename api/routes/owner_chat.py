@@ -756,6 +756,35 @@ def _lifecycle_reply(context, lead=None, *, check_documents=False, focus=None):
                      "lifecycle": result}, "\n".join(lines), lead["name"] if lead else None)
 
 
+def _record_lifecycle_reply(message, state, context, source_ref):
+    """An explicitly requested internal attestation, never inferred from a question."""
+    if source_ref != "ashbelos:owner-console" or "?" in message or "？" in message:
+        return None
+    query = " ".join(message.strip().rstrip(".!").split())
+    match = re.fullmatch(r"(?:תעד|עדכן) (?:את )?ה?שלב המאומת(?: ב[-־]?CRM)?(?: (?:של|אצל) (.+))?", query, re.I)
+    if not match:
+        return None
+    selected = match.group(1)
+    lead, error = _lifecycle_target(context, state, query, selected=selected, use_context=not selected)
+    if not lead or error:
+        return _error("לא זוהתה עסקה ייחודית לתיעוד. אין שינוי ב-CRM.", 422)
+    from services.integrations.lead_writeback import write_owner_verified_lifecycle_stage
+    receipt = write_owner_verified_lifecycle_stage(lead, context, source_ref=source_ref)
+    if receipt.get("status") != "verified":
+        return _error("לא התקבל אישור כתיבה מאומת לשלב: "+str(receipt.get("reason") or "unverified")+
+                      ". אין להניח שהשלב התקדם; נדרשת קריאה ואימות של ראיות המקור.", 409)
+    from services.business_events.lifecycle import OWNER_STAGE_LABELS
+    fresh = _refresh_owner_context(context)
+    confirmed = bool(fresh and fresh.get("source_freshness")=="verified_same_version"
+                     and (fresh.get("lifecycle_by_lead") or {}).get(lead["id"],{}).get("attested_candidate_stage")==receipt["stage"])
+    receipt["complete_snapshot_readback"] = confirmed
+    return _receipt({"intent":"owner_lifecycle_attestation", "lifecycle":receipt},
+                    ("התיעוד הקיים אומת ללא כתיבה חוזרת" if receipt.get("replayed") else "תיעוד השלב נכתב ונקרא בחזרה")+
+                    ": "+OWNER_STAGE_LABELS[receipt["stage"]]+" ("+receipt["cell"]+"). "+
+                    ("צילום המצב הרענן תואם." if confirmed else "צילום מצב מלא לאחר הכתיבה טרם אומת.")+
+                    " אין בכך אישור ייצור, תשלום או הכרה ברווח.", lead["name"])
+
+
 def _source_lifecycle_reply(message, state, context):
     """Fast source tool for unambiguous short factual questions; all other
     wording still goes through the free-form planner, not a command grammar."""
@@ -905,6 +934,9 @@ def _respond_context(message, state, source, context, source_ref):
             if not data:
                 return _error("סקירת ההנהלה טרם אומתה.", 503)
             return _receipt(data, data["message"])
+        recorded = _record_lifecycle_reply(message, state, context, source_ref)
+        if recorded is not None:
+            return recorded
         lifecycle = _source_lifecycle_reply(message, state, context)
         if lifecycle is not None:
             return lifecycle

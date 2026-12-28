@@ -317,3 +317,230 @@ def reconcile_owner_lead_calendar(lead, context, *, source_ref, allow_write=Fals
             return {**receipt, "crm_written": True, "crm_cell": f"'לידים'!AQ{row_num}:AR{row_num}"}
     except Exception:
         return _blocked("crm_calendar_source_or_readback_unverified")
+
+
+
+def _lifecycle_row(values,row_num):
+    if not isinstance(values,list) or len(values)!=44:
+        raise ValueError("canonical_row_width_unverified")
+    return {"_row":row_num,"שם הלקוח":values[7],"מזהה ליד":values[12],"סטטוס":values[1],
+            "סיכום ומעקב":values[11],"מצב הצעת מחיר":values[22],"סכום הצעה":values[23],
+            "קישור לתיקיית לקוח":values[24],"הערות / מעקב מקור":values[25]}
+
+
+def _write_lifecycle_once(read_row,replace_note,identity,verified,workbook,fingerprint,at):
+    """One exact Z-cell write, full-row readback, exact replay/lost response recovery.
+
+    read_row returns the existing formatted and formula rows as padded 44-cell
+    arrays. The injected adapter must re-check both immediately before write.
+    No retry after uncertain outcome; re-read source, never append blindly.
+    """
+    from services.business_events.lifecycle import prepare_lifecycle_append
+    row_num,lead_id,name=identity
+    def read():
+        values,formulas=read_row()
+        if (not isinstance(values,list) or not isinstance(formulas,list) or len(values)!=44 or len(formulas)!=44
+                or values[12]!=lead_id or formulas[12]!=lead_id or str(values[7]).splitlines()[0]!=name
+                or values[25]!=formulas[25] or not isinstance(values[25],str)):
+            raise ValueError("canonical_row_identity_or_literal_changed")
+        return values,formulas
+    try:
+        before,before_raw=read()
+        plan=prepare_lifecycle_append(_lifecycle_row(before,row_num),verified,workbook,fingerprint,at)
+        if plan.get("status")!="ready":
+            return plan
+        after=plan["after"]
+        # Verified prior stage identities are required to avoid promoting a
+        # merely structural historical marker into authority for a new stage.
+        from services.business_events.lifecycle import _parse_attestations,_stamp
+        prior=_parse_attestations(before[25],lead_id,row_num,_stamp(at))
+        expected_prior={r["event_id"] for r in prior if r["event_id"]!=verified["record"]["event_id"]}
+        if set(verified.get("verified_prior_event_ids") or [])!=expected_prior:
+            return _blocked("prior_stage_qa_chain_not_verified")
+        wrote=False
+        if not plan["replayed"]:
+            fresh,fresh_raw=read()
+            if (fresh,fresh_raw)!=(before,before_raw):
+                return _blocked("canonical_row_changed_before_write")
+            try:
+                wrote=replace_note(before[25],after,(before,before_raw)) is True
+            except Exception:
+                wrote=False
+        actual,actual_raw=read()
+        expected=before[:25]+[after]+before[26:]
+        expected_raw=before_raw[:25]+[after]+before_raw[26:]
+        if actual!=expected or actual_raw!=expected_raw:
+            return _blocked("lifecycle_write_outcome_unverified")
+        final=prepare_lifecycle_append(_lifecycle_row(actual,row_num),verified,workbook,fingerprint,at)
+        if final.get("status")!="ready" or not final.get("replayed"):
+            return _blocked("lifecycle_gate_readback_unverified")
+        return {"status":"verified","lead_id":lead_id,"row":row_num,"cell":f"'לידים'!Z{row_num}",
+                "event_id":verified["record"]["event_id"],"stage":verified["record"]["stage"],
+                "record_sha256":verified["record"]["qa"]["record_sha256"],
+                "replayed":plan["replayed"],"write_response_verified":wrote,
+                "crm_written":not plan["replayed"],"source_readback_verified":True,
+                "financial_recognition":False,"external_execution":False}
+    except Exception:
+        return _blocked("lifecycle_source_or_readback_unverified")
+
+
+def _stage_task_snapshot(task):
+    if task is None:
+        return None
+    return {key:getattr(task,key,None) for key in ("id","type","action","status","agent_id","trace_id",
+            "input_data","output_data","model_used","completed_at")}
+
+
+def write_owner_verified_lifecycle_stage(lead,context,*,source_ref):
+    """Existing owner-console + existing QA tasks + existing Sheets write gate.
+
+    No task is created or trusted here. A completed specialist proposal and a
+    DISTINCT independent OpenAI reviewer must have produced stage-specific
+    receipts and a matching QA artifact inside the canonical client folder.
+    If those prerequisites don't exist (current plan access pending), no write.
+    """
+    from services.business_events import lifecycle as lc
+    identity=_identity(lead)
+    policy=context.get("governing_spec") or {}
+    if (source_ref!="ashbelos:owner-console" or os.getenv("ASHBEL_CRM_WRITEBACK_ENABLED","").lower()!="true"
+            or context.get("health")!="read_ok" or context.get("source_freshness")!="verified_same_version"
+            or policy.get("health")!="read_ok" or not policy.get("revision") or not identity
+            or lead not in (context.get("prospect_records") or [])
+            or sum(r.get("id")==identity[1] for r in context.get("prospect_records",[]))!=1):
+        return _blocked("owner_or_source_not_authorized")
+    row_num,lead_id,name=identity
+    gate=(context.get("lifecycle_by_lead") or {}).get(lead_id) or {}
+    target=(context.get("lifecycle_review_targets") or {}).get(lead_id) or {}
+    stage,base=gate.get("next_gate"),gate.get("evidence_hash")
+    if (gate.get("row")!=row_num or stage not in lc.STAGES[1:] or not lc.HEX.fullmatch(str(base or ""))
+            or target.get("lead_id")!=lead_id or target.get("evidence_hash")!=base
+            or not target.get("folder_id")):
+        return _blocked("verified_next_stage_or_client_folder_missing")
+    raw=os.getenv("ASHBEL_CRM_WRITEBACK_SERVICE_ACCOUNT_JSON","")
+    workbook=os.getenv("ASHBEL_SOURCE_SPREADSHEET_ID","")
+    if not raw or workbook!=context.get("spreadsheet_id") or not re.fullmatch(r"[A-Za-z0-9_-]{20,150}",workbook):
+        return _blocked("writer_not_connected")
+    now=dt.datetime.now(dt.timezone.utc)
+    fingerprint=context.get("snapshot_sha256")
+    if not lc.HEX.fullmatch(str(fingerprint or "")):
+        return _blocked("source_fingerprint_unverified")
+    try:
+        from services.storage.db import get_session,engine
+        from services.storage.models.task import TaskModel
+        from sqlalchemy import text
+        qa_id=lc.lifecycle_review_task_id(lead_id,stage,base)
+        with get_session() as session:
+            qa=_stage_task_snapshot(session.get(TaskModel,qa_id))
+            specialist_id=(qa.get("output_data") or {}).get("specialist_task_id") if qa else None
+            specialist=_stage_task_snapshot(session.get(TaskModel,specialist_id)) if specialist_id else None
+        reviewed=lc.validate_stage_review_tasks(qa,specialist,gate,context,now)
+        if reviewed.get("status")!="stage_qa_trace_verified":
+            return reviewed
+        # Real Drive source and exact QA artifact reread, no model invocation.
+        if engine.url.get_backend_name()!="postgresql":
+            return _blocked("durable_production_serialization_unavailable")
+        from google.oauth2.service_account import Credentials
+        from google.auth.transport.requests import AuthorizedSession
+        info=json.loads(raw)
+        if info.get("type")!="service_account" or info.get("token_uri")!="https://oauth2.googleapis.com/token":
+            return _blocked("writer_credentials_untrusted")
+        creds=Credentials.from_service_account_info(info,scopes=[SCOPE])
+        url="https://sheets.googleapis.com/v4/spreadsheets/"+workbook
+        with engine.begin() as connection:
+            if not connection.execute(text("SELECT pg_try_advisory_xact_lock(41926357)")).scalar():
+                return _blocked("crm_write_busy_retry_readback")
+            with AuthorizedSession(creds,max_refresh_attempts=0,refresh_timeout=6) as session:
+                def get(path,params):
+                    response=session.get(url+path,params=params,timeout=(4,8),allow_redirects=False)
+                    response.raise_for_status()
+                    return response.json()
+                targets=[s["properties"]["sheetId"] for s in get("",{"fields":"sheets.properties(sheetId,title)"}).get("sheets",[])
+                         if s.get("properties",{}).get("title")=="לידים"]
+                if len(targets)!=1 or type(targets[0]) is not int:
+                    return _blocked("lead_sheet_not_unique")
+                sheet_id=targets[0]
+                def values(rng,mode):
+                    rows=get("/values/"+quote(rng,safe=""),{"valueRenderOption":mode}).get("values") or []
+                    if len(rows)!=1 or len(rows[0])>44:
+                        raise ValueError("row_read_unverified")
+                    return rows[0]+[""]*(44-len(rows[0]))
+                header=values("'לידים'!A1:AR1","FORMULA")
+                if any(header[i]!=label for i,label in ((1,"סטטוס"),(7,"שם הלקוח"),(11,"סיכום ומעקב"),(12,"מזהה ליד"),
+                       (22,"מצב הצעת מחיר"),(23,"סכום הצעה"),(24,"קישור לתיקיית לקוח"),(25,"הערות / מעקב מקור"))):
+                    return _blocked("canonical_lifecycle_schema_unverified")
+                rng=f"'לידים'!A{row_num}:AR{row_num}"
+                def read_row():
+                    return values(rng,"FORMATTED_VALUE"),values(rng,"FORMULA")
+                before,before_raw=read_row()
+                live_row=_lifecycle_row(before,row_num)
+                live_gate=lc.canonical_lifecycle(live_row,workbook,fingerprint,now.isoformat(),snapshot_complete=True)
+                if (before[12]!=lead_id or before_raw[12]!=lead_id or str(before[7]).splitlines()[0]!=name
+                        or before[25]!=before_raw[25] or live_gate.get("evidence_hash")!=base
+                        or live_gate.get("next_gate")!=stage or lc._canonical_folder_id(live_row)!=target["folder_id"]):
+                    return _blocked("canonical_row_or_folder_changed")
+                prior=lc._parse_attestations(before[25],lead_id,row_num,now)
+                def source_review(_,read):
+                    proof=lc.verify_stage_review_sources(reviewed,target,read)
+                    if proof.get("status")!="stage_review_sources_verified":
+                        return proof
+                    prior_ids=[]
+                    # Current transition evidence is fully checked. For the
+                    # historical chain verify every prior QA artifact and the
+                    # persisted independent QA task it points to, rather than
+                    # treating the presence of a JSON line as authorization.
+                    for record in prior:
+                        if record.get("event_id")==proof["record"]["event_id"]:
+                            continue
+                        ref=record["qa"]["review_ref"]
+                        if not ref.startswith("drive:"):
+                            return _blocked("prior_qa_artifact_not_accessible")
+                        file_id,digest=ref[6:].split("@",1)
+                        doc=read(file_id,target["folder_id"],64*1024,retain=True)
+                        content=doc.get("content")
+                        if (doc.get("status")!="read_ok" or doc.get("folder_verified") is not True
+                                or not doc.get("version") or not isinstance(content,bytes) or doc.get("bytes")!=len(content)
+                                or hashlib.sha256(content).hexdigest()!=digest):
+                            return _blocked("prior_qa_artifact_unverified")
+                        artifact=json.loads(content.decode("utf-8"),object_pairs_hook=lc._unique_json_fields)
+                        if not isinstance(artifact,dict) or artifact.get("record_sha256")!=record["qa"]["record_sha256"]:
+                            return _blocked("prior_qa_artifact_mismatch")
+                        with get_session() as db_session:
+                            old=_stage_task_snapshot(db_session.get(TaskModel,artifact.get("qa_task_id")))
+                            old_specialist=_stage_task_snapshot(db_session.get(TaskModel,artifact.get("specialist_task_id")))
+                        old_in=(old or {}).get("input_data") or {}
+                        old_gate={"lead_id":lead_id,"row":row_num,"next_gate":record["stage"],
+                                  "evidence_hash":old_in.get("lifecycle_base_evidence_hash")}
+                        old_context={"source_freshness":"verified_same_version","snapshot_sha256":old_in.get("source_fingerprint"),
+                                     "governing_spec":{"health":"read_ok","revision":old_in.get("spec_revision")}}
+                        previous=lc.validate_stage_review_tasks(old,old_specialist,old_gate,old_context,now)
+                        if (previous.get("status")!="stage_qa_trace_verified" or previous.get("record")!=record
+                                or previous.get("artifact")!=artifact):
+                            return _blocked("prior_independent_qa_trace_unverified")
+                        prior_ids.append(record["event_id"])
+                    return {**proof,"verified_prior_event_ids":prior_ids}
+                proof=lc._with_lifecycle_drive(context,source_review)
+                if proof.get("status")!="stage_review_sources_verified":
+                    return proof
+                if read_row()!=(before,before_raw):
+                    return _blocked("canonical_row_changed_during_review")
+                def replace_note(old,new,expected):
+                    if read_row()!=expected:
+                        return False
+                    def update(request):
+                        response=session.post(url+":batchUpdate",json={"requests":[request]},timeout=(4,8),allow_redirects=False)
+                        response.raise_for_status()
+                        return response.json()
+                    if old:
+                        def replace(request):
+                            replies=update({"findReplace":request}).get("replies") or [{}]
+                            return replies[0].get("findReplace",{}).get("occurrencesChanged",0)
+                        return _replace_cell(replace,sheet_id,row_num,25,old,new)
+                    # Existing calendar/intake pattern for an empty cell under
+                    # the shared application lock and exact before/readback.
+                    update({"updateCells":{"range":{"sheetId":sheet_id,"startRowIndex":row_num-1,"endRowIndex":row_num,
+                            "startColumnIndex":25,"endColumnIndex":26},"rows":[{"values":[{"userEnteredValue":{"stringValue":new}}]}],
+                            "fields":"userEnteredValue"}})
+                    return True
+                return _write_lifecycle_once(read_row,replace_note,identity,proof,workbook,fingerprint,now.isoformat())
+    except Exception:
+        return _blocked("lifecycle_qa_source_or_writeback_unverified")

@@ -525,3 +525,108 @@ def test_pre_attestation_document_read_and_partial_folder_coverage():
     assert txt=={"text_read":True,"text_chars":10,"text_partial":False}
     assert read_lifecycle_evidence_text(b"not a file","application/pdf")["text_read"] is False
     assert read_lifecycle_evidence_text(b"test","application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")["text_read"] is False
+
+
+def _stage_review_fixture(note="הערה מקורית"):
+    """Distinct specialist/QA receipts and exact source bytes, isolated only."""
+    import hashlib,json
+    from services.business_events import lifecycle as lc
+    row=_canonical_fixture_row(note, **{"קישור לתיקיית לקוח":
+                                "https://drive.google.com/drive/folders/canonical-customer-folder-12345"})
+    gate=lc.canonical_lifecycle(row,"canonical-sheet-fixture-id","a"*64,stamp(30),snapshot_complete=True)
+    target=lc.lifecycle_review_target(row,gate)
+    evidence=copy.deepcopy(fixture()[1]["evidence"])
+    docs={}
+    for k in ("approved_spec_ref","quote_ref","quote_qa_ref"):
+        b=evidence[k].encode()
+        evidence[k]=_canonical_doc(evidence[k])
+        docs[evidence[k][6:].split("@")[0]]=b
+    proof=lc.lifecycle_proof(LEAD,857,"spec_quote",stamp(1),evidence)
+    digest=lc._hash(proof)
+    qid=lc.lifecycle_review_task_id(LEAD,"spec_quote",gate["evidence_hash"])
+    sid="11111111-1111-4111-8111-111111111111"
+    context={"source_freshness":"verified_same_version","snapshot_sha256":"a"*64,
+             "governing_spec":{"health":"read_ok","revision":"test-v1"}}
+    common={"source_ref":"ashbelos:owner-console","source_fingerprint":"a"*64,"spec_revision":"test-v1",
+            "lead_id":LEAD,"stage":"spec_quote","lifecycle_base_evidence_hash":gate["evidence_hash"]}
+    artifact={"role":"independent_chatgpt_qa","outcome":"pass","lead_id":LEAD,"stage":"spec_quote",
+              "record_sha256":digest,"reviewed_at":stamp(9),"qa_task_id":qid,"qa_provider_response_id":"resp_test_qa",
+              "specialist_task_id":sid,"specialist_provider_response_id":"resp_test_specialist"}
+    content=json.dumps(artifact,sort_keys=True,ensure_ascii=False).encode()
+    sha=hashlib.sha256(content).hexdigest()
+    qref="drive:"+sha[:20]+"@"+sha
+    docs[sha[:20]]=content
+    specialist={"id":sid,"type":"business_event_ai_specialist","action":"engineering","agent_id":"asif_llm_engineering",
+                "status":"done","trace_id":"test-trace","model_used":"fixture-openai","completed_at":stamp(8),
+                "input_data":{**common},"output_data":{"task_id":sid,"status":"completed_stage_proposal_only",
+                "provider":"openai","model":"fixture-openai","provider_response_id":"resp_test_specialist",
+                "record_sha256":digest,"lifecycle_proof":proof}}
+    qa={"id":qid,"type":"business_event_ai_qa","action":"auditor","agent_id":"asif_llm_qa",
+        "status":"done","trace_id":"test-trace","model_used":"fixture-openai","completed_at":stamp(10),
+        "input_data":{**common,"record_sha256":digest},"output_data":{"task_id":qid,"status":"provider_checked",
+        "provider":"openai","model":"fixture-openai","provider_response_id":"resp_test_qa","passed":True,
+        "specialist_task_id":sid,"record_sha256":digest,"review_ref":qref,"reviewed_at":stamp(9)}}
+    def read(file_id,folder,budget,retain=False):
+        assert folder==target["folder_id"]
+        b=docs[file_id]
+        assert len(b)<=budget
+        return {"status":"read_ok","folder_verified":True,"version":"1","bytes":len(b),
+                "sha256":hashlib.sha256(b).hexdigest(),**({"content":b} if retain else {})}
+    return row,gate,target,context,qa,specialist,docs,read
+
+
+def test_stage_qa_requires_separate_persisted_exact_transition_and_documents():
+    from services.business_events import lifecycle as lc
+    row,gate,target,context,qa,specialist,docs,read=_stage_review_fixture()
+    validate=lambda q,s,c=context:lc.validate_stage_review_tasks(q,s,gate,c,lc._stamp(stamp(30)))
+    assert validate(None,specialist)["status"]=="blocked"
+    for key,value in (("status","failed"),("agent_id","asif_llm_engineering"),("id","generic-task")):
+        assert validate({**qa,key:value},specialist)["status"]=="blocked"
+    for key,value in (("provider","other"),("record_sha256","f"*64),("passed",False),
+                      ("provider_response_id","resp_test_specialist"),("reviewed_at",stamp(7))):
+        assert validate({**qa,"output_data":{**qa["output_data"],key:value}},specialist)["status"]=="blocked"
+    assert validate(qa,specialist,{**context,"snapshot_sha256":"c"*64})["status"]=="blocked"
+    review=validate(qa,specialist)
+    assert review["status"]=="stage_qa_trace_verified"
+    checked=lc.verify_stage_review_sources(review,target,read)
+    assert checked["status"]=="stage_review_sources_verified" and checked["verified_count"]==4
+    assert lc.verify_stage_review_sources(review,{**target,"lead_id":"OTHER"},read)["status"]=="blocked"
+    qfile=qa["output_data"]["review_ref"][6:].split("@")[0]
+    docs[qfile]=b'{"outcome":"pass"}'
+    assert lc.verify_stage_review_sources(review,target,read)["status"]=="blocked"
+
+
+def test_stage_writer_preserves_entire_row_and_recovers_uncertain_response_without_duplicates():
+    from services.business_events import lifecycle as lc
+    from services.integrations.lead_writeback import _write_lifecycle_once
+    row,gate,target,context,qa,specialist,docs,reader=_stage_review_fixture()
+    review=lc.validate_stage_review_tasks(qa,specialist,gate,context,lc._stamp(stamp(30)))
+    verified=lc.verify_stage_review_sources(review,target,reader)
+    assert verified["status"]=="stage_review_sources_verified"
+    values=[""]*44
+    for i,key in ((1,"סטטוס"),(7,"שם הלקוח"),(11,"סיכום ומעקב"),(12,"מזהה ליד"),
+                  (22,"מצב הצעת מחיר"),(23,"סכום הצעה"),(24,"קישור לתיקיית לקוח"),(25,"הערות / מעקב מקור")):
+        values[i]=row[key]
+    values[42]="existing unrelated field"
+    raw=values[:]
+    raw[42]="=FORMULA()"
+    original=(values[:],raw[:])
+    writes=[]
+    def read(): return values[:],raw[:]
+    def replace(old,new,expected):
+        assert read()==expected and old==values[25]
+        writes.append(new)
+        values[25]=raw[25]=new
+        raise TimeoutError("response lost after write")
+    def run(v=verified):return _write_lifecycle_once(read,replace,(857,LEAD,row["שם הלקוח"]),v,
+                                                     "canonical-sheet-fixture-id","a"*64,stamp(30))
+    assert run({"status":"blocked"})["status"]=="blocked" and not writes
+    receipt=run()
+    assert receipt["status"]=="verified" and receipt["source_readback_verified"]
+    assert receipt["crm_written"] and not receipt["write_response_verified"] and not receipt["financial_recognition"]
+    assert values[25].startswith(original[0][25]+"\n"+lc.MARKER)
+    assert (values[:25]+values[26:],raw[:25]+raw[26:])==(original[0][:25]+original[0][26:],original[1][:25]+original[1][26:])
+    assert run()["replayed"] and len(writes)==1
+    values[25]=raw[25]=original[0][25]
+    values[23]="changed amount"
+    assert run()["status"]=="blocked" and len(writes)==1

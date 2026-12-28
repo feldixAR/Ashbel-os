@@ -1021,3 +1021,39 @@ def test_owner_pre_attestation_evidence_checks_existing_folder_and_recorded_foll
     r=send(c,csrf,cid,"אפשר להתחיל ייצור?")
     assert r.status_code==200 and "לא אומת אישור רכש" in r.json["data"]["message"]
     planner.assert_not_called()
+
+
+def test_stage_record_request_cannot_use_readonly_question_or_unverified_source(app,monkeypatch):
+    from services.business_events import lifecycle
+    from services.integrations import governing_spec,lead_writeback
+    from services.business_events import openai_responses
+    from tests.test_lifecycle import _review_folder_fixture,LEAD
+    row,gate,target,*_=_review_folder_fixture()
+    context={"health":"read_ok","source_freshness":"verified_same_version","snapshot_sha256":"a"*64,
+             "actions":[],"decisions":[],"capacity_state":"confirmed",
+             "prospect_records":[{"id":LEAD,"name":row["שם הלקוח"],"range":"'לידים'!A857:AR857"}],
+             "lifecycle_by_lead":{LEAD:gate},"lifecycle_review_targets":{LEAD:target}}
+    monkeypatch.setenv("ASHBEL_CRM_WRITEBACK_ENABLED","false")
+    monkeypatch.setenv("ASHBEL_CRM_WRITEBACK_SOURCE","fixture")
+    monkeypatch.setattr(owner_chat.runtime,"enabled",lambda:True)
+    monkeypatch.setattr(owner_chat,"load_business_context",lambda:context)
+    monkeypatch.setattr(governing_spec,"load_governing_spec",lambda:{"health":"read_ok","revision":"fixture-v1","text":"מדיניות בדיקה בלבד"})
+    planner=Mock(side_effect=AssertionError("explicit source gate must not call provider"))
+    monkeypatch.setattr(openai_responses,"invoke_owner",planner)
+    writer=Mock(wraps=lead_writeback.write_owner_verified_lifecycle_stage)
+    monkeypatch.setattr(lead_writeback,"write_owner_verified_lifecycle_stage",writer)
+    client=app.test_client();csrf=login(client);cid=new(client,csrf)
+    reply=send(client,csrf,cid,"מה חסר כדי לסגור אצל "+row["שם הלקוח"]+"?")
+    assert reply.status_code==200,reply.json
+    writer.assert_not_called()
+    reply=send(client,csrf,cid,"תעד את השלב המאומת")
+    assert reply.status_code==409,reply.json
+    writer.assert_called_once()
+    with app.app_context():
+        assert owner_chat._record_lifecycle_reply("תעד את השלב המאומת?",{},context,"ashbelos:owner-console") is None
+        assert owner_chat._record_lifecycle_reply("תעד את השלב המאומת",{},context,"ashbelos:owner-telegram") is None
+    other=new(client,csrf)
+    reply=send(client,csrf,other,"תעד את השלב המאומת")
+    assert reply.status_code==422,reply.json
+    writer.assert_called_once()
+    planner.assert_not_called()
