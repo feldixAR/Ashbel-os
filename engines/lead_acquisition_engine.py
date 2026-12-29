@@ -192,12 +192,18 @@ def screen_existing_prospects(records, areas=()):
     """Shortlist existing CRM candidates for verification without creating leads or contacting anyone."""
     from skills.lead_intelligence import enrich, normalize, score_lead
 
+    import unicodedata
+    def city_key(value):
+        return " ".join(unicodedata.normalize("NFKC", str(value or "")).split()).casefold()
+
+    selected = {city_key(area) for area in areas if city_key(area)}
     candidates = []
     for record in records:
         if record["status"] not in {"חדש", "מעקב", "בטיפול"} or record["relevance"] not in {"חם", "אפשרי"}:
             continue
-        location = f"{record['area']} {record['city']}"
-        if areas and not any(area in location for area in areas):
+        # A broad CRM region can contain neighboring cities. An explicit city
+        # selection is not proof that such a record is located in that city.
+        if selected and city_key(record.get("city")) not in selected:
             continue
         signal = normalize({"name": record["name"], "city": record["city"], "project_stage": record["stage"],
                             "work_type": record["work_type"], "source_type": "existing_crm"})

@@ -237,7 +237,15 @@ def _scheduled_lead_followups(leads, work, today, fingerprint):
             disposition = "future"
         elif date == today and action:
             disposition = "actionable"
+        overdue_review = bool(date and date < today and disposition == "needs_review")
+        # Do not silently bury an overdue promise. This is a sourced internal
+        # review task, not permission to place an overdue call or change date.
+        recorded_action = action
+        if overdue_review:
+            disposition = "actionable"
+            action = f"בדיקת מעקב באיחור ({date.isoformat()}): לאמת מה בוצע ולקבוע צעד הבא; ללא פנייה אוטומטית."
         followups.append({"subject": subject[0], "action": action, "due": due,
+                          **({"overdue_review": True, "recorded_action": recorded_action} if overdue_review else {}),
                           "due_date": date.isoformat() if date else None,
                           "owner": "", "status": status, "source_type": "lead_followup",
                           "lead_id": row["מזהה ליד"], "phone": row.get("טלפון", ""), "kind": "customer",
@@ -573,13 +581,17 @@ def context_plan(context: dict, *, limit: int | None = 10) -> dict:
                  if a.get("disposition") == "actionable" and not a.get("blocked_reasons")
                  and a.get("kind") in {"customer", "supplier", "internal"}]
     available.sort(key=lambda a: (
-        0 if a["kind"] == "customer" and a.get("due_date") else
-        1 if context["capacity_state"] != "confirmed" and a["kind"] == "supplier" else 2,
+        0 if a["kind"] == "customer" and a.get("due_date") and not a.get("overdue_review") else
+        1 if a.get("overdue_review") else
+        2 if context["capacity_state"] != "confirmed" and a["kind"] == "supplier" else 3,
         a.get("due_date") or "9999-12-31"))
+    overdue = [item for item in available if item.get("overdue_review")]
     if available and available[0]["kind"] == "customer" and available[0].get("due_date"):
         top = "לבחון תחילה חזרת לקוח מתוארכת לפי ההרשאה והתנאי הרשומים; ללא פנייה אוטומטית."
+    if overdue:
+        top += f" {len(overdue)} מעקבים באיחור דורשים בירור פנימי; אין לשנות מועד או לבצע פנייה ללא אישור."
     return {"business_context": context, "top_action": top,
-            "priority_items": available[:limit],
+            "priority_items": available[:limit], "overdue_review_count": len(overdue),
             "recommendations_only": True}
 
 

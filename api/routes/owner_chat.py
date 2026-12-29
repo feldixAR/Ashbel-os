@@ -634,13 +634,50 @@ def _explicit_source_status(message, items):
     return {"subject": safe_subject, "status": safe_status, "ref": ref}
 
 
+def _resolve_prospecting_areas(message, planned, state=None):
+    """Honor explicit current cities and safe configured default; no four-city cap."""
+    configured = [a.strip() for a in os.getenv("ASHBEL_OPPORTUNITY_AREAS", "").split(",") if a.strip()]
+    typed = [a.strip() for a in (planned or []) if isinstance(a, str) and 2 <= len(a.strip()) <= 40] if isinstance(planned, (list, tuple)) else []
+    canonical = {_topic_words(a): a for a in configured}
+    for a in typed:
+        canonical.setdefault(_topic_words(a), a)
+
+    def matches(text, names):
+        words = _topic_words(text)
+        return [name for key, name in names.items() if key
+                and re.search(r"(?:^| )(?:[ובכלמ]{1,2})?" + re.escape(key) + r"(?= |$)", words)]
+
+    # Current explicit scope overrides any prior request. Model-misparsed
+    # scope does not cause an empty or widened scan.
+    explicit = matches(message, canonical)
+    if explicit:
+        return tuple(sorted(set(explicit)))
+    # Only inherit explicitly referenced prior scope on the model's proposed
+    # follow-up; no stale city list merely because a previous question had it.
+    if typed and state and re.search(r"\b(?:שם|אותם|האלה|אותו אזור|תמשיך)\b", message):
+        prior = matches(state.get("last_request", ""), {_topic_words(a): canonical[_topic_words(a)] for a in typed})
+        if prior:
+            return tuple(sorted(set(prior)))
+    return tuple(sorted(set(configured)))
+
+
 def _source_project_audit(message, *, source=None, context=None):
     """Explicit internal read-only diagnostic, not a substitute for AI."""
     match = re.fullmatch(r"(?:בדוק פערי מפרט של|מה פערי המפרט של|בדוק מפרט ועלויות של|השווה הצעות ספקים של|השווה הצעות מחיר של) (.{1,80}?)\s*[?]?", message)
-    if not match:
+    from services.integrations.pricing_reference import audit_project_spec, audit_project_question
+    words = _topic_words(message)
+    audit_request = (re.search(r"(?:^| )(?:בדוק|תבדוק|השווה|תשווה|נתח|תנתח|בחן|תבחן)(?= |$)", words)
+                     and re.search(r"(?:^| )(?:מפרט|המפרט|פתחים|הצעות|ההשוואה)(?= |$)", words)
+                     and re.search(r"(?:^| )(?:עלויות|ועלויות|עלות|מחיר|מחירים|רווחיות|תזרים|ספקים|הצעות)(?= |$)", words))
+    if not match and not audit_request:
         return None
-    from services.integrations.pricing_reference import audit_project_spec
-    report = audit_project_spec(match.group(1).strip())
+    # Keep exact short diagnostic prompts compatible; longer free language
+    # resolves the unique project from the same live planning workbook.
+    name = match.group(1).strip() if match else ""
+    if match and len(name.split()) <= 4 and not re.search(r"[.!;,:]|(?:^| )(?:תן|ותן|השווה|ותבדוק|ובדוק|תבדוק|והמלץ|בדוק)(?= |$)", name):
+        report = audit_project_spec(name)
+    else:
+        report = audit_project_question(message)
     if report["status"] != "review_required":
         return _error("לא ניתן לאמת את הפרויקט במחירון החי. אין תמחור או הצעה.", 503)
     openings = report["openings"]
@@ -681,8 +718,13 @@ def _source_project_audit(message, *, source=None, context=None):
     lines.append("אין רווח או הצעה מחייבת: חסרים " + "; ".join(report["missing"]) + ".")
     detail = "\n".join(lines)
     detail = _URL.sub("[קישור הוסר]", _PRIVATE.sub("[פרטי קשר הוסרו]", detail))
+    audit_detail = detail
+    summary_lines = lines[:2] + [line for line in lines[2:] if line.startswith("השוואה ") or "סכום מקור בלבד" in line]
+    summary_lines.append(f"{len(report['recorded_gaps'])} פערים רשומים; אין לחשב הפרש מחיר, רווח או מחיר מחייב לפני מפרט שקול, עלות מלאה ותנאי תשלום מאומתים.")
+    detail = _URL.sub("[קישור הוסר]", _PRIVATE.sub("[פרטי קשר הוסרו]", "\n".join(summary_lines)))
     result = {"intent": "owner_source_project_audit", "source_read_only": True,
               "pricing_source_version": report["pricing_source_version"],
+              "project_audit_detail": audit_detail,
               "quote_comparisons": report.get("quote_comparisons", []),
               "procurement_routes": report.get("procurement_routes", {})}
     if context is not None and source is not None:
@@ -708,7 +750,13 @@ def _source_project_audit(message, *, source=None, context=None):
                         and qa.get("ceo_passed") is True
                         and proposal.get("proposal_sha256") == qa.get("ceo_draft_sha256")
                         and proposal.get("message")):
-                    detail += "\n\nהמלצת מנכ״ל מבוקרת, פנימית בלבד:\n" + proposal["message"]
+                    summary = proposal.get("summary")
+                    appendix = proposal.get("evidence_appendix")
+                    if isinstance(summary, str) and isinstance(appendix, str) and summary + appendix == proposal["message"]:
+                        result["project_ceo_bundle"] = proposal["message"]
+                        detail += "\n\nהמלצת מנכ״ל מבוקרת, פנימית בלבד:\n" + summary
+                    else:
+                        detail += "\n\nהמלצת מנכ״ל מבוקרת, פנימית בלבד:\n" + proposal["message"]
                 else:
                     detail += "\nדיון המומחים לא אומת; החלטה מחייבת חסומה."
             else:
@@ -1245,12 +1293,7 @@ def _execute_plan(plan, source, context, items, item, state, message, *, source_
                  for key in dict.fromkeys(ids)]
         return _receipt({"intent": "business_contact_cards"}, "\n\n".join(cards))
     if route == "prospecting":
-        regions = plan.get("areas")
-        query = _topic_words(f"{state.get('last_request', '')} {message}")
-        areas = tuple(sorted({region.strip() for region in regions[:4]
-                              if isinstance(region, str) and 2 <= len(region.strip()) <= 40
-                              and _topic_words(region) and _topic_words(region) in query}
-                             )) if isinstance(regions, (list, tuple)) else ()
+        areas = _resolve_prospecting_areas(message, plan.get("areas"), state)
         response, status = _business_review(runtime, source, context, None, "prospecting", source_ref, areas=areas, question=message)
         if status != 200:
             return response, status
@@ -1412,6 +1455,9 @@ def _web_evidence(response, status, source, context):
         evidence["pricing_source_version"] = data["pricing_source_version"]
     if data.get("lifecycle"):
         evidence["lifecycle"] = data["lifecycle"]
+    if isinstance(data.get("project_audit_detail"), str):
+        evidence["project_audit_detail"] = data.pop("project_audit_detail")
+    project_ceo_bundle = data.pop("project_ceo_bundle", None)
     ids = list(dict.fromkeys([*(data.get("event_ids") or []),
                               *([data["event_id"]] if data.get("event_id") else [])]))
     advice = []
@@ -1552,15 +1598,23 @@ def _web_evidence(response, status, source, context):
                     "measured_usage", "error_code", "validation_code", "stop_reason")}}
                 for role, finding in (deliberation.get("initial") or {}).items()]
         if project:
+            summary, appendix = proposal.get("summary"), proposal.get("evidence_appendix")
+            split_verified = (isinstance(summary, str) and isinstance(appendix, str)
+                              and summary + appendix == proposal.get("message") == project_ceo_bundle
+                              and summary in data["message"])
             project_synthesis_displayed = bool(assurance and proposal.get("message")
-                                               and proposal["message"] in data["message"])
+                                               and (proposal["message"] in data["message"] or split_verified))
             evidence["ceo_synthesis_status"] = "verified_hold" if project_synthesis_displayed else "not_verified"
+            if project_synthesis_displayed and split_verified:
+                evidence["ceo_evidence_appendix"] = appendix
             if not project_synthesis_displayed and isinstance(proposal.get("message"), str) and proposal["message"]:
                 # A stale/tampered persisted event cannot leave model prose
                 # marked verified by the earlier source-audit handler.
-                data["message"] = data["message"].replace(
-                    "\n\nהמלצת מנכ״ל מבוקרת, פנימית בלבד:\n" + proposal["message"],
-                    "\nדיון המומחים לא אומת; החלטה מחייבת חסומה.")
+                for text in (proposal["message"], summary):
+                    if isinstance(text, str) and text:
+                        data["message"] = data["message"].replace(
+                            "\n\nהמלצת מנכ״ל מבוקרת, פנימית בלבד:\n" + text,
+                            "\nדיון המומחים לא אומת; החלטה מחייבת חסומה.")
         proposal_message = proposal.get("message")
         # Bind the replacement to the current event, original draft, source,
         # specialist receipts, independent CEO invocation and separate QA.

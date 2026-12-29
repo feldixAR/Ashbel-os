@@ -61,7 +61,7 @@ def call_limit(words: str) -> int | None:
 def _call_stage(item: dict) -> str | None:
     action = item.get("action") or ""
     status = item.get("status") or ""
-    if item.get("disposition") == "completed" or not (_CALL_STEP.search(action) or _CALL_PREP.search(action)):
+    if item.get("overdue_review") or item.get("disposition") == "completed" or not (_CALL_STEP.search(action) or _CALL_PREP.search(action)):
         return None
     # A history entry or an instruction forbidding a call is never a call task.
     if _NOT_A_CALL.search(action):

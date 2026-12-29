@@ -544,6 +544,29 @@ def _compare_quote_candidates(quotes, controls):
     return comparisons, "compared_recorded_fields_only" if comparisons else "no_second_candidate"
 
 
+def audit_project_question(question, *, tables=None):
+    """Resolve an explicit, unique live planning-project identity, then audit it.
+
+    Only exact normalized names in the owner's question qualify; do not
+    substring-match other projects or infer a project from a model guess.
+    """
+    try:
+        tables = _load_audit_tables() if tables is None else tables
+        def words(value):
+            return " ".join(re.findall(r"\w+", str(value or "").casefold()))
+        query = words(question)
+        names = {r[0] for _, r in _audit_rows(tables, "plans") if r[0]}
+        matches = [name for name in names if words(name)
+                   and re.search(r"(?:^| )(?:[ובכלמ]{1,2})?" + re.escape(words(name)) + r"(?= |$)", query)]
+        if len(matches) != 1:
+            return _error("project_question_not_unique")
+        return audit_project_spec(matches[0], tables=tables)
+    except (KeyError, TypeError, ValueError):
+        return _error("project_source_unverified")
+    except Exception:
+        return _error("project_source_unavailable")
+
+
 def audit_project_spec(project, *, tables=None):
     """Diagnose the existing project, without certifying source PDF or supplier cost.
 

@@ -450,8 +450,15 @@ def process_event(event_id, context=None, clock=None):
                     areas = facts.get("areas") or configured
                     # Public search receives only configured public city names,
                     # never arbitrary owner text or private CRM information.
-                    areas = [a for a in areas if a in configured]
-                    if not areas:
+                    import unicodedata
+                    def area_key(value):
+                        return " ".join(unicodedata.normalize("NFKC", str(value or "")).split()).casefold()
+                    canonical = {area_key(a): a for a in configured}
+                    outside = [a for a in areas if area_key(a) not in canonical]
+                    areas = list(dict.fromkeys(canonical[area_key(a)] for a in areas if area_key(a) in canonical))
+                    if outside:
+                        public_research = {"status": "blocked", "reason": "public_research_requested_area_outside_configured_scope"}
+                    elif not areas:
                         public_research = {"status": "blocked", "reason": "public_research_areas_not_configured"}
                     else:
                         from services.business_events.research_receipt import research_axis_for_question
@@ -635,6 +642,8 @@ def _owner_review(event, context, plan):
         plan = context_plan(deal_context)
     priorities = plan["priority_items"][:3]
     lines.extend(f"{i}. {item['subject']} — {item['action']}" for i, item in enumerate(priorities, 1))
+    if plan.get("overdue_review_count"):
+        lines.append(f"{plan['overdue_review_count']} מעקבים באיחור דורשים בירור פנימי; אין פנייה אוטומטית או שינוי מועד.")
     if not priorities:
         lines.append("אין עסקה עם צעד זמין לקידום לפי הנתונים המאומתים." if deals_only
                      else "אין בתור צעד שניתן לקדם כעת לפי הנתונים המאומתים.")

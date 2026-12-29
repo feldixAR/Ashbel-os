@@ -228,18 +228,47 @@ def research_public_opportunities(areas, today, *, client_factory=None, timeout=
 
     tool_actions = {}
     output_types = {}
-    searches = completed = 0
+    # The Responses schema defines id as a unique web-search tool-call ID.
+    # A transient record followed by its terminal state is one call only if
+    # the trusted nonempty ID and action type agree. Missing IDs count as
+    # separate attempts; conflicting transition evidence is never settled.
+    normalized = []
+    by_id = {}
+    duplicate_transitions = 0
+    ambiguous_transition = False
+    transient = {"in_progress", "searching"}
+    for item in items:
+        if member(item, "type") != "web_search_call":
+            continue
+        call_id = member(item, "id")
+        if not isinstance(call_id, str) or not call_id.strip() or len(call_id) > 160:
+            normalized.append(item)
+            continue
+        if call_id not in by_id:
+            by_id[call_id] = len(normalized)
+            normalized.append(item)
+            continue
+        index = by_id[call_id]
+        old_item = normalized[index]
+        old_status, new_status = member(old_item, "status"), member(item, "status")
+        old_action = member(member(old_item, "action"), "type")
+        new_action = member(member(item, "action"), "type")
+        if old_status not in transient or (old_action and new_action and old_action != new_action):
+            ambiguous_transition = True
+            normalized.append(item)  # preserve conservative attempt count
+        else:
+            normalized[index] = item
+            duplicate_transitions += 1
+    searches = len(normalized)
+    completed = sum(member(item, "status") == "completed" for item in normalized)
     for item in items:
         item_type = member(item, "type")
         known_type = item_type if item_type in ("web_search_call", "message", "reasoning") else "other"
         output_types[known_type] = output_types.get(known_type, 0) + 1
         if item_type != "web_search_call":
             continue
-        searches += 1
         status = member(item, "status")
         status = status if status in ("completed", "failed", "incomplete", "in_progress", "searching") else "unknown"
-        if status == "completed":
-            completed += 1
         action_type = member(member(item, "action"), "type")
         action_type = action_type if action_type in ("search", "open_page", "find_in_page") else "unknown"
         label = action_type + ":" + status
@@ -252,6 +281,8 @@ def research_public_opportunities(areas, today, *, client_factory=None, timeout=
                  "requested_max_tool_calls": 2,
                  "search_calls": searches,
                  "completed_search_calls": completed,
+                 "duplicate_status_transitions": duplicate_transitions,
+                 "ambiguous_status_transition": ambiguous_transition,
                  "count_status": "missing" if not searches else "excess" if searches > 2 else "within_limit",
                  "action_status_counts": tool_actions, "output_type_counts": output_types,
                  "response_status": response_status if response_status in
@@ -261,7 +292,7 @@ def research_public_opportunities(areas, today, *, client_factory=None, timeout=
              }}
     if response_status != "completed" or not trace["model"] or not trace["provider_response_id"]:
         raise ProviderResponseError(trace, "openai_research_response_incomplete")
-    if not 1 <= searches <= 2:
+    if ambiguous_transition or not 1 <= searches <= 2:
         raise ProviderResponseError(trace, "openai_research_tool_missing_or_excess")
     if not completed:
         raise ProviderResponseError(trace, "openai_research_tool_incomplete")

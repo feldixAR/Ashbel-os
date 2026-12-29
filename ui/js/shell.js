@@ -401,11 +401,22 @@ const Shell = (() => {
           for (const [axis,label] of Object.entries(labels)) {
             const item=research.revenue_axis_coverage[axis];
             if (!item) continue;
-            const status=item.status==='not_searched_in_this_batch' ? 'טרם נסרק באצווה זו' :
+            const status=item.status==='research_blocked' ? 'המחקר נחסם או לא הושלם; אין מסקנה על היעדר הזדמנויות' :
+              item.status==='not_searched_in_this_batch' ? 'טרם נסרק באצווה זו' :
               item.candidate_count ? item.candidate_count+' מועמדויות לבירור, לא לידים מאומתים' : 'לא נמצאה ראיה מתאימה באצווה';
             add(list,'li',label+': '+status);
           }
         }
+      }
+      if (typeof evidence.project_audit_detail === 'string') {
+        const project=add(details,'details');
+        add(project,'summary','פירוט בדיקת המפרט והפערים');
+        add(project,'pre',evidence.project_audit_detail);
+      }
+      if (typeof evidence.ceo_evidence_appendix === 'string') {
+        const decision=add(details,'details');
+        add(decision,'summary','אסמכתאות להמלצת המנכ״ל');
+        add(decision,'pre',evidence.ceo_evidence_appendix);
       }
       const technical=add(details,'details');
       add(technical,'summary','אסמכתאות טכניות מלאות');
