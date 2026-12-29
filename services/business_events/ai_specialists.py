@@ -759,7 +759,9 @@ def _independent_qa(source, answers, *, timeout=6, structured=False):
         instruction += (" Separately assess the CEO draft: ceo_passed only if factual claims, "
                         "figures, priority and any dependencies are supported by the included live "
                         "records. Different customers are not dependent without explicit evidence. "
-                        "Check that the draft answers the current owner question and respects any explicit length or sentence limit. "
+                        "Check that the draft answers the current owner_question. Any answer-length or sentence-count limit "
+                        "must be explicitly requested in that exact source.owner_question; do not infer a one-sentence limit. "
+                        "The short Hebrew phrase limit applies only to your QA reason and ceo_reason fields, never to the CEO draft. "
                         "Return ceo_passed (boolean) and ceo_reason (one short Hebrew phrase). "
                         "Review the whole selected records and receipts, not only short excerpts; reject unsupported claims, "
                         "unreviewed entities, unsupported portfolio-wide rankings, missing critical evidence or mismatched expertise. "
@@ -768,7 +770,9 @@ def _independent_qa(source, answers, *, timeout=6, structured=False):
         if source.get("project_spec_review") or source.get("public_research"):
             instruction += (" The draft may contain a clearly marked evidence appendix: assess the whole exact "
                             "draft for truth, coverage and consistency, and the preceding CEO summary for "
-                            "brevity, actionable priority and responsive wording. The appended source audit "
+                            "brevity, actionable priority and responsive wording. A multi-line summary with decision, rationale, "
+                            "one assigned next task and material missing evidence is the intended format, not a length violation. "
+                            "The appended source audit "
                             "is expandable evidence, not intended as repeated main-answer prose. "
                             "Never excuse omissions, contradictory claims or unsupported advice. "
                             "Do not infer a new search date or remaining budget without a verified receipt.")

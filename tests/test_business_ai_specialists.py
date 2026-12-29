@@ -456,6 +456,9 @@ def test_prospecting_ceo_includes_all_axis_decisions_and_peer_questions(monkeypa
         payload = json.loads(prompt)
         if name == "claude_sonnet":
             phases.append("qa")
+            assert "do not infer a one-sentence limit" in system
+            assert "never to the CEO draft" in system
+            assert "one assigned next task" in system
             draft = payload["source"]["ceo_draft"]
             assert hashlib.sha256(draft.encode()).hexdigest() == payload["source"]["ceo_draft_sha256"]
             assert all(label in draft for label in ("בתים פרטיים:", "בנייני מגורים:", "שותפי הפניה:"))
