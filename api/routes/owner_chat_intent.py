@@ -59,6 +59,8 @@ def call_limit(words: str) -> int | None:
 
 
 def _call_stage(item: dict) -> str | None:
+    if item.get("contact_identity_status") == "ambiguous_shared_phone":
+        return None
     action = item.get("action") or ""
     status = item.get("status") or ""
     if item.get("overdue_review") or item.get("disposition") == "completed" or not (_CALL_STEP.search(action) or _CALL_PREP.search(action)):
@@ -126,6 +128,8 @@ def previous_contacts(context, state):
     previous = state.get("last_answer") or ""
     positions = []
     for row in [*context.get("actions", []), *context.get("lead_followups", [])]:
+        if row.get("contact_identity_status") == "ambiguous_shared_phone":
+            continue
         name = row["subject"].splitlines()[0]
         phone = row.get("phone") or ""
         if not re.fullmatch(r"(?:0|\+972[- ]?)\d{1,2}[- ]?\d{7}", phone):

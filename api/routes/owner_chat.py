@@ -165,6 +165,9 @@ _DISPOSITION = {"actionable": "לקידום", "future": "עתידי", "waiting":
 
 
 def _task_key(item):
+    if item.get("contact_identity_review"):
+        ids = sorted(alias["id"] for alias in item["contact_aliases"])
+        return hashlib.sha256(("shared_contact_review\n" + "\n".join(ids)).encode()).hexdigest()
     source = item.get("source_type", "work")
     identity = item.get("lead_id") or item["subject"]
     return hashlib.sha256(f"{source}\n{identity}\n{item['action']}".encode()).hexdigest()
@@ -197,6 +200,8 @@ def _task_page(context, state, route):
     for index, item in enumerate(pending if compact else pending[:3], start + 1):
         first = re.split(r"(?<=[.!?])\s+|;|\n", item["action"], maxsplit=1)[0]
         label = _DISPOSITION.get(item["disposition"], "לאימות")
+        if item.get("contact_identity_review"):
+            label = "בירור ערוץ משותף · " + label
         due = item.get("due_date")
         when = f" · מועד {due}" if due else ""
         if due and due < context.get("as_of_date_il", "") and item.get("source_type") == "lead_followup":
@@ -205,6 +210,9 @@ def _task_page(context, state, route):
             label = "מעקב ליד · " + label
         detail = _short(first, 65 if compact else 120) or "נדרש בירור הצעד הבא"
         entry = f"{index}. {_short(item['subject'], 75)} · {label}{when}\n{detail}"
+        if item.get("contact_identity_review"):
+            aliases = " / ".join(alias["name"] for alias in item["contact_aliases"])
+            entry += f"\nרשומות לבירור: {_short(aliases, 160)}"
         if re.search("אישור|מאושר", item["action"]) and "אישור" not in detail and "מאושר" not in detail:
             entry += " · יש לבדוק את תנאי האישור"
         if sum(len(line.encode("utf-16-le")) // 2 + 2 for line in [*lines, entry]) > 3700:
@@ -1308,6 +1316,7 @@ def _execute_plan(plan, source, context, items, item, state, message, *, source_
         candidates = [row for row in context.get("lead_followups", [])
                       if today and row.get("due_date") == today and row.get("disposition") == "actionable"
                       and not row.get("blocked_reasons")
+                      and row.get("contact_identity_status") != "ambiguous_shared_phone"
                       and re.fullmatch(r"(?:0|\+972[ -]?)\d{1,2}[ -]?\d{7}", row.get("phone") or "")]
         if plan.get("only_previous"):
             allowed = previous_contacts(context, state).values()

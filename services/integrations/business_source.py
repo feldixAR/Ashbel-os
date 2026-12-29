@@ -232,13 +232,98 @@ def _contact_aliases(leads):
             for aliases in groups.values() if len(aliases) > 1 for item in aliases}
 
 
-def _scheduled_lead_followups(leads, work, today, fingerprint):
+_LEAD_REF = re.compile(r"(?:^|\s)'?לידים'?!(?:[A-Z]+)?(\d+)\b")
+_CONTACT_ACTION = re.compile(
+    r"\b(?:לחייג|חיוג|להתקשר|התקשרות|לשוחח|לדבר|ליצור קשר|לפנות|"
+    r"לחזור (?:ללקוח|אליו|אליה|אל הלקוח|[^.;]{0,25}טלפונית)|וואטסאפ|ווטסאפ|"
+    r"לשלוח (?:הודעה|מייל|דוא[״\"]?ל)|מעקב מול הלקוח)\b|"
+    r"(?:^|[.;:\n])\s*(?:שתי |שלוש )?(?:שיחות|שיחת|שיחה)\s+")
+
+
+def _contact_action(action):
+    return bool(_CONTACT_ACTION.search(action or ""))
+
+
+def _reconcile_shared_contact_actions(leads, followups, actions, today, aliases):
+    """One internal identity-review task per shared channel, never a merged CRM row.
+
+    Reconcile only contact-dependent activities. All original CRM rows, dates
+    and histories remain evidence; linked work participates by exact row ref.
+    """
+    by_row = {row["_row"]: row for row in leads}
+    by_id = {row["מזהה ליד"]: row for row in leads}
+    groups = {}
+    for item in [*actions, *followups]:
+        ids = ([item["lead_id"]] if item.get("source_type") == "lead_followup" else
+               [by_row[int(m.group(1))]["מזהה ליד"]
+                for m in _LEAD_REF.finditer(item["evidence"].get("source_reference", ""))
+                if int(m.group(1)) in by_row])
+        group_ids = {tuple(a["id"] for a in aliases[i]["contact_aliases"])
+                     for i in ids if i in aliases}
+        if not group_ids:
+            continue
+        item["contact_identity_status"] = "ambiguous_shared_phone"
+        item.pop("phone", None)
+        if not _contact_action(item.get("recorded_action", item["action"])):
+            continue
+        if item["disposition"] == "completed":
+            continue
+        if len(group_ids) != 1:
+            # A single work row linking several unrelated shared channels is
+            # not evidence of a contact assignment. Leave it held for review.
+            item["disposition"] = "blocked"
+            item["blocked_reasons"].append("ambiguous_shared_phone")
+            continue
+        key = next(iter(group_ids))
+        # A stale work entry cannot turn a closed/waiting lead into a call.
+        linked = [by_id[i] for i in ids if i in by_id]
+        if linked and all(_closed_status(r["סטטוס"]) or
+                          _waiting_status(r["סטטוס"], r["פעולה הבאה"]) for r in linked):
+            item["disposition"] = "waiting"
+        groups.setdefault(key, []).append(item)
+
+    suppressed = set()
+    for key, items in groups.items():
+        def rank(item):
+            actionable = item["disposition"] == "actionable" and not item["blocked_reasons"]
+            return (not actionable, item["disposition"] == "waiting",
+                    item.get("due_date") or "9999-12-31")
+        primary = min(items, key=rank)
+        # Keep the original work/lead activities as evidence, not as additional
+        # queue entries (including future dates and overdue reviews).
+        primary["contact_source_tasks"] = [
+            {k: item[k] for k in ("subject", "due", "due_date", "status", "history",
+                                   "disposition", "blocked_reasons", "evidence") if k in item}
+            | {"action": item.get("recorded_action", item["action"])}
+            for item in items]
+        primary.update(aliases[key[0]])
+        primary["contact_alias_records"] = [
+            {**alias, "recorded_due": by_id[alias["id"]].get("תאריך פעולה", ""),
+             "recorded_status": by_id[alias["id"]]["סטטוס"],
+             "recorded_action": by_id[alias["id"]]["פעולה הבאה"]}
+            for alias in primary["contact_aliases"]]
+        primary["recorded_action"] = primary.get("recorded_action", primary["action"])
+        primary["action"] = "לאמת פנימית זהות ערוץ משותף ושיוך לכל פרויקט, ללא פנייה או מיזוג רשומות."
+        primary["kind"] = "internal"
+        primary["contact_identity_review"] = True
+        primary["outreach_authorized"] = False
+        if primary.get("due_date") and primary["due_date"] < today.isoformat() and primary["disposition"] == "actionable":
+            primary["overdue_review"] = True
+        suppressed.update(id(item) for item in items if item is not primary)
+    actions[:] = [item for item in actions if id(item) not in suppressed]
+    followups[:] = [item for item in followups if id(item) not in suppressed]
+
+
+def _scheduled_lead_followups(leads, work, today, fingerprint, *, actions=None, aliases=None):
     """Project dated CRM activities once. The lower queue section is a formula view."""
+    aliases = _contact_aliases(leads) if aliases is None else aliases
     # A work item explicitly linked to a lead row for the same date supersedes
-    # its formula reminder. Never infer a link merely from a person's name.
-    linked = {(int(match.group(1)), _due_date(row["מועד"], today))
-              for row in work
-              for match in re.finditer(r"(?:^|\s)'?לידים'?!(?:[A-Z]+)?(\d+)\b", row["מקור"])}
+    # its formula reminder, except when contact review and project work differ.
+    # Never infer a link merely from a person's name.
+    linked = {}
+    for row in work:
+        for match in _LEAD_REF.finditer(row["מקור"]):
+            linked.setdefault((int(match.group(1)), _due_date(row["מועד"], today)), []).append(row)
     followups = []
     for row in leads:
         due = row.get("תאריך פעולה", "")
@@ -247,7 +332,10 @@ def _scheduled_lead_followups(leads, work, today, fingerprint):
         if not due or not subject or _closed_status(status):
             continue
         date = _due_date(due, today)
-        if date and (row["_row"], date) in linked:
+        same_day = linked.get((row["_row"], date), []) if date else []
+        if same_day and (row["מזהה ליד"] not in aliases or any(
+                _contact_action(task["פעולה נדרשת"]) == _contact_action(action)
+                for task in same_day)):
             continue
         disposition = "needs_review"
         if _waiting_status(status, action):
@@ -274,6 +362,8 @@ def _scheduled_lead_followups(leads, work, today, fingerprint):
                           "blocked_reasons": [], "evidence": {
                               "range": f"'לידים'!A{row['_row']}:AE{row['_row']}",
                               "snapshot_sha256": fingerprint}})
+    _reconcile_shared_contact_actions(leads, followups, actions if actions is not None else [],
+                                      today, aliases)
     return followups
 
 
@@ -508,7 +598,8 @@ def interpret_snapshot(payload: dict, spreadsheet_id: str, fetched_at: str) -> d
             "source_coverage": coverage,
             "spreadsheet_id": spreadsheet_id,
             "snapshot_sha256": fingerprint, "lead_count": len(leads), "work_count": len(work),
-            "lead_followups": _scheduled_lead_followups(leads, work, today, fingerprint),
+            "lead_followups": _scheduled_lead_followups(leads, work, today, fingerprint,
+                                                        actions=actions, aliases=contact_aliases),
             "prospect_records": prospect_records,
             "lifecycle_by_lead": lifecycle_by_lead,
             "lifecycle_document_manifests": lifecycle_document_manifests,
@@ -613,7 +704,9 @@ def context_plan(context: dict, *, limit: int | None = 10) -> dict:
         2 if context["capacity_state"] != "confirmed" and a["kind"] == "supplier" else 3,
         a.get("due_date") or "9999-12-31"))
     overdue = [item for item in available if item.get("overdue_review")]
-    if available and available[0]["kind"] == "customer" and available[0].get("due_date"):
+    if available and available[0].get("contact_identity_review"):
+        top = "לאמת תחילה את זהות הערוץ המשותף ושיוכו לפרויקטים; ללא פנייה."
+    elif available and available[0]["kind"] == "customer" and available[0].get("due_date"):
         top = "לבחון תחילה חזרת לקוח מתוארכת לפי ההרשאה והתנאי הרשומים; ללא פנייה אוטומטית."
     if overdue:
         top += f" {len(overdue)} מעקבים באיחור דורשים בירור פנימי; אין לשנות מועד או לבצע פנייה ללא אישור."

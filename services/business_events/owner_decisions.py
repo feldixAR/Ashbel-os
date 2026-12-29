@@ -132,6 +132,14 @@ def goal_progress(context, spec, priorities):
     # After Thursday, use the next workday for newly proposed internal work.
     if deadline < today:
         deadline = sunday + timedelta(days=7)
+    def recorded_due(value):
+        # Explicit date literals are not phone numbers. Preserve their original
+        # spelling while applying the normal redaction to free-text deadlines.
+        value = value or "לא תועד"
+        if re.fullmatch(r"\d{4}-\d{2}-\d{2}|\d{1,2}[./]\d{1,2}([./]\d{4})?", value):
+            return value
+        return _public_text(value, 160)
+
     items, seen = [], set()
     for item in priorities[:3]:
         evidence = item.get("evidence") or {}
@@ -144,11 +152,22 @@ def goal_progress(context, spec, priorities):
         items.append({
             "ref": ref, "owner": _public_text(item.get("owner") or "לשכה — לאמת אחראי", 160),
             "internal_due": (today if today <= thursday else sunday + timedelta(days=7)).isoformat(),
-            "recorded_due": _public_text(item.get("due") or "לא תועד", 160),
+            "recorded_due": (recorded_due(item.get("due")) if item.get("contact_identity_review")
+                             else _public_text(item.get("due") or "לא תועד", 160)),
             "recorded_status": _public_text(item.get("status") or "לא תועד", 160),
             "deliverable": "ראיה אחת לצעד הרשום או חסם מנומק באותה רשומה",
             "next_action": _public_text(item.get("action") or "לאמת צעד קיים"),
             "execution": "not_verified", "outreach_authorized": False,
+            **({"contact_identity_review": True,
+                "related_records": [{**{k: _public_text(row.get(k, ""), 160)
+                                       for k in ("id", "range", "recorded_status")},
+                                     "recorded_due": recorded_due(row.get("recorded_due"))}
+                                    for row in item["contact_alias_records"]],
+                "related_tasks": [{"ref": _public_text(task["evidence"]["range"], 160),
+                                   "recorded_due": recorded_due(task.get("due")),
+                                   "recorded_status": _public_text(task.get("status") or "לא תועד", 160)}
+                                  for task in item["contact_source_tasks"]]}
+               if item.get("contact_identity_review") else {}),
         })
     fields = {
         "records": ("CRM", "לאמת סטטוס ותקופת מדידה של רשומות"),
