@@ -210,8 +210,18 @@ def screen_existing_prospects(records, areas=()):
         score = score_lead(enrich(signal), use_learning=False).score
         candidates.append((record, score))
     candidates.sort(key=lambda pair: (pair[0]["relevance"] != "חם", -pair[1], pair[0]["id"]))
+    selected, seen_aliases = [], set()
+    for record, _ in candidates:
+        alias_ids = frozenset(a["id"] for a in record.get("contact_aliases", []))
+        if alias_ids and alias_ids in seen_aliases:
+            continue
+        if alias_ids:
+            seen_aliases.add(alias_ids)
+        selected.append(record)
+        if len(selected) == 3:
+            break
     return {"records_read": len(records), "eligible": len(candidates),
-            "candidates": [record for record, _ in candidates[:3]],
+            "candidates": selected,
             "external_search": False, "outreach_authorized": False}
 
 
@@ -418,6 +428,26 @@ def review_public_opportunities(context, signals, areas, *, today=None, consulte
                 reason = "invalid_evidence"
             rejected.append({"signal_index": index, "reason": reason})
 
+    # Project identity and contact-route identity are distinct. Keep the
+    # two projects/sources, but never generate independent contact drafts for
+    # a repeated business route before a unique recipient is verified.
+    route_groups = {}
+    for row in qualified:
+        route = row["contact_route"]
+        row["contact_identity_status"] = "unverified"
+        row["draft_eligible"] = False
+        if route.get("source_url"):
+            route_groups.setdefault(route["source_url"], []).append(row)
+    for group in route_groups.values():
+        if len(group) < 2:
+            continue
+        aliases = [{"project_name": r["project_name"], "source_url": r["source_url"]} for r in group]
+        for index, row in enumerate(group):
+            row.update(contact_identity_status="shared_route_requires_reconciliation",
+                       identity_review_primary=index == 0, contact_aliases=aliases,
+                       approval_draft=None,
+                       next_action=("אמת ערוץ עסקי משותף וזהות היעד פעם אחת; שמור את שני המקורות."
+                                    if index == 0 else "המתן לבירור הערוץ המשותף; אין משימה או טיוטה נוספת."))
     axes = ("private_homes", "residential_buildings", "referral_partners")
     coverage = {name: {"candidate_count": sum(c["revenue_axis"] == name for c in qualified),
                        "status": "candidate_needs_verification" if any(c["revenue_axis"] == name for c in qualified)

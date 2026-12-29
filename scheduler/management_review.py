@@ -127,6 +127,23 @@ def _background_evidence(stored):
             and progress.get("external_execution") is False
             and progress.get("source_write") is False):
         weekly = progress.get("weekly_review") or {}
+        daily = progress.get("daily_action_plan") or {}
+        daily_actions = daily.get("actions") or []
+        # Expose a separately named persisted plan receipt, never conflate
+        # it with reconciliation/writeback or a completed business action.
+        daily_valid = (daily.get("source_fingerprint") == facts["snapshot_sha256"]
+                       and daily.get("source_version") == facts["source_version"]
+                       and daily.get("spec_revision") == facts["spec_revision"]
+                       and daily.get("business_execution_verified") is False
+                       and daily.get("status") in {"source_bound_internal_plan", "blocked_no_source_bound_action"}
+                       and ((daily.get("status") == "source_bound_internal_plan") == bool(daily_actions))
+                       and 0 <= len(daily_actions) <= 3
+                       and len({a.get("ref") for a in daily_actions}) == len(daily_actions)
+                       and all(a.get("execution") == "internal_review_only"
+                               and a.get("outreach_authorized") is False and a.get("next_action")
+                               and a.get("owner") and a.get("internal_due")
+                               and re.fullmatch(r"(?:'(?:תור עבודה|לידים)'|לוח בקרה)!A(\d+):[A-Z]+\1", a.get("ref", ""))
+                               for a in daily_actions))
         goals = {"goal_review": {
             "status": progress["status"], "baseline_due": progress.get("baseline_due"),
             "week_start": weekly.get("week_start"), "week_end": weekly.get("week_end"),
@@ -137,6 +154,9 @@ def _background_evidence(stored):
             "metric_states": {k: v.get("state") for k, v in weekly.get("metrics", {}).items()},
             "daily_priority_count": len(progress.get("daily_priorities", [])),
         }}
+        if daily_valid:
+            goals["daily_work_plan"] = {**daily, "readback_verified": True,
+                                       "qa_passed": True}
     elif progress.get("status") == "blocked":
         goals = {"goal_review": {"status": "blocked"}}
     # Bounded decision receipt: no customer names, contacts, history or raw prompts.
@@ -266,6 +286,7 @@ def run_management_review(context, *, runtime=None, project_request=None):
     receipt["execution_mode"] = output.get("mode")
     receipt["model_specialists_status"] = (output.get("ai_specialists") or {}).get("status")
     receipt.update(_background_evidence(stored))
+    receipt["business_acceptance"] = False
     if writeback.get("status") == "verified":
         from services.integrations.crm_writeback import MANAGEMENT_SUBJECT
         action = (output.get("ceo_decision") or {}).get("management_reconciliation") or {}

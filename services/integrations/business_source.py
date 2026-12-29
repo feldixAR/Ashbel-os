@@ -213,6 +213,25 @@ def _waiting_status(status, action):
                 or re.match(r"^(להמתין|המתנה|לא לפנות)(?:$|[\s—–:.-])", str(action).strip()))
 
 
+def _contact_aliases(leads):
+    """Preserve legal entities; group only exact normalized contact identities.
+
+    No phones are shared with the AI, and a shared phone is ambiguity, not
+    evidence that two customers/companies are the same legal entity.
+    """
+    from services.integrations.verified_lead_intake import phone
+    groups = {}
+    for row in leads:
+        key = phone(row.get("טלפון"))
+        if key and row.get("מזהה ליד") and row.get("שם הלקוח"):
+            groups.setdefault(key, []).append({"id": row["מזהה ליד"],
+                "name": row["שם הלקוח"].splitlines()[0],
+                "range": f"'לידים'!A{row['_row']}:AE{row['_row']}"})
+    return {item["id"]: {"contact_identity_status": "ambiguous_shared_phone",
+                         "contact_aliases": aliases}
+            for aliases in groups.values() if len(aliases) > 1 for item in aliases}
+
+
 def _scheduled_lead_followups(leads, work, today, fingerprint):
     """Project dated CRM activities once. The lower queue section is a formula view."""
     # A work item explicitly linked to a lead row for the same date supersedes
@@ -444,6 +463,7 @@ def interpret_snapshot(payload: dict, spreadsheet_id: str, fetched_at: str) -> d
                 action["disposition"] = "waiting"
             elif pilot["state"] == "ready_for_review" and action["disposition"] == "actionable":
                 action["action"] = "לאמת אסמכתאות, רווח ותזרים בפיילוט ולהביא להכרעת מנכ״ל."
+    contact_aliases = _contact_aliases(leads)
     prospect_records = [
         {"id": row["מזהה ליד"], "name": row["שם הלקוח"].splitlines()[0],
          "area": row.get("אזור ויישוב", ""), "city": row.get("יישוב מקור", ""),
@@ -457,6 +477,7 @@ def interpret_snapshot(payload: dict, spreadsheet_id: str, fetched_at: str) -> d
          "recorded_last_contact": row.get("תאריך שיחה אחרונה", ""),
          "contact_permission": row.get("הרשאת פנייה", ""),
          "source_verification_status": row.get("סטטוס אימות מקור", ""),
+         **contact_aliases.get(row["מזהה ליד"], {}),
          **({"reply_receipts": re.findall(r"\[ashbel-wa-reply:[0-9a-f]{64}\]", row.get("סיכום ומעקב",""))}
             if "[ashbel-wa-reply:" in row.get("סיכום ומעקב","") else {}),
          "range": f"'לידים'!A{row['_row']}:AE{row['_row']}"}

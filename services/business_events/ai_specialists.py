@@ -90,7 +90,7 @@ def enabled():
     return os.getenv("ASHBEL_AI_SPECIALISTS_ENABLED", "false").lower() == "true"
 
 
-def _invoke_model(name, system, prompt, max_tokens=360, timeout=7, *, structured=False, draft_review=False, revision_review=False, question_review=False, ceo_synthesis=False, revision_has_question=None, ceo_owner_roles=None):
+def _invoke_model(name, system, prompt, max_tokens=360, timeout=7, *, structured=False, draft_review=False, revision_review=False, question_review=False, ceo_synthesis=False, revision_has_question=None, ceo_owner_roles=None, ceo_candidate_indices=None, ceo_dependency=None):
     provider = os.getenv("ASHBEL_SPECIALIST_PROVIDER", "anthropic").strip().lower()
     if provider not in {"anthropic", "openai"}:
         raise ValueError("unsupported_specialist_provider")
@@ -133,6 +133,19 @@ def _invoke_model(name, system, prompt, max_tokens=360, timeout=7, *, structured
                                    "followup": {"type": "string"}},
                     "required": [*OWNER_SPECIALIST_SCHEMA["required"], "owner_role", "followup"],
                 }
+                if ceo_candidate_indices:
+                    schema = options["output_schema"]
+                    schema["properties"]["candidate_reviews"] = {
+                        "type": "array", "items": {"type": "object",
+                            "properties": {"index": {"type": "integer", "enum": list(ceo_candidate_indices)},
+                                           **{key: {"type": "string"} for key in ("assessment", "missing", "next_action")}},
+                            "required": ["index", "assessment", "missing", "next_action"],
+                            "additionalProperties": False}}
+                    schema["required"].append("candidate_reviews")
+                if ceo_dependency:
+                    for key in ("owner_role", "next_action", "followup"):
+                        options["output_schema"]["properties"][key] = {
+                            "type": "string", "enum": [ceo_dependency[key]]}
     from routing.fallback_policy import FALLBACK_RESPONSE
     if provider == "openai":
         from services.business_events.openai_responses import invoke
@@ -192,6 +205,7 @@ def _failure_details(exc):
             "unsupported_outbound_claim", "unverified_currency_claim", "invalid_revision_reason",
             "invalid_peer_reply", "invalid_peer_question", "invalid_ceo_assignment",
             "invalid_ceo_coverage_source", "invalid_ceo_owner_role", "invalid_ceo_followup",
+            "invalid_ceo_candidate_coverage", "invalid_ceo_dependency",
             "invalid_qa_result", "invalid_ceo_qa_result", "openai_request_budget_exceeded",
             "owner_model_budget_exhausted", "openai_pilot_lifetime_limit",
             "openai_pilot_budget_ledger_unverified", "openai_pilot_durable_budget_unavailable",
@@ -275,14 +289,16 @@ def _payload(event, context):
         selected = prospecting.get("candidates") or []
         if len(selected) > 3 or any(known.get(r.get("id")) != r for r in selected):
             raise ValueError("prospecting_source_selection_mismatch")
+        refs, evidence = [], []
         if selected:
-            refs, evidence = [], []
             def safe(value):
                 return _PRIVATE_CONTACT.sub("[contact omitted]", str(value or ""))
             for row in selected:
                 ref = row.get("range")
                 if not isinstance(ref, str) or not ref.startswith("'לידים'!"):
                     raise ValueError("prospecting_source_reference_missing")
+                if ref in refs or any(item["lead_id"] == safe(row["id"]) for item in evidence):
+                    raise ValueError("prospecting_source_selection_mismatch")
                 refs.append(ref)
                 history = safe(row.get("source_history"))
                 evidence.append({"index": len(refs), "ref": ref, "subject": safe(row.get("name")),
@@ -294,7 +310,10 @@ def _payload(event, context):
                                  "due": safe(row.get("recorded_followup")),
                                  "last_contact": safe(row.get("recorded_last_contact")),
                                  "contact_permission": safe(row.get("contact_permission")),
-                                 "source_verification": safe(row.get("source_verification_status"))})
+                                 "source_verification": safe(row.get("source_verification_status")),
+                                 "contact_identity_status": row.get("contact_identity_status", "unverified"),
+                                 "contact_aliases": [{k: safe(alias.get(k)) for k in ("id", "name", "range")}
+                                                     for alias in row.get("contact_aliases", [])]})
             if len(json.dumps(evidence, ensure_ascii=False, separators=(",", ":"))) > 10500:
                 raise ValueError("prospecting_source_history_budget_exceeded")
         prospecting_context = {"records_read": prospecting.get("records_read"),
@@ -325,7 +344,7 @@ def _payload(event, context):
                  for axis, receipt in ((research.get("research") or {}).get("axis_receipts") or {}).items()
                  if isinstance(receipt, dict)},
              "remaining_budget_status": "not_verified",
-             "candidates": [{k: row.get(k) for k in ("project_name", "city", "project_stage", "source_url", "category", "revenue_axis", "evidence_status", "next_action", "contact_route")} for row in _research_candidates(research)],
+             "candidates": [{k: row.get(k) for k in ("project_name", "city", "project_stage", "source_url", "category", "revenue_axis", "evidence_status", "next_action", "contact_route", "contact_identity_status", "identity_review_primary", "contact_aliases", "draft_eligible")} for row in _research_candidates(research)],
              "verification_limit": "Screened candidates, some independently corroborated pages; never a verified lead, RFQ, permission or completed action."}}
            if research is not None else {}),
     }
@@ -504,6 +523,109 @@ def _traced(role, event, context, trace_id, source):
     return output
 
 
+# The audit's ordered missing fields are source facts, not the model's
+# assessment. Only the earliest unresolved dependency may become the first
+# assigned internal task. A later audit with fewer gaps can advance the gate.
+_PROJECT_GATES = (
+    ("מפרט ומידות ייצור מאושרים", "engineering",
+     "לאמת מפרט ומידות ייצור אחידים", "להצליב מידות, פתחים ותכולה ולתעד מפרט אחיד"),
+    ("הצעת ספק על מפרט שקול", "procurement",
+     "לקבל השוואת רכש על מפרט שקול", "להכין השוואת הצעות על תכולה אחידה, ללא הזמנה"),
+    ("התקנה ומדידה, הובלה, יתר עלויות ורזרבה", "operations",
+     "לאמת התקנה, הובלה ויתר עלויות", "לרכז תכולת ביצוע ועלויות חסרות, ללא התחייבות"),
+    ("תנאי תשלום ומכירה מאומתים", "finance",
+     "לאמת תנאי תשלום ותזרים", "לבחון תנאים, תזרים ורווח אחרי אימות העלויות"),
+)
+
+
+def _project_dependency(report):
+    missing = report.get("missing")
+    if not isinstance(missing, list) or not missing:
+        raise ValueError("invalid_ceo_dependency")
+    for gap, role, action, task in _PROJECT_GATES:
+        if gap in missing:
+            return {"gap": gap, "owner_role": role, "next_action": action, "followup": task}
+    raise ValueError("invalid_ceo_dependency")
+
+
+def _candidate_indices(source):
+    selection = source.get("crm_prospecting")
+    if selection is None:
+        return None
+    items = source.get("items") or []
+    indices = list(range(1, len(items) + 1))
+    refs = source.get("allowed_refs") or []
+    if (not 1 <= len(items) <= 3 or selection.get("shortlist_count") != len(items)
+            or [r.get("index") for r in items] != indices
+            or [r.get("ref") for r in items] != refs or len(set(refs)) != len(items)
+            or any(not r.get("lead_id") for r in items)
+            or len({r["lead_id"] for r in items}) != len(items)):
+        raise ValueError("invalid_ceo_candidate_coverage")
+    return indices
+
+
+def _candidate_reviews(source, reviews):
+    """Require a separate grounded assessment for EVERY selected CRM record.
+
+    Identity/history/stage/verification and authorization come from the
+    snapshot. Free-text business judgment is independently QA-reviewed;
+    it never turns a shortlist into verified demand, a profit or consent.
+    """
+    indices = _candidate_indices(source)
+    if (not indices or not isinstance(reviews, list) or len(reviews) != len(indices)
+            or any(not isinstance(r, dict) or type(r.get("index")) is not int for r in reviews)
+            or sorted(r["index"] for r in reviews) != indices):
+        raise ValueError("invalid_ceo_candidate_coverage")
+    by_index = {r["index"]: r for r in reviews}
+    result = []
+    for item in source["items"]:
+        r = by_index[item["index"]]
+        if set(r) != {"index", "assessment", "missing", "next_action"}:
+            raise ValueError("invalid_ceo_candidate_coverage")
+        for key in ("assessment", "missing", "next_action"):
+            value = r.get(key)
+            if (not isinstance(value, str) or not 1 <= len(value.strip()) <= 80
+                    or _PRIVATE_CONTACT.search(value)):
+                raise ValueError("invalid_ceo_candidate_coverage")
+            _validate_advice_safety(value, [item["ref"]], None)
+        result.append({
+            **{k: r[k].strip() for k in ("assessment", "missing", "next_action")},
+            **({"next_action": "אמת זהות ערוץ משותף פעם אחת; אין פנייה או מיזוג רשומות"}
+               if item.get("contact_aliases") else {}),
+            "index": item["index"], "lead_id": item["lead_id"], "ref": item["ref"],
+            "subject": item.get("subject"), "stage": item.get("stage"),
+            "status": item.get("status"), "history": item.get("history"),
+            "last_contact": item.get("last_contact"), "recorded_action": item.get("action"),
+            "recorded_due": item.get("due"), "source_verification": item.get("source_verification"),
+            "contact_permission": item.get("contact_permission"),
+            "contact_identity_status": item.get("contact_identity_status", "unverified"),
+            "contact_aliases": item.get("contact_aliases") or [],
+            "profit_verified": False, "contact_authorized": False,
+        })
+    return result
+
+
+def _candidate_appendix(reviews):
+    def recorded(value, limit=180):
+        text = " ".join(str(value or "").split())
+        return (text[:limit] + ("… (יתר ההיסטוריה בראיית המקור)" if len(text) > limit else "")) or "לא תועד"
+    lines = ["ניתוח נפרד של מועמדי CRM — לא לידים חדשים או רווח מאומת:"]
+    for r in reviews:
+        lines.append(f"• מועמד {r['index']} — {recorded(r['subject'], 100)} ({r['lead_id']}; {r['ref']})"
+                     f" | מצב ושלב רשומים: {recorded(r['status'], 50)}, {recorded(r['stage'], 50)}"
+                     f" | היסטוריה: {recorded(r['history'])}; שיחה אחרונה: {recorded(r['last_contact'], 35)}"
+                     f" | אימות מקור רשום: {recorded(r['source_verification'], 70)}"
+                     f" | התאמה וכדאיות לבדיקה: {r['assessment']}; רווח לא אומת"
+                     f" | חסר: {r['missing']}"
+                     f" | הרשאת פנייה רשומה: {recorded(r['contact_permission'], 55)}; ערוץ לא אומת, אין אישור פנייה"
+                     f" | פעולה רשומה: {recorded(r['recorded_action'], 90)}; מועד רשום: {recorded(r['recorded_due'], 35)}"
+                     f" | צעד פנימי: {r['next_action']}")
+        if r.get("contact_aliases"):
+            lines.append("זהות ערוץ משותפת, בירור אחד בלבד ללא מיזוג או פנייה: " +
+                         "; ".join(f"{a['name']} ({a['id']}; {a['range']})" for a in r["contact_aliases"]))
+    return "\n".join(lines)
+
+
 def _ceo_coverage(source, accepted):
     """Keep material facts and open questions in the exact QA-reviewed draft.
 
@@ -529,6 +651,8 @@ def _ceo_coverage(source, accepted):
 
     report = source.get("project_spec_review")
     research = source.get("public_research")
+    if research is None and source.get("crm_prospecting") is not None:
+        research = {"status": "blocked", "reason": "public_research_not_run"}
     if report:
         missing = unique(report.get("missing"), 12)
         if not missing:
@@ -544,6 +668,8 @@ def _ceo_coverage(source, accepted):
             lines.append("פערי תכולה ונתונים שנמצאו: " + "; ".join(issues))
         if commercial:
             lines.append("תכולה מסחרית שטרם אומתה: " + "; ".join(commercial))
+        first = _project_dependency(report)
+        lines.append("השער הראשון לפי הפערים שנותרו: " + first["gap"] + " — " + first["next_action"])
         lines.append("סדר האימות הפנימי המוצע: הנדסה — מפרט ומידות ייצור אחידים; "
                      "רכש ותמחור — הצעות ספק על תכולה זהה והפרדת ייצור והתקנה; "
                      "ביצוע — מדידה, התקנה, הובלה ואחריות; כספים — עלות מלאה, רזרבה ותנאי תשלום ומכירה; "
@@ -626,6 +752,10 @@ def _traced_ceo_synthesis(event, context, trace_id, source, accepted):
     project_hold = bool(source.get("project_spec_review"))
     try:
         coverage_text = _ceo_coverage(source, accepted)
+        indices = _candidate_indices(source)
+        dependency = _project_dependency(source["project_spec_review"]) if project_hold else None
+        if dependency and dependency["owner_role"] not in accepted:
+            raise ValueError("invalid_ceo_dependency")
         inputs = {r: {k: v[k] for k in ("assessment", "next_action", "missing", "evidence_refs",
                                        "revision_reason", "peer_reply") if k in v} for r, v in accepted.items()}
         raw = _invoke_model("claude_haiku",
@@ -646,14 +776,24 @@ def _traced_ceo_synthesis(event, context, trace_id, source, accepted):
             + (" The exact source-bound coverage will appear in the final draft. "
                "Base your concise priority and dependencies on it; never contradict the gaps or "
                "research status, claim unresolved questions are settled, or omit the needed internal reconciliation."
-               if coverage_text else ""),
+               if coverage_text else "")
+            + (" Return candidate_reviews with exactly one separate assessment (fit and economic potential, not invented profit),"
+               " missing fact and concrete internal next_action per selected CRM index. Read the full record/history; "
+               "ground each judgment in that candidate only. Do not invent consent, evidence or contact routes."
+               if indices else "")
+            + (" The first_dependency is mandatory: owner_role, next_action and followup must exactly match it. "
+               "Do not propose later procurement, negotiation or financial tasks as the first step."
+               if dependency else ""),
             json.dumps({"source": source, "revisions": inputs,
+                        **({"first_dependency": dependency} if dependency else {}),
                         **({"mandatory_coverage": coverage_text} if coverage_text else {})},
                        ensure_ascii=False, separators=(",", ":")),
-            max_tokens=480, timeout=bounded_timeout(OWNER_SPECIALIST_TIMEOUT,
+            max_tokens=800 if indices else 480, timeout=bounded_timeout(OWNER_SPECIALIST_TIMEOUT,
                                                     context.get("owner_model_deadline"), reserve=OWNER_QA_TIMEOUT),
             structured=True, ceo_synthesis=True,
-            ceo_owner_roles=tuple(accepted))
+            ceo_owner_roles=(dependency["owner_role"],) if dependency else tuple(accepted),
+            **({"ceo_candidate_indices": indices} if indices else {}),
+            **({"ceo_dependency": dependency} if dependency else {}))
         output.update(_provider_trace(raw, "claude_haiku"))
         data = json.loads(raw)
         advice = _validated(raw, "ceo", source["allowed_refs"], indexed=True)
@@ -663,6 +803,11 @@ def _traced_ceo_synthesis(event, context, trace_id, source, accepted):
         if not isinstance(followup, str) or not 1 <= len(followup.strip()) <= 120:
             raise ValueError("invalid_ceo_followup")
         _validate_advice_safety(followup, advice["evidence_refs"], None)
+        if dependency and any(data.get(key) != dependency[key] for key in ("owner_role", "next_action", "followup")):
+            raise ValueError("invalid_ceo_dependency")
+        reviews = _candidate_reviews(source, data.get("candidate_reviews")) if indices else []
+        if reviews:
+            coverage_text = "\n".join(filter(None, (coverage_text, _candidate_appendix(reviews))))
         # audit_project_spec returns review_required, not a cleared quote.
         # Bind the mandatory hold into the exact text that QA will review.
         summary = (("החלטה: HOLD — ללא אישור תמחור או ביצוע.\n" if project_hold else "")
@@ -676,7 +821,9 @@ def _traced_ceo_synthesis(event, context, trace_id, source, accepted):
         output.update(status="completed_proposal_only", proposal=advice, owner_role=owner,
                       followup=followup.strip(), message=message, summary=summary,
                       evidence_appendix=appendix, revision_task_ids=revisions,
-                      proposal_sha256=hashlib.sha256(message.encode()).hexdigest(), external_execution=False)
+                      proposal_sha256=hashlib.sha256(message.encode()).hexdigest(), external_execution=False,
+                      **({"candidate_reviews": reviews} if reviews else {}),
+                      **({"first_dependency": dependency} if dependency else {}))
         if project_hold:
             output["decision"] = "hold"
     except Exception as exc:
@@ -743,12 +890,19 @@ def _independent_qa(source, answers, *, timeout=6, structured=False):
                         "Use exact CRM shortlist records and recorded histories; missing history is a gap, not evidence "
                         "of lead quality or an entitlement to contact. An internal verification HOLD with a concrete "
                         "next step may be correct; reject any unsupported claim of ranked demand or profitability.")
+    if source.get("crm_prospecting") is not None:
+        instruction += (" Require the draft to cover each selected CRM index and its actual source exactly once. "
+                        "Check each candidate history, stage, verified vs missing facts, fit, unknown economics, "
+                        "contact permission and concrete internal action against its own record. Reject omission, "
+                        "duplicate or copied unrelated assessments; axis coverage alone is insufficient.")
     if source.get("project_spec_review"):
         instruction += (" The attached source audit is the pricing/specification ground truth. Require comparable "
                         "scope, manufacturing and installation, logistics/reserve, payment timing and negotiation gates. "
                         "Unknown costs must not become zero, profit or a commitment. The reviewed project audit is HOLD. "
                         "Approve a supported HOLD with a concrete internal next action even if facts and peer questions "
-                        "remain unresolved; reject any statement that these gaps are settled.")
+                        "remain unresolved; reject any statement that these gaps are settled. "
+                        "Check the first_dependency against the audit: the first assigned action and owner must satisfy "
+                        "the earliest unresolved prerequisite, not a later gate or premature negotiation.")
     if source.get("deliberation"):
         instruction += (" Compare initial and revised recommendations and explanations. Reject missing "
                         "or unsupported revisions, unresolved material conflicts, or peer opinions "
@@ -1062,7 +1216,7 @@ def run_for_owner_review(event, context, roles, trace_id):
                     "record_scope": "verified_crm_shortlist_contact_redacted", "portfolio_complete": False}
     spec_review = _project_spec_review(event, context) is not None
     prospecting = ((event.get("facts") or {}).get("review_scope") == "prospecting"
-                   and source.get("public_research") is not None)
+                   and (source.get("public_research") is not None or source.get("crm_prospecting") is not None))
     # Focused prospecting/specification use the existing specialist and QA gates.
     # Owner-console portfolio only; retain scheduled and ordinary review budgets.
     # This gate neither grants provider access nor enables paid inference.
@@ -1071,6 +1225,9 @@ def run_for_owner_review(event, context, roles, trace_id):
                     and ((event.get("facts") or {}).get("review_scope") == "portfolio" or spec_review or prospecting)
                     and os.getenv("ASHBEL_OWNER_DELIBERATION_ENABLED", "").lower() == "true")
     synthesis_enabled = os.getenv("ASHBEL_OWNER_CEO_SYNTHESIS_ENABLED", "").lower() == "true"
+    if prospecting and source.get("crm_prospecting") is not None and not (deliberation and synthesis_enabled):
+        return {"status": "blocked", "reason": "prospecting_requires_complete_ceo_synthesis",
+                "specialists": {}, "external_execution": False}
     if spec_review:
         if not (deliberation and synthesis_enabled):
             return {"status": "blocked", "reason": "project_council_requires_deliberation_and_synthesis",
@@ -1145,7 +1302,8 @@ def run_for_owner_review(event, context, roles, trace_id):
         # QA uses the exact newly generated text; the prior draft digest
         # cannot accidentally authorize a replacement.
         qa_source = {**qa_source, "ceo_draft": ceo["message"],
-                     "ceo_draft_sha256": ceo["proposal_sha256"]}
+                     "ceo_draft_sha256": ceo["proposal_sha256"],
+                     **({"first_dependency": ceo["first_dependency"]} if ceo.get("first_dependency") else {})}
     qa = _traced_qa(event, trace_id, qa_source, accepted,
                     **({"deadline": context.get("owner_model_deadline")}
                        if event.get("source_ref") == "ashbelos:owner-console" else {}))

@@ -425,7 +425,7 @@ def test_research_synthesis_candidate_selection_preserves_all_three_axes():
 
 
 @pytest.mark.parametrize("batch", ["blocked", "mixed", "unsearched"])
-@pytest.mark.parametrize("ceo_passed", [True, False])
+@pytest.mark.parametrize("ceo_passed", [True, False, "missing_candidate", "duplicate_candidate"])
 def test_prospecting_ceo_includes_all_axis_decisions_and_peer_questions(monkeypatch, batch, ceo_passed):
     """Replay collected research and specialist messages offline; separate QA
     sees the exact expanded draft, not the short model fields alone."""
@@ -438,6 +438,12 @@ def test_prospecting_ceo_includes_all_axis_decisions_and_peer_questions(monkeypa
     e, ctx = event(), context()
     e["source_ref"] = "ashbelos:owner-console"
     e["facts"].update(review_scope="prospecting", owner_question="בדוק את שלושת צירי ההכנסה")
+    rows = [{"id": f"synthetic-{i}", "name": f"fixture {i}", "city": "פתח תקווה",
+             "range": f"'לידים'!A{i+1}:AE{i+1}", "stage": "שלד", "status": "מעקב",
+             "source_history": f"היסטוריית בדיקה {i}", "contact_permission": "לא מאושר",
+             "source_verification_status": "לא מאומת", "recorded_next_action": f"בדוק מפרט {i}"}
+            for i in range(1, 4)]
+    ctx.update(prospect_records=rows, verified_prospecting_selection={"records_read":3,"eligible":3,"candidates":rows})
     axes = ("private_homes", "residential_buildings", "referral_partners")
     states = (["research_blocked"] * 3 if batch == "blocked" else
               ["candidate_needs_verification", "no_qualified_evidence_in_batch",
@@ -463,6 +469,8 @@ def test_prospecting_ceo_includes_all_axis_decisions_and_peer_questions(monkeypa
             assert hashlib.sha256(draft.encode()).hexdigest() == payload["source"]["ceo_draft_sha256"]
             assert all(label in draft for label in ("בתים פרטיים:", "בנייני מגורים:", "שותפי הפניה:"))
             assert draft.count("פעולה:") == 3
+            assert all(draft.count(f"מועמד {i} —") == 1 and f"היסטוריית בדיקה {i}" in draft
+                       and f"אמת מפרט {i}" in draft for i in range(1, 4))
             assert "12–30 דירות" in draft and "מוכנות הספקים" in draft
             assert draft.count("שאלה פתוחה") == 2 and "מה חסר לאימות?" in draft
             assert "פערים שסימנה מחלקת sales" in draft and "פערים שסימנה מחלקת marketing" in draft
@@ -484,7 +492,14 @@ def test_prospecting_ceo_includes_all_axis_decisions_and_peer_questions(monkeypa
             assert set(kw["ceo_owner_roles"]) == {"sales", "marketing"}
             assert "mandatory_coverage" in payload
             assert set(payload["source"]["deliberation"]["questions"]) == {"sales", "marketing"}
-            data.update(owner_role="sales", followup="בדיקת הצורך")
+            assert kw["ceo_candidate_indices"] == [1, 2, 3]
+            data.update(owner_role="sales", followup="בדיקת הצורך", candidate_reviews=[
+                {"index":i,"assessment":f"מתאים לבדיקה {i}","missing":f"מפרט {i}","next_action":f"אמת מפרט {i}"}
+                for i in range(1, 4)])
+            if ceo_passed == "missing_candidate":
+                data["candidate_reviews"].pop()
+            elif ceo_passed == "duplicate_candidate":
+                data["candidate_reviews"][2]["index"] = 2
         elif kw.get("revision_review"):
             phases.append("revision")
             data.update(revision_reason="נדרש מקור", reply_status="unresolved", reply="חסר מקור לצורך")
@@ -494,6 +509,11 @@ def test_prospecting_ceo_includes_all_axis_decisions_and_peer_questions(monkeypa
         return json.dumps(data)
     monkeypatch.setattr(ai, "_invoke_model", invoke)
     result = ai.run_for_owner_review(e, ctx, ["sales", "marketing"], "trace-prospecting")
+    if isinstance(ceo_passed, str):
+        assert phases == ["initial", "initial", "revision", "revision", "ceo"]
+        assert result["status"] == "unverified"
+        assert result["deliberation"]["ceo_synthesis"]["validation_code"] == "invalid_ceo_candidate_coverage"
+        return
     assert phases == ["initial", "initial", "revision", "revision", "ceo", "qa"]
     proposal = result["deliberation"]["ceo_synthesis"]
     assert result["qa"]["ceo_draft_sha256"] == proposal["proposal_sha256"]
@@ -511,7 +531,7 @@ def test_ceo_coverage_rejects_unlinked_question_instead_of_inventing_answer():
         ai._ceo_coverage(source, accepted)
 
 
-@pytest.mark.parametrize("failure", [None, "ceo_timeout", "qa_rejected", "reused_receipt", "disabled"])
+@pytest.mark.parametrize("failure", [None, "ceo_timeout", "qa_rejected", "reused_receipt", "disabled", "wrong_first_task"])
 def test_project_six_specialists_revisions_ceo_qa_and_hold(monkeypatch, failure):
     """Real provider adapter with a local fake transport, no paid request."""
     import hashlib
@@ -572,14 +592,18 @@ def test_project_six_specialists_revisions_ceo_qa_and_hold(monkeypatch, failure)
         assert source["project_spec_review"] == report
         if ceo:
             assert set(raw["revisions"]) == set(roles)
-            assert set(schema["properties"]["owner_role"]["enum"]) == set(roles)
+            assert schema["properties"]["owner_role"]["enum"] == ["engineering"]
+            assert raw["first_dependency"]["owner_role"] == "engineering"
             assert all(gap in raw["mandatory_coverage"] for gap in report["missing"])
             assert len(source["deliberation"]["questions"]) == 6
             if failure == "ceo_timeout":
                 raise TimeoutError("owner_model_budget_exhausted")
             data = {"assessment": "נדרש מפרט שקול", "next_action": "אימות פנימי",
                     "missing": ["התקנה"], "evidence_index": 1,
-                    "owner_role": "engineering", "followup": "בדוק תכולה ותנאי תשלום"}
+                    "owner_role": "engineering", "followup": raw["first_dependency"]["followup"]}
+            data["next_action"] = raw["first_dependency"]["next_action"]
+            if failure == "wrong_first_task":
+                data["next_action"] = "התחל משא ומתן"
         elif is_qa:
             assert len(raw["specialists"]) == 6
             assert source["ceo_draft"].startswith("החלטה: HOLD")
@@ -623,10 +647,11 @@ def test_project_six_specialists_revisions_ceo_qa_and_hold(monkeypatch, failure)
     assert observed[:12] == ["first"] * 6 + ["revision"] * 6
     assert reserves[:12] == [58] * 6 + [38] * 6
     assert result["external_execution"] is False
-    if failure == "ceo_timeout":
+    if failure in {"ceo_timeout", "wrong_first_task"}:
         assert observed[-1] == "ceo" and "qa" not in observed
         assert receipt["status"] == "blocked_ceo_synthesis"
-        assert receipt["ceo_synthesis"]["validation_code"] == "owner_model_budget_exhausted"
+        assert receipt["ceo_synthesis"]["validation_code"] == (
+            "owner_model_budget_exhausted" if failure == "ceo_timeout" else "invalid_ceo_dependency")
     else:
         assert observed[-2:] == ["ceo", "qa"] and reserves[-2:] == [18, 0]
         assert receipt["status"] == ({"qa_rejected": "ceo_reconciliation_required",

@@ -178,6 +178,37 @@ def goal_progress(context, spec, priorities):
                         "verified_actual": None, "owner": owner,
                         "next_action": action, "internal_due": deadline.isoformat(),
                         "weekly_target": "אסמכתה מתאימה או חסם מתועד; ללא יעד כמותי מומצא"}
+    # The report has to tell the owner what to do, even when no customer
+    # task is actionable. This is a projection into the existing event only,
+    # not a second task queue or a claim of calendar/external execution.
+    daily_actions = [{**item, "execution": "internal_review_only",
+                      "calendar_status": "owner_requirement_and_readback_unverified"}
+                     for item in items]
+    if not daily_actions:
+        # A missing financial baseline is a substantive internal task, not
+        # a fabricated customer follow-up. Link to the recorded metric only.
+        for metric in ("actual_profit", "cashflow", "contracts", "collected"):
+            row = metrics[metric]
+            if row["ref"]:
+                daily_actions.append({"ref": row["ref"], "owner": row["owner"],
+                    "internal_due": (today if today <= thursday else sunday + timedelta(days=7)).isoformat(),
+                    "recorded_due": "לא תועד", "recorded_status": row["state"],
+                    "deliverable": row["weekly_target"], "next_action": row["next_action"],
+                    "execution": "internal_review_only", "outreach_authorized": False,
+                    "calendar_status": "owner_requirement_and_readback_unverified"})
+                break
+    day_plan = {
+        "status": "source_bound_internal_plan" if daily_actions else "blocked_no_source_bound_action",
+        "date": today.isoformat(), "source_fingerprint": fingerprint,
+        "source_version": context["source_version"], "spec_revision": spec["revision"],
+        "actions": daily_actions,
+        "business_execution_verified": False,
+        "channel_readiness": {
+            "calendar": {"status": "live_readback_unverified", "next_gate": "owner_calendar_permission_and_existing_event_readback"},
+            "gmail": {"status": "live_readback_unverified", "next_gate": "server_readonly_mailbox_identity"},
+            "whatsapp": {"status": "live_readback_unverified", "next_gate": "business_number_binding_and_signed_webhook"},
+        },
+    }
     pipeline = context.get("pipeline_counts") or {}
     review = context.get("lead_review") or {}
     pipeline_valid = (set(pipeline) == {"חדש", "מעקב", "אין מענה", "בטיפול", "הצעה נשלחה", "אחר"}
@@ -194,7 +225,7 @@ def goal_progress(context, spec, priorities):
         "baseline_due": "2026-12-31", "intermediate_due": "2027-02-15",
         "monthly_profit_goal_ils": 100000, "goal_date": "2027-05-10",
         "dashboard_target_matches_policy": target_matches, "monthly_profit_actual_ils": None,
-        "profit_gap_ils": None, "daily_priorities": items,
+        "profit_gap_ils": None, "daily_priorities": items, "daily_action_plan": day_plan,
         "weekly_review": {
             "week_start": sunday.isoformat(), "week_end": thursday.isoformat(),
             "metrics": metrics, "conversion_rate": None,

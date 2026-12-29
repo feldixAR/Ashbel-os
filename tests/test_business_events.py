@@ -1116,7 +1116,24 @@ def test_scheduled_goal_review_persists_once_and_qa_rejects_invented_profit(monk
     replay = run_management_review(source)
     assert replay["duplicate"] and replay["event_id"] == receipt["event_id"]
     assert replay["goal_review"] == receipt["goal_review"]
+    plan = receipt["daily_work_plan"]
+    assert plan["readback_verified"] and plan["qa_passed"]
+    assert plan["business_execution_verified"] is False
+    assert plan["status"] == "source_bound_internal_plan"
+    assert len(plan["actions"]) == 1 and plan["actions"][0]["execution"] == "internal_review_only"
+    assert all(r["status"] == "live_readback_unverified" for r in plan["channel_readiness"].values())
+    assert replay["daily_work_plan"] == plan
+    assert receipt["business_acceptance"] is False
     assert rt.get_event(receipt["event_id"])["output"]["ceo_decision"]["goal_progress"] == progress
+    # Browser not involved: consecutive scheduled occurrences and replay.
+    for day in (28, 29, 30, 31):
+        later = {**source, "fetched_at": f"2026-12-{day}T07:30:00+02:00", "as_of_date_il":f"2026-12-{day}"}
+        next_receipt = run_management_review(later)
+        assert next_receipt["event_id"] != receipt["event_id"]
+        assert next_receipt["daily_work_plan"]["date"] == later["as_of_date_il"]
+        assert next_receipt["source_comparison"]["state"] == "compared"
+        assert next_receipt["business_acceptance"] is False
+        assert run_management_review(later)["duplicate"]
     from copy import deepcopy
     forged = deepcopy(out["ceo_decision"])
     forged["goal_progress"]["monthly_profit_actual_ils"] = 50000

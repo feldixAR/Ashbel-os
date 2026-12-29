@@ -105,11 +105,17 @@ def previous_management_snapshot(slot):
         row = (s.query(BusinessEventModel)
                .filter(BusinessEventModel.business_id == tenant(),
                        BusinessEventModel.source == "scheduled_management",
-                       BusinessEventModel.source_event_id < f"daily-plan:{slot}")
+                       BusinessEventModel.source_event_id < f"daily-plan:{slot}",
+                       BusinessEventModel.source_event_id.like("daily-plan:%"),
+                       BusinessEventModel.status == "analyzed")
                .order_by(BusinessEventModel.source_event_id.desc()).first())
         if row is None:
             return None
         facts = row.facts or {}
+        output = row.output or {}
+        if (not row.trace_id or not (output.get("independent_auditor") or {}).get("passed")
+                or output.get("source_fingerprint") != facts.get("snapshot_sha256")):
+            return None
         return {"event_id": row.id, "source_event_id": row.source_event_id,
                 "source_version": facts.get("source_version"),
                 "snapshot_sha256": facts.get("snapshot_sha256"),
