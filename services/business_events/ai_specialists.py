@@ -191,7 +191,7 @@ def _failure_details(exc):
             "invalid_missing_fields", "invalid_source_reference", "unsupported_outbound_or_money_claim",
             "unsupported_outbound_claim", "unverified_currency_claim", "invalid_revision_reason",
             "invalid_peer_reply", "invalid_peer_question", "invalid_ceo_assignment",
-            "invalid_ceo_coverage_source",
+            "invalid_ceo_coverage_source", "invalid_ceo_owner_role", "invalid_ceo_followup",
             "invalid_qa_result", "invalid_ceo_qa_result", "openai_request_budget_exceeded",
             "owner_model_budget_exhausted", "openai_pilot_lifetime_limit",
             "openai_pilot_budget_ledger_unverified", "openai_pilot_durable_budget_unavailable",
@@ -636,7 +636,8 @@ def _traced_ceo_synthesis(event, context, trace_id, source, accepted):
             "Return assessment, next_action, missing, evidence_index, owner_role, followup. "
             "Use exactly one role key from revisions for owner_role, not a translated name. "
             "Hebrew: at most 55 characters each for assessment and next_action, "
-            "at most three missing items of 30 characters each, and at most 120 characters for followup. "
+            "at most three missing items of 30 characters each. Followup is a single short internal task, "
+            "prefer 40–80 characters and never more than 120. Do not repeat the assessment or next_action. "
             "No amounts, URLs, external contact, commitment or write."
             + (" This project source audit requires HOLD regardless of peer consensus. "
                "Identify the actual missing equivalent scope, cost and payment evidence, and "
@@ -652,13 +653,15 @@ def _traced_ceo_synthesis(event, context, trace_id, source, accepted):
             max_tokens=480, timeout=bounded_timeout(OWNER_SPECIALIST_TIMEOUT,
                                                     context.get("owner_model_deadline"), reserve=OWNER_QA_TIMEOUT),
             structured=True, ceo_synthesis=True,
-            ceo_owner_roles=tuple(accepted) if project_hold else None)
+            ceo_owner_roles=tuple(accepted))
         output.update(_provider_trace(raw, "claude_haiku"))
         data = json.loads(raw)
         advice = _validated(raw, "ceo", source["allowed_refs"], indexed=True)
         owner, followup = data.get("owner_role"), data.get("followup")
-        if owner not in accepted or not isinstance(followup, str) or not 1 <= len(followup.strip()) <= 120:
-            raise ValueError("invalid_ceo_assignment")
+        if not isinstance(owner, str) or owner not in accepted:
+            raise ValueError("invalid_ceo_owner_role")
+        if not isinstance(followup, str) or not 1 <= len(followup.strip()) <= 120:
+            raise ValueError("invalid_ceo_followup")
         _validate_advice_safety(followup, advice["evidence_refs"], None)
         # audit_project_spec returns review_required, not a cleared quote.
         # Bind the mandatory hold into the exact text that QA will review.

@@ -194,6 +194,7 @@ def test_owner_council_two_pass_offline_provider_and_persisted_receipts(monkeypa
                 assert "CEO proposal" in source["source"]["ceo_draft"]
                 data.update(ceo_passed=failure != "synthesis_qa", ceo_reason="fixture synthesis review")
         elif synthesis:
+            assert set(schema["properties"]["owner_role"]["enum"]) == set(roles)
             assert set(source["revisions"]) == set(roles)
             assert all(v["revision_reason"] for v in source["revisions"].values())
             data = {"assessment": "CEO proposal", "next_action": "internal review", "missing": [],
@@ -477,6 +478,7 @@ def test_prospecting_ceo_includes_all_axis_decisions_and_peer_questions(monkeypa
                 "missing": ["חסר מקור"], "evidence_index": 1}
         if kw.get("ceo_synthesis"):
             phases.append("ceo")
+            assert set(kw["ceo_owner_roles"]) == {"sales", "marketing"}
             assert "mandatory_coverage" in payload
             assert set(payload["source"]["deliberation"]["questions"]) == {"sales", "marketing"}
             data.update(owner_role="sales", followup="בדיקת הצורך")
