@@ -268,6 +268,40 @@ def _payload(event, context):
                 "owner": str(item.get("owner", ""))[:80],
                 "ref": ref,
             })
+    prospecting = context.get("verified_prospecting_selection")
+    prospecting_context = None
+    if (event.get("facts") or {}).get("review_scope") == "prospecting" and isinstance(prospecting, dict):
+        known = {r["id"]: r for r in context.get("prospect_records", []) if r.get("id")}
+        selected = prospecting.get("candidates") or []
+        if len(selected) > 3 or any(known.get(r.get("id")) != r for r in selected):
+            raise ValueError("prospecting_source_selection_mismatch")
+        if selected:
+            refs, evidence = [], []
+            def safe(value):
+                return _PRIVATE_CONTACT.sub("[contact omitted]", str(value or ""))
+            for row in selected:
+                ref = row.get("range")
+                if not isinstance(ref, str) or not ref.startswith("'לידים'!"):
+                    raise ValueError("prospecting_source_reference_missing")
+                refs.append(ref)
+                history = safe(row.get("source_history"))
+                evidence.append({"index": len(refs), "ref": ref, "subject": safe(row.get("name")),
+                                 "lead_id": safe(row.get("id")), "city": safe(row.get("city")),
+                                 "status": safe(row.get("status")), "stage": safe(row.get("stage")),
+                                 "work_type": safe(row.get("work_type")), "relevance": safe(row.get("relevance")),
+                                 "history": history, "history_status": "recorded" if history else "missing",
+                                 "action": safe(row.get("recorded_next_action")),
+                                 "due": safe(row.get("recorded_followup")),
+                                 "last_contact": safe(row.get("recorded_last_contact")),
+                                 "contact_permission": safe(row.get("contact_permission")),
+                                 "source_verification": safe(row.get("source_verification_status"))})
+            if len(json.dumps(evidence, ensure_ascii=False, separators=(",", ":"))) > 10500:
+                raise ValueError("prospecting_source_history_budget_exceeded")
+        prospecting_context = {"records_read": prospecting.get("records_read"),
+                               "eligible_for_review": prospecting.get("eligible"),
+                               "shortlist_count": len(selected),
+                               "ranking_basis": "CRM status, relevance and project-fit screening only; not verified profitability, demand, consent or portfolio-wide ranking.",
+                               "outreach_authorized": False}
     rules = context.get("governing_spec") or {}
     research = context.get("public_opportunity_research")
     return {
@@ -281,6 +315,7 @@ def _payload(event, context):
         "scope": (event.get("facts") or {}).get("review_scope"),
         "owner_question": str((event.get("facts") or {}).get("owner_question") or "")[:1800 if event.get("source_ref") == "ashbelos:owner-console" else 650],
         "items": evidence, "allowed_refs": refs,
+        **({"crm_prospecting": prospecting_context} if prospecting_context is not None else {}),
         **({"project_spec_review": _project_spec_review(event, context)}
            if _project_spec_review(event, context) is not None else {}),
         **({"public_research": {"status": research.get("status"), "reason": research.get("reason"),
@@ -653,6 +688,43 @@ def _traced_ceo_synthesis(event, context, trace_id, source, accepted):
     return output
 
 
+def _compact_qa_value(value):
+    """Lossless compact representation of repeated object keys for a large QA packet."""
+    if isinstance(value, dict):
+        return {k: _compact_qa_value(v) for k, v in value.items()}
+    if isinstance(value, list):
+        if len(value) > 1 and all(isinstance(row, dict) for row in value):
+            keys = list(value[0])
+            if keys and all(set(row) == set(keys) for row in value):
+                packed = {"columns": keys, "rows": [[_compact_qa_value(row[k]) for k in keys] for row in value]}
+                if len(json.dumps(packed, ensure_ascii=False, separators=(",", ":"))) < len(json.dumps(value, ensure_ascii=False, separators=(",", ":"))):
+                    return packed
+        return [_compact_qa_value(v) for v in value]
+    return value
+
+
+def _qa_prompt(source, answers):
+    payload = {"source": source, "specialists": answers}
+    exact = json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
+    if len(exact) <= 24000:
+        return exact, False
+    # Preserve every value, source reference, prior/revised fact and exact
+    # CEO draft. For long reports only, avoid repeating table keys and
+    # provider transport metadata already verified server-side.
+    material_keys = ("role", "status", "assessment", "next_action", "missing", "evidence_refs",
+                     "revision_reason", "peer_reply", "peer_question", "task_id", "provider_response_id")
+    payload["specialists"] = {role: {k: v[k] for k in material_keys if k in v}
+                               for role, v in answers.items()}
+    compact_source = dict(source)
+    if isinstance(source.get("project_spec_review"), dict):
+        compact_source["project_spec_review"] = _compact_qa_value(source["project_spec_review"])
+    payload["source"] = compact_source
+    compact = json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
+    if len(compact) > 24000:
+        raise ValueError("openai_request_budget_exceeded")
+    return compact, True
+
+
 def _independent_qa(source, answers, *, timeout=6, structured=False):
     if not answers:
         return {"passed": False, "reason": "no_verified_specialists"}
@@ -664,7 +736,10 @@ def _independent_qa(source, answers, *, timeout=6, structured=False):
     if source.get("public_research") is not None:
         instruction += (" Public research results are screened candidates only. Assess whether the advice correctly "
                         "distinguishes screened candidates from independently verified leads, without inventing contacts, "
-                        "RFQs, or actions. A blocker must not be presented as success.")
+                        "RFQs, or actions. A blocker must not be presented as success. "
+                        "Use exact CRM shortlist records and recorded histories; missing history is a gap, not evidence "
+                        "of lead quality or an entitlement to contact. An internal verification HOLD with a concrete "
+                        "next step may be correct; reject any unsupported claim of ranked demand or profitability.")
     if source.get("project_spec_review"):
         instruction += (" The attached source audit is the pricing/specification ground truth. Require comparable "
                         "scope, manufacturing and installation, logistics/reserve, payment timing and negotiation gates. "
@@ -698,9 +773,11 @@ def _independent_qa(source, answers, *, timeout=6, structured=False):
             instruction += (" The CEO draft must account for material revised recommendations and "
                             "question answers; reject it if these require reconciliation.")
     try:
+        prompt, compact = _qa_prompt(source, answers)
+        if compact:
+            instruction += (" In compact evidence tables, columns name each field and each rows array is one full record in that order; read all values. Transport metadata is checked separately. The CEO draft and digest are unchanged.")
         raw = _invoke_model(
-            "claude_sonnet", instruction,
-            json.dumps({"source": source, "specialists": answers}, ensure_ascii=False, separators=(",", ":")),
+            "claude_sonnet", instruction, prompt,
             max_tokens=OWNER_QA_TOKENS if structured else 190, timeout=timeout,
             **({"structured": True, "draft_review": review_draft} if structured else {}),
         )
@@ -973,6 +1050,9 @@ def run_for_owner_review(event, context, roles, trace_id):
         qa_source = {**source, "ceo_draft": draft, "ceo_draft_sha256": draft_digest,
                      "selected_live_records": records, "verified_tool_receipts": receipts,
                      "coverage": coverage}
+    if source.get("crm_prospecting") is not None:
+        coverage = {**coverage, "reviewed_refs": source["allowed_refs"], "selected_roles": selected,
+                    "record_scope": "verified_crm_shortlist_contact_redacted", "portfolio_complete": False}
     spec_review = _project_spec_review(event, context) is not None
     prospecting = ((event.get("facts") or {}).get("review_scope") == "prospecting"
                    and source.get("public_research") is not None)

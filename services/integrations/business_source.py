@@ -451,6 +451,12 @@ def interpret_snapshot(payload: dict, spreadsheet_id: str, fetched_at: str) -> d
          "work_type": row.get("סוג עבודה שזוהה", ""),
          "relevance": row.get("דירוג רלוונטיות", ""),
          "source_url": row.get("קישור למקור", ""),
+         "source_history": row.get("סיכום ומעקב", ""),
+         "recorded_next_action": row.get("פעולה הבאה", ""),
+         "recorded_followup": row.get("תאריך פעולה", ""),
+         "recorded_last_contact": row.get("תאריך שיחה אחרונה", ""),
+         "contact_permission": row.get("הרשאת פנייה", ""),
+         "source_verification_status": row.get("סטטוס אימות מקור", ""),
          **({"reply_receipts": re.findall(r"\[ashbel-wa-reply:[0-9a-f]{64}\]", row.get("סיכום ומעקב",""))}
             if "[ashbel-wa-reply:" in row.get("סיכום ומעקב","") else {}),
          "range": f"'לידים'!A{row['_row']}:AE{row['_row']}"}

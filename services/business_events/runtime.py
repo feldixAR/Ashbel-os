@@ -498,6 +498,10 @@ def process_event(event_id, context=None, clock=None):
             try:
                 from services.business_events.ai_specialists import run_for_owner_review
                 ai_context = {**context, "public_opportunity_research": public_research} if public_research is not None else context
+                if event_scope == "prospecting":
+                    # Bind the exact audited shortlist, not unrelated portfolio
+                    # work, to specialist and independent QA input.
+                    ai_context = {**ai_context, "verified_prospecting_selection": decision.get("prospecting", {})}
                 ai_specialists = run_for_owner_review(event, ai_context, selected_roles, trace_id)
             except Exception as exc:
                 ai_specialists = {'status': 'unverified', 'error_code': type(exc).__name__,
