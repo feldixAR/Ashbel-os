@@ -39,8 +39,11 @@ def _identity(areas, today, axis="all", revision=PROMPT_REVISION):
 def _public_signal(signal):
     # Do not retain private names/contacts from a provider result which violates
     # the public-only search contract. The live source screening remains stricter.
-    return not re.search(r"[\w.+-]+@[\w.-]+\.[A-Za-z]{2,}|(?:\+?972|0)[-\s]?\d(?:[-\s]?\d){7,9}",
-                         " ".join(str(value) for value in signal.values()))
+    # Scan each field separately: two adjacent ISO dates previously formed
+    # a false telephone match across the field boundary (026-12-02 2026).
+    # Real contact details in any field still fail closed.
+    pattern = r"[\w.+-]+@[\w.-]+\.[A-Za-z]{2,}|(?:\+?972|0)[-\s]?\d(?:[-\s]?\d){7,9}"
+    return not any(re.search(pattern, str(value)) for value in signal.values())
 
 
 def _restore(data):

@@ -561,6 +561,8 @@ def interpret_snapshot(payload: dict, spreadsheet_id: str, fetched_at: str) -> d
          "work_type": row.get("סוג עבודה שזוהה", ""),
          "relevance": row.get("דירוג רלוונטיות", ""),
          "source_url": row.get("קישור למקור", ""),
+         "source_category": row.get("קטגוריית מקור", ""),
+         "recorded_need": row.get("מה ביקש", ""),
          "source_history": row.get("סיכום ומעקב", ""),
          "recorded_next_action": row.get("פעולה הבאה", ""),
          "recorded_followup": row.get("תאריך פעולה", ""),

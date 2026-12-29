@@ -494,7 +494,8 @@ def test_prospecting_ceo_includes_all_axis_decisions_and_peer_questions(monkeypa
             assert set(payload["source"]["deliberation"]["questions"]) == {"sales", "marketing"}
             assert kw["ceo_candidate_indices"] == [1, 2, 3]
             data.update(owner_role="sales", followup="בדיקת הצורך", candidate_reviews=[
-                {"index":i,"assessment":f"מתאים לבדיקה {i}","missing":f"מפרט {i}","next_action":f"אמת מפרט {i}"}
+                {"index":i,"assessment":f"מתאים לבדיקה {i}","missing":f"מפרט {i}","next_action":f"אמת מפרט {i}",
+                 "basis_field":"action","basis_quote":f"מפרט {i}"}
                 for i in range(1, 4)])
             if ceo_passed == "missing_candidate":
                 data["candidate_reviews"].pop()
@@ -517,6 +518,7 @@ def test_prospecting_ceo_includes_all_axis_decisions_and_peer_questions(monkeypa
     assert phases == ["initial", "initial", "revision", "revision", "ceo", "qa"]
     proposal = result["deliberation"]["ceo_synthesis"]
     assert result["qa"]["ceo_draft_sha256"] == proposal["proposal_sha256"]
+    assert all(f"אמת מפרט {i}" in proposal["summary"] for i in range(1, 4))
     assert result["status"] == ("qa_verified_advice_only" if ceo_passed else "unverified")
     assert result["external_execution"] is False
 

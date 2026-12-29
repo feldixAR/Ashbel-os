@@ -372,10 +372,23 @@ def process_event(event_id, context=None, clock=None):
             lines = [f"סיננתי {selection['records_read']} רשומות קיימות ב־CRM."
                      f" נמצאו {selection['eligible']} מועמדים לבדיקה פנימית"
                      + (f" לפי אזור: {', '.join(areas)}." if areas else ".")]
+            from services.business_events.owner_decisions import _public_text
+            lines.append("סינון מקור בלבד, לא דירוג עסקאות מאומת:")
             for record in selection["candidates"]:
+                stage = _public_text(record.get("stage") or "שלב לא ידוע", 70)
+                work_type = _public_text(record.get("work_type") or "סוג עבודה לא תועד", 100)
+                need = _public_text(record.get("recorded_need") or "", 150)
                 lines.append(f"• {record['name']} · {record['area'] or record['city'] or 'אזור לא ידוע'}"
-                             f" · {record['stage'] or 'שלב לא ידוע'}")
-            lines.append("הצעד הבא: לבדוק שהפרויקט עדיין פעיל ושיש צורך באלומיניום.")
+                             f" · {stage} · {work_type} ({record.get('range') or 'אסמכתה לא תועדה'})")
+                if need:
+                    lines.append("  בקשה רשומה: " + need)
+                if record.get("contact_aliases"):
+                    lines.append("  לבדיקה פנימית: בירור זהות הערוץ המשותף ושיוך הפרויקטים פעם אחת, ללא פנייה.")
+                elif re.search(r"חלונ|ויטרינ|אלומיניום|תריס", work_type):
+                    lines.append(f"  לבדיקה פנימית: לאתר אסמכתת מפרט ל־{work_type} בשלב {stage} ולוודא שהצורך עדיין פתוח.")
+                else:
+                    lines.append(f"  לבדיקה פנימית: לברר ברשומת המקור אם בשלב {stage} תועד צורך בחלונות או ויטרינות מעבר ל־{work_type}.")
+            lines.append("לא אומתו צורך מסחרי, רווח או זכאות לפנייה. אין לבצע חיוג על סמך הסינון.")
             lines.append("איתור מחוץ ל־CRM דורש מקור חיפוש מחובר או רשימת מועמדים. "
                          "פנייה דורשת אישור נפרד.")
             decision.update(code="screen_existing_prospects", review_scope="prospecting",

@@ -731,6 +731,16 @@ def _source_project_audit(message, *, source=None, context=None):
     audit_detail = detail
     summary_lines = lines[:2] + [line for line in lines[2:] if line.startswith("השוואה ") or "סכום מקור בלבד" in line]
     summary_lines.append(f"{len(report['recorded_gaps'])} פערים רשומים; אין לחשב הפרש מחיר, רווח או מחיר מחייב לפני מפרט שקול, עלות מלאה ותנאי תשלום מאומתים.")
+    # Preserve a material first source gate even when the independent model
+    # review is rejected; this is a recorded prerequisite, not CEO approval.
+    from services.business_events.ai_specialists import _project_dependency
+    try:
+        dependency = _project_dependency(report)
+    except ValueError:
+        dependency = {}
+    if dependency.get("source_ref"):
+        summary_lines.append("HOLD — שער מקור לפני תמחור: " + dependency["next_action"]
+                             + " (" + dependency["source_ref"] + "). " + dependency["followup"] + ".")
     detail = _URL.sub("[קישור הוסר]", _PRIVATE.sub("[פרטי קשר הוסרו]", "\n".join(summary_lines)))
     result = {"intent": "owner_source_project_audit", "source_read_only": True,
               "pricing_source_version": report["pricing_source_version"],

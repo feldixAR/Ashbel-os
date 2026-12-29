@@ -512,3 +512,68 @@ class ResearchFailureReceiptTest(unittest.TestCase):
                 research_once(AREA, TODAY, fetch, axis="referral_partners")
             self.assertEqual(str(old.exception), "public_research_already_attempted_current_scope")
             fetch.assert_called_once()
+
+    def test_next_permitted_cycle_reuses_valid_sources_for_both_blocked_axes(self):
+        """Old failure receipts remain closed; a new permitted scope can qualify
+        a consulted public source once, then reuse it without another search."""
+        import sys
+        from contextlib import contextmanager
+        from services.business_events.research_receipt import research_once, recently_reviewed
+        rows = {}
+        @contextmanager
+        def get_session():
+            yield NS(get=lambda model, ident: rows.get(ident), add=lambda row: rows.update({row.id: row}))
+        modules = {"services.storage.db": NS(get_session=get_session),
+                   "services.storage.models.task": NS(TaskModel=NS),
+                   "sqlalchemy.exc": NS(IntegrityError=type("IntegrityError", (Exception,), {}))}
+        next_day = TODAY + dt.timedelta(days=1)
+        partner = {**SIGNAL, "kind": "referral_partner", "project_name": "פיקוח בדיקה",
+                   "project_stage": "פיקוח בנייה", "source_url": "https://example.test/partner",
+                   "evidence_text": "פיקוח בדיקה פיקוח בנייה פרטית בפתח תקווה"}
+        with patch.dict(sys.modules, modules), patch.dict("os.environ", self.opts), \
+             patch("services.business_events.openai_responses._settle"):
+            for axis, signal in (("residential_buildings", SIGNAL), ("referral_partners", partner)):
+                trace = {"provider_response_id": "old_" + axis, "research_tool_receipt": {"count_status": "excess"}}
+                fail = MagicMock(side_effect=ProviderResponseError(trace, "openai_research_tool_missing_or_excess"))
+                with self.assertRaises(ProviderResponseError):
+                    research_once(AREA, TODAY, fail, axis=axis)
+                with self.assertRaises(ProviderResponseError) as replay:
+                    research_once(AREA, TODAY, fail, axis=axis)
+                self.assertTrue(replay.exception.receipt_reused)
+                fail.assert_called_once()
+                with self.assertRaises(ProviderAccessBlocked):
+                    research_once(AREA, next_day, fail, axis=axis, can_fetch=lambda: False)
+                fail.assert_called_once()
+                signal = {**signal, "observed_date": next_day.isoformat()}
+                self.response.output_text = json.dumps({"signals": [signal]})
+                self.response.output = [
+                    NS(type="web_search_call", id="fixture_tool_" + axis, status="completed",
+                       action=NS(type="search", sources=[NS(url=signal["source_url"])]))]
+                self.create.reset_mock()
+                fetch = MagicMock(side_effect=lambda: research_public_opportunities(
+                    AREA, next_day, client_factory=self.factory, axis=axis,
+                    recent=recently_reviewed(AREA, next_day, axis=axis)))
+                receipt = research_once(AREA, next_day, fetch, axis=axis, can_fetch=lambda: True)
+                self.assertEqual(receipt["consulted_urls"], {signal["source_url"]})
+                self.assertEqual(receipt["search_calls"], 1)
+                self.assertEqual(self.create.call_args.kwargs["max_tool_calls"], 2)
+                reused = research_once(AREA, next_day, fetch, axis=axis, can_fetch=lambda: False)
+                self.assertTrue(reused["reused"])
+                self.assertEqual(reused["search_calls"], 0)
+                self.assertEqual(reused["source_search_calls"], 1)
+                fetch.assert_called_once()
+                self.create.assert_called_once()
+                result = review_public_opportunities(context(), reused["signals"], AREA, today=next_day,
+                                                    consulted_urls=reused["consulted_urls"])
+                self.assertEqual(len(result["candidates"]), 1, result)
+                self.assertEqual(result["candidates"][0]["revenue_axis"], axis)
+                self.assertEqual(result["verified_new_leads"], 0)
+                self.assertFalse(result["crm_written"])
+                self.assertFalse(result["sent_outreach"])
+            self.assertEqual(sorted(r.status for r in rows.values()), ["done", "done", "failed", "failed"])
+
+    def test_receipt_privacy_filter_keeps_dates_but_rejects_contact_details(self):
+        from services.business_events.research_receipt import _public_signal
+        self.assertTrue(_public_signal(SIGNAL))
+        self.assertFalse(_public_signal({**SIGNAL, "evidence_text": "בדיקה 050-123-4567"}))
+        self.assertFalse(_public_signal({**SIGNAL, "evidence_text": "בדיקה fixture@example.test"}))

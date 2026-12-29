@@ -9,13 +9,14 @@ def source():
             "items": [{"index": i, "ref": f"'לידים'!A{i+1}:AE{i+1}",
                        "lead_id": f"L{i}", "subject": f"Fixture {i}", "stage": "שלד",
                        "history": f"דיווח {i}", "source_verification": "לא מאומת",
-                       "contact_permission": "לא מאושר", "action": "בדוק מפרט"}
+                       "contact_permission": "לא מאושר", "action": f"בדוק מפרט {i}"}
                       for i in range(1, 4)]}
 
 
 def reviews():
     return [{"index": i, "assessment": f"בדיקת התאמה {i}",
-             "missing": f"מפרט {i}", "next_action": f"אמת מפרט {i}"} for i in range(1, 4)]
+             "missing": f"מפרט {i}", "next_action": f"אמת מפרט {i}",
+             "basis_field": "action", "basis_quote": f"מפרט {i}"} for i in range(1, 4)]
 
 
 @pytest.mark.parametrize("indices", [[1], [1, 1, 3], [1, 2, 4], []])
@@ -72,3 +73,78 @@ def test_crm_aliases_do_not_merge_records_or_duplicate_shortlist_action():
     assert screened["records_read"] == 2 and len(screened["candidates"]) == 1
     assert len(screened["candidates"][0]["contact_aliases"]) == 2
     assert screened["outreach_authorized"] is False
+
+
+def test_rejects_one_generic_task_repeated_for_distinct_candidates():
+    """The live QA rejected a review missing individual candidate actions."""
+    rows = [dict(r, next_action="לאמת צורך באלומיניום בשלב שלד",
+                 basis_field="stage", basis_quote="שלד")
+            for r in reviews()]
+    with pytest.raises(ValueError, match="invalid_ceo_candidate_coverage"):
+        ai._candidate_reviews(source(), rows)
+
+
+# Exact material source gap read from pricing workbook, not a model opinion.
+MAOZ_GAP = {
+    "part": "9",
+    "gap": "סתירת רוחב בעמ׳ 9 בתוכנית, 130 ס״מ בשדה המידות מול 200 ס״מ בשרטוט. גובה 2200 מול 2220; ארגז 0 מול 280",
+    "action": "נדרש אישור רוחב מהמתכנן לפני תמחור. לא הוכרע; מידת תכנון אינה מידת ייצור",
+    "ref": "פערי מפרט!A12:G12",
+}
+
+
+def test_first_dependency_uses_actual_recorded_designer_blocker():
+    result = ai._project_dependency({"missing": ["מפרט ומידות ייצור מאושרים",
+                                                "הצעת ספק על מפרט שקול"],
+                                     "recorded_gaps": [MAOZ_GAP]})
+    assert result["owner_role"] == "engineering"
+    assert all(word in result["next_action"] for word in ("פתח 9", "130", "200", "מתכנן"))
+    assert "לפני תמחור" in result["followup"]
+    assert result["source_ref"] == MAOZ_GAP["ref"]
+    assert result["source_gap"] == MAOZ_GAP["gap"]
+
+
+@pytest.mark.parametrize("change", [
+    {"basis_quote": "נתון מומצא", "next_action": "לאמת נתון מומצא"},
+    {"basis_quote": "מפרט 2", "next_action": "לאמת מפרט 2"},
+    {"basis_quote": "מפרט 1", "next_action": "לבדוק את הרשומה"},
+    {"basis_quote": "מפרט 1", "next_action": "לחייג ולקבל מפרט 1"},
+])
+def test_candidate_task_must_use_own_exact_factual_anchor_and_no_contact(change):
+    rows = reviews()
+    rows[0].update(change)
+    with pytest.raises(ValueError, match="invalid_ceo_candidate_coverage"):
+        ai._candidate_reviews(source(), rows)
+
+
+def test_names_do_not_make_copied_action_distinct():
+    rows = [dict(r, next_action=f"לאמת צורך בשלב שלד של Fixture {i}",
+                 basis_field="stage", basis_quote="שלד")
+            for i, r in enumerate(reviews(), 1)]
+    with pytest.raises(ValueError, match="invalid_ceo_candidate_coverage"):
+        ai._candidate_reviews(source(), rows)
+
+
+def test_three_source_bound_actions_are_in_summary_not_only_appendix():
+    reviewed = ai._candidate_reviews(source(), reviews())
+    summary = ai._candidate_summary(reviewed)
+    appendix = ai._candidate_appendix(reviewed)
+    for i in range(1, 4):
+        assert f"Fixture {i} (L{i}): אמת מפרט {i}" in summary
+        assert f"ראיית מועמד {i}" in appendix
+        assert f"בסיס לצעד שבסיכום: מפרט {i}" in appendix
+    assert "ללא פנייה" in summary
+
+
+def test_alias_summary_is_one_identity_review_and_preserves_both_refs():
+    selected = source()
+    selected["items"][0]["contact_aliases"] = [
+        {"id": "L1", "name": "Fixture 1", "range": "'לידים'!A1:AE1"},
+        {"id": "L4", "name": "Fixture 4", "range": "'לידים'!A4:AE4"},
+    ]
+    result = ai._candidate_reviews(selected, reviews())
+    summary = ai._candidate_summary(result)
+    appendix = ai._candidate_appendix(result)
+    assert summary.count("זהות ערוץ משותף פעם אחת") == 1
+    assert all(ref in appendix for ref in ("'לידים'!A1:AE1", "'לידים'!A4:AE4"))
+    assert not any(row["contact_authorized"] for row in result)

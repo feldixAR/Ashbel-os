@@ -141,3 +141,23 @@ def test_owner_comparison_question_uses_current_source_audit_without_external_ac
         assert data["quote_comparisons"][0]["status"] == "blocked"
         model.assert_not_called()
         execute.assert_not_called()
+
+
+def test_source_only_hold_displays_recorded_designer_gate_without_ai():
+    from flask import Flask
+    from api.routes import owner_chat
+    from tests.test_ceo_business_contract import MAOZ_GAP
+    tables = _tables()
+    tables["gaps"][4] = ["test", "9", "Q1-01", MAOZ_GAP["gap"], MAOZ_GAP["action"], "fixture", "fixture"]
+    with Flask(__name__).app_context(), \
+         patch("services.integrations.pricing_reference.audit_project_spec",
+               side_effect=lambda name: audit_project_spec(name, tables=tables)), \
+         patch.object(owner_chat, "_model_answer") as model, \
+         patch.object(owner_chat, "_execute_plan") as execute:
+        response, status = owner_chat._respond_context(
+            "בדוק פערי מפרט של test", {}, "fixture", {}, "ashbelos:owner-console")
+        assert status == 200
+        message = response.get_json()["data"]["message"]
+        assert all(x in message for x in ("HOLD", "פתח 9", "130", "200", "מתכנן", "לפני תמחור"))
+        model.assert_not_called()
+        execute.assert_not_called()

@@ -25,6 +25,9 @@ _PRIVATE_CONTACT = re.compile(r"[\w.+-]+@[\w.-]+\.[a-zA-Z]{2,}|(?<!\d)(?:\+972[ 
 OWNER_SPECIALIST_TOKENS = 480
 OWNER_EXPANDED_ROLE_LIMIT = 4
 OWNER_QA_TOKENS = 220
+# The task must name a concrete fact from its own selected record, not merely
+# repeat the same verification instruction with another customer's name.
+_CANDIDATE_BASIS_FIELDS = ("history", "action", "stage", "work_type", "recorded_need", "status", "city")
 # Schema is constant and contains no live data. The server maps an index
 # chosen by the model back to the actual verified CRM range.
 OWNER_SPECIALIST_SCHEMA = {
@@ -138,8 +141,9 @@ def _invoke_model(name, system, prompt, max_tokens=360, timeout=7, *, structured
                     schema["properties"]["candidate_reviews"] = {
                         "type": "array", "items": {"type": "object",
                             "properties": {"index": {"type": "integer", "enum": list(ceo_candidate_indices)},
-                                           **{key: {"type": "string"} for key in ("assessment", "missing", "next_action")}},
-                            "required": ["index", "assessment", "missing", "next_action"],
+                                           **{key: {"type": "string"} for key in ("assessment", "missing", "next_action", "basis_quote")},
+                                           "basis_field": {"type": "string", "enum": list(_CANDIDATE_BASIS_FIELDS)}},
+                            "required": ["index", "assessment", "missing", "next_action", "basis_field", "basis_quote"],
                             "additionalProperties": False}}
                     schema["required"].append("candidate_reviews")
                 if ceo_dependency:
@@ -305,6 +309,9 @@ def _payload(event, context):
                                  "lead_id": safe(row.get("id")), "city": safe(row.get("city")),
                                  "status": safe(row.get("status")), "stage": safe(row.get("stage")),
                                  "work_type": safe(row.get("work_type")), "relevance": safe(row.get("relevance")),
+                                 "recorded_need": safe(row.get("recorded_need")),
+                                 "source_category": safe(row.get("source_category")),
+                                 "source_link_recorded": bool(row.get("source_url")),
                                  "history": history, "history_status": "recorded" if history else "missing",
                                  "action": safe(row.get("recorded_next_action")),
                                  "due": safe(row.get("recorded_followup")),
@@ -543,8 +550,30 @@ def _project_dependency(report):
     if not isinstance(missing, list) or not missing:
         raise ValueError("invalid_ceo_dependency")
     for gap, role, action, task in _PROJECT_GATES:
-        if gap in missing:
-            return {"gap": gap, "owner_role": role, "next_action": action, "followup": task}
+        if gap not in missing:
+            continue
+        result = {"gap": gap, "owner_role": role, "next_action": action, "followup": task}
+        if role == "engineering":
+            # A recorded prerequisite explicitly ordered before pricing is
+            # more useful than the generic engineering gate. Use the evidence
+            # as written, never resolve a dimensional conflict by guessing.
+            for row in report.get("recorded_gaps", []):
+                part, issue, prerequisite, ref = (row.get(k, "") for k in ("part", "gap", "action", "ref"))
+                if not all(isinstance(v, str) for v in (part, issue, prerequisite, ref)):
+                    continue
+                if not (re.fullmatch(r"\d{1,3}", part)
+                        and re.fullmatch(r"פערי מפרט!A(\d+):G\1", ref)
+                        and "סתירת רוחב" in issue
+                        and re.search(r"אישור רוחב מהמתכנן.*לפני תמחור", prerequisite)):
+                    continue
+                widths = re.search(r"(\d{2,4})\s*ס[״\"]?מ[^.]{0,80}?מול\s*(\d{2,4})\s*ס[״\"]?מ", issue)
+                if not widths or widths[1] == widths[2]:
+                    continue
+                result.update(next_action=f"אימות רוחב פתח {part} מול המתכנן: {widths[1]} או {widths[2]} ס״מ",
+                              followup=f"להכין בקשת אישור מתכנן בכתב לפתח {part} לפני תמחור; ללא פנייה",
+                              source_ref=ref, source_gap=issue, source_action=prerequisite)
+                break
+        return result
     raise ValueError("invalid_ceo_dependency")
 
 
@@ -577,10 +606,13 @@ def _candidate_reviews(source, reviews):
             or sorted(r["index"] for r in reviews) != indices):
         raise ValueError("invalid_ceo_candidate_coverage")
     by_index = {r["index"]: r for r in reviews}
-    result = []
+    def norm(value):
+        return " ".join(re.findall(r"\w+", str(value or "").casefold()))
+
+    result, seen_tasks = [], set()
     for item in source["items"]:
         r = by_index[item["index"]]
-        if set(r) != {"index", "assessment", "missing", "next_action"}:
+        if set(r) != {"index", "assessment", "missing", "next_action", "basis_field", "basis_quote"}:
             raise ValueError("invalid_ceo_candidate_coverage")
         for key in ("assessment", "missing", "next_action"):
             value = r.get(key)
@@ -588,12 +620,36 @@ def _candidate_reviews(source, reviews):
                     or _PRIVATE_CONTACT.search(value)):
                 raise ValueError("invalid_ceo_candidate_coverage")
             _validate_advice_safety(value, [item["ref"]], None)
+        field, quote = r["basis_field"], r["basis_quote"]
+        if (field not in _CANDIDATE_BASIS_FIELDS or not isinstance(quote, str)
+                or not 3 <= len(quote.strip()) <= 40 or _PRIVATE_CONTACT.search(quote)
+                or not re.search(r"[א-תA-Za-z]", quote)
+                or quote.strip() not in str(item.get(field) or "")
+                or quote.strip() not in r["next_action"]
+                or re.search(r"\b(?:לחייג|להתקשר|לפנות|לשלוח|לפרסם|להזמין)\b", r["next_action"])):
+            raise ValueError("invalid_ceo_candidate_coverage")
+        _validate_advice_safety(quote, [item["ref"]], None)
+        # A copied task is not individual just because its name or ID changes.
+        task_key = norm(r["next_action"])
+        for candidate in source["items"]:
+            for key in ("subject", "lead_id"):
+                identifier = norm(candidate.get(key))
+                if identifier:
+                    task_key = re.sub(r"(?<!\w)" + re.escape(identifier) + r"(?!\w)", "", task_key)
+        task_key = " ".join(task_key.split())
+        if not task_key or task_key in seen_tasks:
+            raise ValueError("invalid_ceo_candidate_coverage")
+        seen_tasks.add(task_key)
         result.append({
-            **{k: r[k].strip() for k in ("assessment", "missing", "next_action")},
-            **({"next_action": "אמת זהות ערוץ משותף פעם אחת; אין פנייה או מיזוג רשומות"}
+            **{k: r[k].strip() for k in ("assessment", "missing", "next_action", "basis_field", "basis_quote")},
+            **({"next_action": "אמת זהות ערוץ משותף פעם אחת לרשומות " + ", ".join(str(a["id"]) for a in item["contact_aliases"]) + "; אין פנייה או מיזוג",
+                "basis_field": "contact_aliases", "basis_quote": "זהות ערוץ משותף"}
                if item.get("contact_aliases") else {}),
             "index": item["index"], "lead_id": item["lead_id"], "ref": item["ref"],
             "subject": item.get("subject"), "stage": item.get("stage"),
+            "city": item.get("city"), "work_type": item.get("work_type"),
+            "recorded_need": item.get("recorded_need"), "source_category": item.get("source_category"),
+            "source_link_recorded": item.get("source_link_recorded", False),
             "status": item.get("status"), "history": item.get("history"),
             "last_contact": item.get("last_contact"), "recorded_action": item.get("action"),
             "recorded_due": item.get("due"), "source_verification": item.get("source_verification"),
@@ -605,21 +661,31 @@ def _candidate_reviews(source, reviews):
     return result
 
 
+def _candidate_summary(reviews):
+    lines = ["צעדים פנימיים נפרדים לפי המועמדים שנבחרו — ללא פנייה:"]
+    for r in reviews:
+        name = " ".join(str(r.get("subject") or "").split())[:100]
+        lines.append(f"• מועמד {r['index']} — {name} ({r['lead_id']}): {r['next_action']}")
+    return "\n".join(lines)
+
+
 def _candidate_appendix(reviews):
     def recorded(value, limit=180):
         text = " ".join(str(value or "").split())
         return (text[:limit] + ("… (יתר ההיסטוריה בראיית המקור)" if len(text) > limit else "")) or "לא תועד"
     lines = ["ניתוח נפרד של מועמדי CRM — לא לידים חדשים או רווח מאומת:"]
     for r in reviews:
-        lines.append(f"• מועמד {r['index']} — {recorded(r['subject'], 100)} ({r['lead_id']}; {r['ref']})"
-                     f" | מצב ושלב רשומים: {recorded(r['status'], 50)}, {recorded(r['stage'], 50)}"
+        lines.append(f"• ראיית מועמד {r['index']}: {recorded(r['subject'], 100)} ({r['lead_id']}; {r['ref']})"
+                     f" | עיר: {recorded(r['city'], 50)}; מצב ושלב רשומים: {recorded(r['status'], 50)}, {recorded(r['stage'], 50)}"
+                     f" | סוג עבודה: {recorded(r['work_type'], 100)}; בקשה רשומה: {recorded(r['recorded_need'], 120)}"
+                     f" | מקור רשום: {recorded(r['source_category'], 50)}; קישור {'תועד' if r['source_link_recorded'] else 'לא תועד'}, לא אומת כאן"
                      f" | היסטוריה: {recorded(r['history'])}; שיחה אחרונה: {recorded(r['last_contact'], 35)}"
                      f" | אימות מקור רשום: {recorded(r['source_verification'], 70)}"
                      f" | התאמה וכדאיות לבדיקה: {r['assessment']}; רווח לא אומת"
                      f" | חסר: {r['missing']}"
                      f" | הרשאת פנייה רשומה: {recorded(r['contact_permission'], 55)}; ערוץ לא אומת, אין אישור פנייה"
                      f" | פעולה רשומה: {recorded(r['recorded_action'], 90)}; מועד רשום: {recorded(r['recorded_due'], 35)}"
-                     f" | צעד פנימי: {r['next_action']}")
+                     f" | בסיס לצעד שבסיכום: {recorded(r['basis_quote'], 40)}")
         if r.get("contact_aliases"):
             lines.append("זהות ערוץ משותפת, בירור אחד בלבד ללא מיזוג או פנייה: " +
                          "; ".join(f"{a['name']} ({a['id']}; {a['range']})" for a in r["contact_aliases"]))
@@ -670,6 +736,9 @@ def _ceo_coverage(source, accepted):
             lines.append("תכולה מסחרית שטרם אומתה: " + "; ".join(commercial))
         first = _project_dependency(report)
         lines.append("השער הראשון לפי הפערים שנותרו: " + first["gap"] + " — " + first["next_action"])
+        if first.get("source_ref"):
+            lines.append("ראיית שער ראשון (" + checked(first["source_ref"]) + "): "
+                         + checked(first["source_gap"]) + " — " + checked(first["source_action"]))
         lines.append("סדר האימות הפנימי המוצע: הנדסה — מפרט ומידות ייצור אחידים; "
                      "רכש ותמחור — הצעות ספק על תכולה זהה והפרדת ייצור והתקנה; "
                      "ביצוע — מדידה, התקנה, הובלה ואחריות; כספים — עלות מלאה, רזרבה ותנאי תשלום ומכירה; "
@@ -778,8 +847,13 @@ def _traced_ceo_synthesis(event, context, trace_id, source, accepted):
                "research status, claim unresolved questions are settled, or omit the needed internal reconciliation."
                if coverage_text else "")
             + (" Return candidate_reviews with exactly one separate assessment (fit and economic potential, not invented profit),"
-               " missing fact and concrete internal next_action per selected CRM index. Read the full record/history; "
-               "ground each judgment in that candidate only. Do not invent consent, evidence or contact routes."
+               " missing fact and DISTINCT concrete internal next_action per selected CRM index. Read the full record/history; "
+               "return basis_field and a short exact basis_quote (3–40 characters) from that item's named field, "
+               "and include that quote literally in its next_action (up to 80 characters). "
+               "Specify what evidence to obtain or check for that candidate's actual work type/stage/need; "
+               "do not merely repeat a generic task, substitute another name, or give a call/contact instruction. "
+               "An unrelated work type is not a verified aluminum opportunity. Missing history/permission is a blocker. "
+               "Each individual action appears in the main summary. Do not invent consent, evidence or contact routes."
                if indices else "")
             + (" The first_dependency is mandatory: owner_role, next_action and followup must exactly match it. "
                "Do not propose later procurement, negotiation or financial tasks as the first step."
@@ -814,6 +888,8 @@ def _traced_ceo_synthesis(event, context, trace_id, source, accepted):
                    + advice["assessment"] + "\n" + advice["next_action"] + "\n"
                    + owner + ": " + followup.strip()
                    + ("\nחסר: " + "; ".join(advice["missing"]) if advice["missing"] else ""))
+        if reviews:
+            summary += "\n\n" + _candidate_summary(reviews)
         # Preserve all required evidence in the exact digest QA checks. The
         # owner view may expand this separate appendix instead of repeating it.
         appendix = ("\n\nאסמכתאות מפורטות (לעיון לפי צורך):\n" + coverage_text if coverage_text else "")
@@ -893,8 +969,11 @@ def _independent_qa(source, answers, *, timeout=6, structured=False):
     if source.get("crm_prospecting") is not None:
         instruction += (" Require the draft to cover each selected CRM index and its actual source exactly once. "
                         "Check each candidate history, stage, verified vs missing facts, fit, unknown economics, "
-                        "contact permission and concrete internal action against its own record. Reject omission, "
-                        "duplicate or copied unrelated assessments; axis coverage alone is insufficient.")
+                        "contact permission and concrete internal action against its own record. Require each named action "
+                        "in the main summary and its corresponding exact source anchor in the evidence appendix. "
+                        "Reject generic/copied actions even if the names differ, omission or unsupported claims; "
+                        "axis coverage alone is insufficient. A summary action and its indexed appendix evidence "
+                        "are one assessment, not two separate candidates.")
     if source.get("project_spec_review"):
         instruction += (" The attached source audit is the pricing/specification ground truth. Require comparable "
                         "scope, manufacturing and installation, logistics/reserve, payment timing and negotiation gates. "
