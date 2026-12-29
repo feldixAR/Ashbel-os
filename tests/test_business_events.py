@@ -1202,3 +1202,40 @@ def test_canonical_reply_note_to_existing_department_review_and_audit():
         {"departments":out["departments"],"ceo_decision":out["ceo_decision"]})
     assert not verdict["passed"]
 
+
+
+def test_verified_rfq_internal_task_is_persisted_once(monkeypatch):
+    from flask import Flask
+    import hashlib
+    from api.routes import owner_chat
+    from services.business_events import openai_responses
+    from engines.lead_acquisition_engine import review_public_opportunities
+    from tests.test_public_opportunities import SIGNAL, AREA, context as research_context
+    day=dt.date(2026,12,29)
+    s={**SIGNAL,"kind":"aluminum_rfq","deadline":"2027-01-05",
+       "evidence_text":SIGNAL["evidence_text"]+" מכרז אלומיניום חלונות ותריסים 22 דירות עד 2027-01-05",
+       "contact_route":"vendor_portal","contact_page_url":SIGNAL["source_url"],
+       "contact_evidence":"פרויקט בדיקה רכש ספקים"}
+    digest=hashlib.sha256(json.dumps(s,ensure_ascii=False,sort_keys=True).encode()).hexdigest()
+    source={**context(),**research_context()}
+    result=review_public_opportunities(source,[s],AREA,today=day,consulted_urls={s["source_url"]},
+        source_checks={digest:{"status":"verified_current_page","source_url":s["source_url"],
+            "checked_at":"2026-12-29T09:00:00+00:00","contact_route_verified":True,
+            "contact_page_url":s["source_url"]}})
+    task=result["candidates"][0]["internal_task"]
+    monkeypatch.setenv("ASHBEL_OPENAI_PILOT_RESEARCH_ENABLED","true")
+    monkeypatch.setenv("ASHBEL_OPPORTUNITY_AREAS",AREA[0])
+    scan=Mock(return_value=result)
+    monkeypatch.setattr(openai_responses,"screen_live_opportunities",scan)
+    data=envelope("synthetic-verified-rfq")
+    data.update(event_type="source.snapshot",source_ref="ashbelos:owner-console",
+                facts={"review_scope":"prospecting","snapshot_sha256":source["snapshot_sha256"],"areas":AREA})
+    event_id=rt.ingest_event(data)["id"]
+    assert rt.process_event(event_id,context=source)["status"]=="analyzed"
+    out=rt.get_event(event_id)["output"]
+    assert out["ceo_decision"]["public_opportunity_tasks"]==[task]
+    assert out["source_writeback"]["status"]=="not_attempted"
+    assert out["external_execution"] is False
+    assert rt.process_event(event_id,context=source)["status"]=="not_claimed"
+    assert rt.get_event(event_id)["output"]["ceo_decision"]["public_opportunity_tasks"]==[task]
+    scan.assert_called_once()

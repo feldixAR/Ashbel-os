@@ -128,6 +128,43 @@ def research_once(areas, today, fetch, *, axis="all", can_fetch=None):
     return {**data, "consulted_urls": set(data["consulted_urls"]), "reused": False}
 
 
+def material_evidence_signature(signal):
+    """Hash public material fields; identity/date alone cannot prove no change."""
+    import unicodedata
+    saved = signal.get("evidence_signature")
+    if isinstance(saved, str) and re.fullmatch(r"[0-9a-f]{64}", saved):
+        return saved
+    if not isinstance(signal.get("evidence_text"), str) or not signal["evidence_text"].strip():
+        return None  # historical identity-only hint, not proof of repetition
+    fields = ("evidence_text", "contact_page_url", "contact_route", "contact_evidence")
+    values = [" ".join(unicodedata.normalize("NFKC", str(signal.get(k) or "")).casefold().split())
+              for k in fields]
+    return hashlib.sha256(json.dumps(values, ensure_ascii=False).encode()).hexdigest()
+
+
+def fair_axis_order(areas, today, rotated):
+    """Use exact existing receipt claims, not a second scheduler or queue.
+
+    An axis skipped due to exhausted wall time has no claim. Prefer the
+    oldest attempt (including failed/in-flight) on subsequent permitted
+    business days. Today’s claimed receipts remain reusable.
+    """
+    from services.storage.db import get_session
+    from services.storage.models.task import TaskModel
+    last = {axis: 8 for axis in rotated}
+    with get_session() as db:
+        for days in range(1, 8):
+            for axis in rotated:
+                if last[axis] != 8:
+                    continue
+                ident, scope = _identity(areas, today - dt.timedelta(days=days), axis)
+                row = db.get(TaskModel, ident)
+                if (row is not None and row.type == TYPE and row.input_data == scope
+                        and row.status in {"done", "failed", "running"}):
+                    last[axis] = days
+    return tuple(sorted(rotated, key=lambda axis: -last[axis]))
+
+
 def recently_reviewed(areas, today, *, axis="all"):
     """Return public source identities from the previous two local days.
 
@@ -152,6 +189,7 @@ def recently_reviewed(areas, today, *, axis="all"):
                             continue
                         item = {k: signal.get(k, "") for k in ("project_name","city","project_stage",
                                                                "source_url","published_date","deadline","kind")}
+                        item["evidence_signature"] = material_evidence_signature(signal)
                         if item not in result:
                             result.append(item)
     return result

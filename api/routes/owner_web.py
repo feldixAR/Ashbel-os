@@ -92,7 +92,7 @@ def login():
         # Opportunistic TTL cleanup on login; no additional timer or queue.
         now = datetime.now(timezone.utc)
         MemoryStore.strict_prune(NS_SESSION, now - timedelta(seconds=SESSION_SECONDS))
-        MemoryStore.strict_prune(NS_CHAT, now - timedelta(seconds=CONVERSATION_SECONDS))
+        MemoryStore.strict_prune(NS_CHAT, now - timedelta(seconds=SESSION_SECONDS))
         old = _auth()
         if old:
             MemoryStore.strict_delete(NS_SESSION, _row_id(NS_SESSION, old[0]))
@@ -200,7 +200,7 @@ def read_conversation(identifier):
         record = (MemoryStore.strict_read(NS_CHAT, _chat_id(auth[0], identifier))
                   if _valid_id(identifier) else None)
         if not record or record[0].get("expires", 0) <= _now():
-            return _failure("השיחה אינה זמינה; אפשר לפתוח שיחה חדשה.", 404)
+            return _failure("השיחה אינה זמינה או פג זמן ההמתנה. לפתיחת שיחה חדשה יש לאשר שלא נותרה פעולה קודמת לא מאומתת.", 404)
         state = record[0]
         return _response({"conversation_id": identifier, "turns": _history_turns(state),
                           "pending": bool(state.get("pending"))})
@@ -242,7 +242,7 @@ def send_message(identifier):
         key = _chat_id(auth[0], identifier)
         record = MemoryStore.strict_read(NS_CHAT, key)
         if not record or record[0].get("expires", 0) <= _now():
-            return _failure("השיחה אינה זמינה; אפשר לפתוח שיחה חדשה.", 404)
+            return _failure("השיחה אינה זמינה או פג זמן ההמתנה. לפתיחת שיחה חדשה יש לאשר שלא נותרה פעולה קודמת לא מאומתת.", 404)
         state, version = record
         digest = _digest(text)
         receipt = state["receipts"].get(rid)
@@ -250,6 +250,11 @@ def send_message(identifier):
             if (receipt["hash"] != digest or
                     receipt.get("file_hash") != (fingerprint if upload is not None else None)):
                 return _failure("מזהה ההודעה כבר שויך לתוכן אחר.", 409)
+            # A valid replay is activity but never re-dispatches. Avoid
+            # touching an uncertain pending claim or racing its final CAS.
+            if not state.get("pending"):
+                state["expires"] = min(auth[1]["expires"], _now() + CONVERSATION_SECONDS)
+                MemoryStore.strict_cas(NS_CHAT, key, version, state)
             response, status = _response(receipt["data"]) if receipt["status"] == 200 else _failure(
                 receipt["error"], receipt["status"])
             return response, status
@@ -259,6 +264,7 @@ def send_message(identifier):
             return _failure("השיחה הגיעה למגבלת ההקשר. פתח שיחה חדשה.", 409)
         # Claim via DB compare-and-swap before any potentially costly tool call
         # or write. A crash leaves this scope blocked; never repeat blindly.
+        state["expires"] = min(auth[1]["expires"], _now() + CONVERSATION_SECONDS)
         state["pending"] = {"id": rid, "hash": digest}
         if not MemoryStore.strict_cas(NS_CHAT, key, version, state):
             return _failure("השיחה השתנתה. נסה לבדוק את ההודעה הקיימת.", 409)
@@ -313,6 +319,7 @@ def send_message(identifier):
             receipt["file_hash"] = fingerprint
         state["receipts"][rid] = receipt
         state.pop("pending")
+        state["expires"] = min(auth[1]["expires"], _now() + CONVERSATION_SECONDS)
         if not MemoryStore.strict_cas(NS_CHAT, key, version + 1, state):
             raise RuntimeError("receipt_not_stored")
         if receipt["status"] == 200:

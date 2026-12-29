@@ -197,7 +197,8 @@ def test_queue_conversation_handles_followups_and_semantic_routes(webhook, monke
     monkeypatch.setenv("ASHBEL_CRM_WRITEBACK_SOURCE", "owner_internal")
     monkeypatch.setattr(owner_chat.runtime, "enabled", lambda: True)
     task = {"kind": "customer", "disposition": "actionable", "blocked_reasons": [],
-            "owner": "מכירות", "due_date": "2026-11-19", "status": "מוכן לקידום"}
+            "owner": "מכירות", "due_date": "2026-11-19", "status": "מוכן לקידום",
+            "contact_permission":"הסכמה מתועדת", "evidence":{"range":"fixture", "snapshot_sha256":"fixture"}}
     tasks = [dict(task, subject=f"לקוח {n}", action="להכין אומדן") for n in range(1, 7)]
     tasks[2]["action"] = "לחייג ולאמת את הצורך"
     tasks[3]["action"] = "לא לחייג. שיחת מעקב רק אם המפרט יתקבל"
@@ -374,7 +375,9 @@ def test_call_brief_uses_current_customer_followup_and_excludes_overdue_leads(we
     monkeypatch.setenv("ASHBEL_CRM_WRITEBACK_SOURCE", "owner_internal")
     monkeypatch.setattr(owner_chat.runtime, "enabled", lambda: True)
     today = "2026-11-22"
-    due = {"subject": "הלקוח הנוכחי", "action": "לבדוק אם יש תוכנית פתחים", "phone": "0501234567",
+    due = {"subject": "הלקוח הנוכחי", "action": "לחייג ולבדוק אם יש תוכנית פתחים", "phone": "0501234567",
+           "contact_permission": "הסכמה מתועדת", "contact_gate": "actionable",
+           "evidence":{"range":"fixture", "snapshot_sha256":"fixture"},
            "due_date": today if eligible else "2026-11-12", "disposition": "actionable"}
     old = {**due, "subject": "ליד ישן", "due_date": "2026-11-10", "disposition": "needs_review"}
     monkeypatch.setattr(owner_chat, "load_business_context", lambda: {

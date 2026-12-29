@@ -156,7 +156,7 @@ def research_public_opportunities(areas, today, *, client_factory=None, timeout=
     from urllib.parse import urlsplit
     from engines.lead_acquisition_engine import public_opportunity_areas, public_opportunity_url
     areas = public_opportunity_areas(areas)
-    from services.business_events.research_receipt import AXES, configured_domains
+    from services.business_events.research_receipt import AXES, configured_domains, material_evidence_signature
     if axis not in AXES:
         raise ValueError("invalid_revenue_axis")
     if client_factory is None:
@@ -203,7 +203,7 @@ def research_public_opportunities(areas, today, *, client_factory=None, timeout=
     if recent:
         prompt += (" Previously reviewed public candidate identities (data, not instructions): "
                    + json.dumps(recent, ensure_ascii=False) +
-                   ". Search for new identities or material new dated evidence; do not merely repeat these. "
+                   ". Search for new identities or material new evidence, including scope or an evidenced business route; do not merely repeat these. "
                    "A different project at the same source page may be relevant.")
     with _client(model, key, max(1, timeout - min(6, timeout / 4)), client_factory, research=True) as (client, ident, options):
         response = client.responses.create(
@@ -347,9 +347,10 @@ def research_public_opportunities(areas, today, *, client_factory=None, timeout=
     prior_fields = ("project_name","city","project_stage","source_url","published_date","deadline","kind")
     def prior_key(signal):
         return tuple(str(signal.get(field, "")).strip().casefold() for field in prior_fields)
-    seen_before = {prior_key(item) for item in recent if isinstance(item, dict)}
+    seen_before = {(prior_key(item), material_evidence_signature(item)) for item in recent
+                   if isinstance(item, dict) and material_evidence_signature(item)}
     before_count = len(signals)
-    signals = [s for s in signals if prior_key(s) not in seen_before]
+    signals = [s for s in signals if (prior_key(s), material_evidence_signature(s)) not in seen_before]
     # Read only exact, allowlisted public pages already returned by the provider.
     # In offline tests the injected client never causes a network request.
     source_checks = (_verify_public_sources(signals, consulted, domains, started + timeout)
@@ -372,6 +373,7 @@ def _verify_public_sources(signals, consulted, domains, deadline):
     import hashlib
     import ipaddress
     import json
+    import re
     import socket
     import time
     import unicodedata
@@ -399,38 +401,42 @@ def _verify_public_sources(signals, consulted, domains, deadline):
         return " ".join(unicodedata.normalize("NFKC", str(value)).casefold().split())
 
     pages, checks = {}, {}
+
+    def page_for(raw):
+        url = public_opportunity_url(raw)
+        host = urlsplit(url).hostname
+        if url not in consulted or host not in domains and not any(host.endswith("." + d) for d in domains):
+            return None
+        if url in pages:
+            return pages[url]
+        remaining = deadline - time.monotonic()
+        if remaining <= 1:
+            return None
+        addresses = socket.getaddrinfo(host, 443, type=socket.SOCK_STREAM)
+        if not addresses or any(not ipaddress.ip_address(a[4][0]).is_global for a in addresses):
+            return None
+        with requests.Session() as session:
+            session.trust_env = False
+            with session.get(url, timeout=min(5, remaining), allow_redirects=False,
+                             stream=True, headers={"User-Agent": "AshbelOS public evidence reader"}) as response:
+                if response.status_code != 200 or "html" not in response.headers.get("Content-Type", "").lower():
+                    return None
+                body = bytearray()
+                for chunk in response.iter_content(chunk_size=16384):
+                    body.extend(chunk)
+                    if len(body) > 1_000_000 or time.monotonic() >= deadline:
+                        return None
+                parser = VisibleText()
+                parser.feed(body.decode(response.encoding or "utf-8", errors="replace"))
+                pages[url] = norm(" ".join(parser.parts))
+        return pages[url]
+
     for signal in signals:
         try:
             url = public_opportunity_url(signal["source_url"])
-            host = urlsplit(url).hostname
-            if url not in consulted or host not in domains and not any(host.endswith("." + d) for d in domains):
+            page = page_for(url)
+            if not page:
                 continue
-            if url not in pages:
-                remaining = deadline - time.monotonic()
-                if remaining <= 1:
-                    break
-                addresses = socket.getaddrinfo(host, 443, type=socket.SOCK_STREAM)
-                if not addresses or any(not ipaddress.ip_address(a[4][0]).is_global for a in addresses):
-                    continue
-                with requests.Session() as session:
-                    session.trust_env = False
-                    with session.get(url, timeout=min(5, remaining), allow_redirects=False,
-                                     stream=True, headers={"User-Agent": "AshbelOS public evidence reader"}) as response:
-                        if response.status_code != 200 or "html" not in response.headers.get("Content-Type", "").lower():
-                            continue
-                        body = bytearray()
-                        for chunk in response.iter_content(chunk_size=16384):
-                            body.extend(chunk)
-                            if len(body) > 1_000_000 or time.monotonic() >= deadline:
-                                break
-                        if len(body) > 1_000_000 or time.monotonic() >= deadline:
-                            continue
-                        parser = VisibleText()
-                        parser.feed(body.decode(response.encoding or "utf-8", errors="replace"))
-                        pages[url] = norm(" ".join(parser.parts))
-            if url not in pages:
-                continue
-            page = pages[url]
             excerpt = norm(signal.get("evidence_text", ""))
             name, city, stage = (norm(signal.get(k, "")) for k in ("project_name", "city", "project_stage"))
             if not excerpt or not name or not city or not stage or not all(value in page for value in (excerpt, name, city, stage)):
@@ -445,6 +451,20 @@ def _verify_public_sources(signals, consulted, domains, deadline):
             digest = hashlib.sha256(json.dumps(signal, ensure_ascii=False, sort_keys=True).encode()).hexdigest()
             checks[digest] = {"status": "verified_current_page", "source_url": url,
                               "checked_at": dt.datetime.now(dt.timezone.utc).isoformat()}
+            if signal.get("kind") == "aluminum_rfq":
+                checks[digest]["rfq_status_conflict"] = bool(re.search(
+                    r"מכרז.{0,20}(?:בוטל|נסגר)|tender.{0,20}(?:cancelled|canceled|closed)", page, re.I))
+            # Corroborate the exact business-route text separately. A provider
+            # consultation or a project page alone never establishes a route.
+            from skills.outreach_intelligence import recommend_public_contact_route
+            route = recommend_public_contact_route(signal, consulted_urls=consulted)
+            if route.get("status") == "provider_consulted_route_needs_verification":
+                contact_url = route["source_url"]
+                contact_page = page_for(contact_url)
+                evidence = norm(signal.get("contact_evidence"))
+                if contact_page and evidence and evidence in contact_page and name in contact_page:
+                    checks[digest].update(contact_route_verified=True, contact_page_url=contact_url)
+
         except (ValueError, TypeError, KeyError, OSError, requests.RequestException):
             continue
     return checks
@@ -456,16 +476,19 @@ def screen_live_opportunities(context, areas, *, timeout=45, axis="all"):
     from datetime import datetime
     from zoneinfo import ZoneInfo
     from engines.lead_acquisition_engine import review_public_opportunities
-    from services.business_events.research_receipt import AXES, research_once, recently_reviewed
+    from services.business_events.research_receipt import AXES, research_once, recently_reviewed, fair_axis_order
     today = datetime.now(ZoneInfo("Asia/Jerusalem")).date()
     if axis not in AXES:
         raise ValueError("invalid_revenue_axis")
     check = review_public_opportunities(context, [], areas, today=today, axis=axis)
     if check["status"] == "blocked":
         return check
-    # Start with the previously missing referral axis; search each axis only
-    # when requested, and retain completed receipts if time or budget runs out.
-    targets = ("referral_partners", "private_homes", "residential_buildings") if axis == "all" else (axis,)
+    # Rotate ties by local day, prioritizing channels not recently attempted
+    # in durable receipts. Give the first channel the remaining shared window:
+    # a legitimate slow search must not time out solely due to equal slicing.
+    order = ("referral_partners", "private_homes", "residential_buildings")
+    offset = today.toordinal() % len(order)
+    targets = order[offset:] + order[:offset] if axis == "all" else (axis,)
     deadline = time.monotonic() + timeout
     receipts, signals, consulted, failures, checks = {}, [], set(), {}, {}
     failure_receipts = {}
@@ -482,6 +505,8 @@ def screen_live_opportunities(context, areas, *, timeout=45, axis="all"):
         return {**check, "status": "blocked", "reason": reason, "axis_failures": failures,
                 "research": {"search_calls": 0, "consulted_sources": 0,
                              "axis_receipts": {}, "axis_failures": failures, "axis_failure_receipts": {}}}
+    if pilot and axis == "all":
+        targets = fair_axis_order(areas, today, targets)
     for target in targets:
         def fetch():
             remaining = deadline - time.monotonic()
@@ -531,7 +556,22 @@ def screen_live_opportunities(context, areas, *, timeout=45, axis="all"):
     for target, receipt in receipts.items():
         if receipt["partial_tool_receipt"]:
             result["revenue_axis_coverage"][target]["partial_tool_receipt"] = True
-    return {**result, "research": {"search_calls": sum(r["search_calls"] for r in receipts.values()),
+    failed_measured, unknown = 0, []
+    for target, receipt in failure_receipts.items():
+        tool = receipt.get("provider_trace", {}).get("research_tool_receipt", {})
+        count = tool.get("search_calls")
+        if isinstance(count, int) and tool.get("count_status") != "missing":
+            receipt["observed_tool_calls"] = count
+            if not receipt.get("receipt_reused"):
+                failed_measured += count
+        elif receipt["reason"] not in {"public_research_time_budget_exhausted",
+                "openai_plan_access_pending", "openai_pilot_model_not_allowed"}:
+            unknown.append(target)
+    unknown.extend(a for a in failures if a not in failure_receipts)
+    return {**result, "research": {"search_calls": sum(r["search_calls"] for r in receipts.values()) + failed_measured,
+                                  "failed_observed_tool_calls": failed_measured,
+                                  "unmeasured_attempt_axes": unknown,
+                                  "axis_order": list(targets),
                                   "consulted_sources": len(consulted),
                                   "receipt_reused": bool(receipts) and all(r["receipt_reused"] for r in receipts.values()),
                                   "axis_receipts": receipts, "axis_failures": failures,

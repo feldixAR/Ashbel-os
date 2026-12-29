@@ -470,11 +470,14 @@ class DepartmentExpert(BaseAgent):
                 prospecting = decision.get("prospecting") or {}
                 known = {record["id"]: record for record in context.get("prospect_records", [])}
                 selected = prospecting.get("candidates", [])
-                if (prospecting != departments.get("marketing", {}).get("prospecting")
+                from engines.lead_acquisition_engine import screen_existing_prospects
+                expected = screen_existing_prospects(context.get("prospect_records", []), facts.get("areas", []))
+                if (prospecting != expected
+                        or prospecting != departments.get("marketing", {}).get("prospecting")
                         or prospecting.get("records_read") != len(known) or len(selected) > 3
                         or prospecting.get("external_search") is not False
                         or prospecting.get("outreach_authorized") is not False
-                        or any(known.get(record["id"]) != record for record in selected)):
+                        or any(record["id"] not in known for record in selected)):
                     violations.append("unverified_prospecting")
             elif decision.get('review_scope') == 'deal':
                 action = decision.get('next_action') or {}

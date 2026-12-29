@@ -392,12 +392,15 @@ def test_dated_customer_followup_precedes_supplier_and_waiting_is_not_promoted()
     # Explicit headers for the two fields referenced below.
     if "תאריך פעולה" not in headers:
         headers.append("תאריך פעולה")
+    if "הרשאת פנייה" not in headers:
+        headers.append("הרשאת פנייה")
     for name, identifier, status, action in [
             ("חזרה אמיתית", "due-id", "פתוח", "חזרה מוסכמת"),
             ("בהמתנה", "wait-id", "בהמתנה", "להמתין"),
             ("סגור", "closed-id", "לא רלוונטי — סגור", "לא לפנות")]:
         values = {"שם הלקוח": name, "מזהה ליד": identifier, "סטטוס": status,
-                  "פעולה הבאה": action, "תאריך פעולה": "2026-11-16"}
+                  "פעולה הבאה": action, "תאריך פעולה": "2026-11-16",
+                  "הרשאת פנייה": "הסכמה מתועדת" if identifier == "due-id" else ""}
         data["valueRanges"][0]["values"].append([values.get(header, "") for header in headers])
     context = interpret_snapshot(data, "synthetic", "2026-11-16T12:00:00+00:00")
     priorities = context_plan(context)["priority_items"]

@@ -291,7 +291,8 @@ def _payload(event, context):
     if (event.get("facts") or {}).get("review_scope") == "prospecting" and isinstance(prospecting, dict):
         known = {r["id"]: r for r in context.get("prospect_records", []) if r.get("id")}
         selected = prospecting.get("candidates") or []
-        if len(selected) > 3 or any(known.get(r.get("id")) != r for r in selected):
+        derived = {"qualification", "qualification_reason", "contact_gate", "demand_verified", "profit_verified"}
+        if len(selected) > 3 or any(known.get(r.get("id")) != {k: v for k,v in r.items() if k not in derived} for r in selected):
             raise ValueError("prospecting_source_selection_mismatch")
         refs, evidence = [], []
         if selected:
@@ -310,6 +311,8 @@ def _payload(event, context):
                                  "status": safe(row.get("status")), "stage": safe(row.get("stage")),
                                  "work_type": safe(row.get("work_type")), "relevance": safe(row.get("relevance")),
                                  "recorded_need": safe(row.get("recorded_need")),
+                                 "qualification": safe(row.get("qualification")),
+                                 "qualification_reason": safe(row.get("qualification_reason")),
                                  "source_category": safe(row.get("source_category")),
                                  "source_link_recorded": bool(row.get("source_url")),
                                  "history": history, "history_status": "recorded" if history else "missing",
@@ -326,7 +329,8 @@ def _payload(event, context):
         prospecting_context = {"records_read": prospecting.get("records_read"),
                                "eligible_for_review": prospecting.get("eligible"),
                                "shortlist_count": len(selected),
-                               "ranking_basis": "CRM status, relevance and project-fit screening only; not verified profitability, demand, consent or portfolio-wide ranking.",
+                               "ranking_basis": "Recorded need, product and phase fit, recency, history and permission before historical heat label; internal screening, not verified demand/profit.",
+                               "qualification_counts": prospecting.get("qualification_counts", {}),
                                "outreach_authorized": False}
     rules = context.get("governing_spec") or {}
     research = context.get("public_opportunity_research")
@@ -351,8 +355,8 @@ def _payload(event, context):
                  for axis, receipt in ((research.get("research") or {}).get("axis_receipts") or {}).items()
                  if isinstance(receipt, dict)},
              "remaining_budget_status": "not_verified",
-             "candidates": [{k: row.get(k) for k in ("project_name", "city", "project_stage", "source_url", "category", "revenue_axis", "evidence_status", "next_action", "contact_route", "contact_identity_status", "identity_review_primary", "contact_aliases", "draft_eligible")} for row in _research_candidates(research)],
-             "verification_limit": "Screened candidates, some independently corroborated pages; never a verified lead, RFQ, permission or completed action."}}
+             "candidates": [{k: row.get(k) for k in ("project_name", "city", "project_stage", "source_url", "category", "revenue_axis", "evidence_status", "next_action", "contact_route", "contact_identity_status", "identity_review_primary", "contact_aliases", "draft_eligible", "verified_public_rfq", "internal_task")} for row in _research_candidates(research)],
+             "verification_limit": "Screened candidates; verified_public_rfq only when dated scope and unique business route independently corroborated. No verified CRM lead, contact permission, submission or completed action."}}
            if research is not None else {}),
     }
 

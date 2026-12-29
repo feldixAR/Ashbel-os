@@ -235,13 +235,52 @@ def _contact_aliases(leads):
 _LEAD_REF = re.compile(r"(?:^|\s)'?לידים'?!(?:[A-Z]+)?(\d+)\b")
 _CONTACT_ACTION = re.compile(
     r"\b(?:לחייג|חיוג|להתקשר|התקשרות|לשוחח|לדבר|ליצור קשר|לפנות|"
-    r"לחזור (?:ללקוח|אליו|אליה|אל הלקוח|[^.;]{0,25}טלפונית)|וואטסאפ|ווטסאפ|"
+    r"חזרה מוסכמת|לתאם שיחה|לחזור (?:ללקוח|אליו|אליה|אל הלקוח|[^.;]{0,25}טלפונית)|וואטסאפ|ווטסאפ|"
     r"לשלוח (?:הודעה|מייל|דוא[״\"]?ל)|מעקב מול הלקוח)\b|"
     r"(?:^|[.;:\n])\s*(?:שתי |שלוש )?(?:שיחות|שיחת|שיחה)\s+")
 
 
 def _contact_action(action):
     return bool(_CONTACT_ACTION.search(action or ""))
+
+
+def contact_permission_state(value, status="", verification=""):
+    """Exact recorded permission, not an inference from a phone or hot label."""
+    value = " ".join(str(value or "").strip().casefold().split())
+    status = str(status or "")
+    if re.search(r"בוטל|נשלל|לא מעוניי|לא לפנות|אסור לפנות|הסרה|revoked|opt.out|do not contact",
+                 value + " " + status, re.I):
+        return "blocked"
+    if (value in {"הסכמה מתועדת", "הסכמה מפורשת מתועדת", "הסכמה מאומתת לפנייה",
+                  "specific_consent_verified", "consent_verified"}
+            and not re.search(r"לא מאומת|לא אומת|טרם אומת|unverified", str(verification or ""), re.I)):
+        return "actionable"
+    return "needs_review"
+
+
+def _apply_contact_gate(item, today):
+    if (item.get("contact_identity_review") or item.get("disposition") == "completed"
+            or not _contact_action(item.get("recorded_action", item["action"]))):
+        return
+    gate = contact_permission_state(item.get("contact_permission"), item.get("status"),
+                                    item.get("verification_status"))
+    # Valid dated/verified source evidence is required even for manual recommendations.
+    if gate == "actionable" and (not item.get("due_date") or not item.get("evidence", {}).get("range")
+                                  or not item.get("evidence", {}).get("snapshot_sha256")):
+        gate = "needs_review"
+    item["contact_gate"] = gate
+    item["outreach_authorized"] = False
+    if gate == "actionable":
+        return
+    item.pop("phone", None)
+    item["recorded_action"] = item.get("recorded_action", item["action"])
+    item["kind"] = "internal"
+    if gate == "blocked":
+        item["disposition"] = "blocked"
+        item["blocked_reasons"].append("contact_permission_revoked")
+        item["action"] = "שמור את היסטוריית המעקב; אין לחדש פנייה או חיוג."
+    elif not item.get("overdue_review"):
+        item["action"] = "לאמת במקור הרשאת פנייה ספציפית ותנאי מעקב; ללא פנייה או חיוג."
 
 
 def _reconcile_shared_contact_actions(leads, followups, actions, today, aliases):
@@ -364,6 +403,31 @@ def _scheduled_lead_followups(leads, work, today, fingerprint, *, actions=None, 
                               "snapshot_sha256": fingerprint}})
     _reconcile_shared_contact_actions(leads, followups, actions if actions is not None else [],
                                       today, aliases)
+    # Apply after alias reconciliation, so the single internal identity review
+    # survives even when a contact permission is absent or revoked.
+    by_row = {row["_row"]: row for row in leads}
+    for item in followups:
+        _apply_contact_gate(item, today)
+    for item in actions or []:
+        if item.get("contact_identity_review") or not _contact_action(item.get("recorded_action", item["action"])):
+            continue
+        linked_rows = [by_row[int(m.group(1))]
+                       for m in _LEAD_REF.finditer(item["evidence"].get("source_reference", ""))
+                       if int(m.group(1)) in by_row]
+        if not linked_rows and item.get("kind") != "customer":
+            continue
+        item["blocked_reasons"] = item.get("blocked_reasons", [])
+        if len(linked_rows) == 1:
+            row = linked_rows[0]
+            item["contact_permission"] = row.get("הרשאת פנייה", "")
+            item["verification_status"] = row.get("סטטוס אימות מקור", "")
+            if _closed_status(row["סטטוס"]) or _waiting_status(row["סטטוס"], row["פעולה הבאה"]):
+                item["disposition"] = "waiting"
+            if contact_permission_state(item["contact_permission"], row["סטטוס"], item["verification_status"]) == "blocked":
+                item["contact_permission"] = "בוטלה"
+        else:
+            item["contact_permission"] = ""
+        _apply_contact_gate(item, today)
     return followups
 
 
@@ -563,6 +627,7 @@ def interpret_snapshot(payload: dict, spreadsheet_id: str, fetched_at: str) -> d
          "source_url": row.get("קישור למקור", ""),
          "source_category": row.get("קטגוריית מקור", ""),
          "recorded_need": row.get("מה ביקש", ""),
+         "source_published_date": row.get("תאריך פרסום מקור", ""),
          "source_history": row.get("סיכום ומעקב", ""),
          "recorded_next_action": row.get("פעולה הבאה", ""),
          "recorded_followup": row.get("תאריך פעולה", ""),

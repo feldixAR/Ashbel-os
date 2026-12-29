@@ -12,9 +12,9 @@ def test_call_queue_distinguishes_customer_callbacks_partner_prep_and_supplier_a
         task("פרויקט בהמתנה", "בעקבות שיחת 17.11: מעקב אחר התקדמות השלד"),
         task("עסקה שנסגרה", "לא לחייג. שיחת מעקב רק אם תתקבל בקשה."),
     ], "lead_followups": [
-        task("לקוח א", "לחייג", due_date="2026-11-12"),
-        task("לקוח ב", "לחייג", disposition="needs_review"),
-        task("לקוח ג", "לחייג", disposition="completed"),
+        task("לקוח א", "לחייג", due_date="2026-11-12", contact_permission="הסכמה מתועדת", evidence={"range":"fixture", "snapshot_sha256":"fixture"}),
+        task("לקוח ב", "לחייג", disposition="needs_review", contact_permission="הסכמה מתועדת"),
+        task("לקוח ג", "לחייג", disposition="completed", contact_permission="הסכמה מתועדת"),
     ]}
     text, n = call_queue_reply(context, limit=None)
     assert n == 4
@@ -65,7 +65,7 @@ def test_full_work_list_pages_across_waiting_and_scheduled_leads():
 def test_contact_revision_keeps_previous_page_and_checks_live_number():
     from api.routes.owner_chat_intent import previous_contacts
 
-    rows = [task(f"ליד {i}", "לחייג", phone=f"050123450{i}") for i in range(3)]
+    rows = [task(f"ליד {i}", "לחייג", phone=f"050123450{i}", due_date="2026-11-12", contact_permission="הסכמה מתועדת", evidence={"range":"fixture", "snapshot_sha256":"fixture"}) for i in range(3)]
     ctx = {"actions": [], "lead_followups": rows}
     page, count = call_queue_reply(ctx, offset=1)
     assert count == 2

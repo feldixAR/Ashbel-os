@@ -43,7 +43,10 @@ def test_five_days_preserve_overdue_without_call_or_different_date():
             assert items[0]["disposition"] == "future"
             assert not plan["priority_items"]
         elif day == 1:
-            assert plan["priority_items"][0]["action"] == "לחייג ללקוח"
+            assert plan["priority_items"][0]["contact_gate"] == "needs_review"
+            assert plan["priority_items"][0]["kind"] == "internal"
+            assert "ללא פנייה" in plan["priority_items"][0]["action"]
+            assert call_queue_reply({"actions": [], "lead_followups": items})[1] == 0
         else:
             assert plan["overdue_review_count"] == 1
             assert plan["priority_items"][0]["overdue_review"] is True
@@ -89,7 +92,11 @@ def test_same_id_searching_transition_counted_once_but_conflicts_block(monkeypat
     r=run([item("ws1","searching"),item("ws1","completed"),item("ws2","completed")])
     assert r["search_calls"]==2 and r["completed_search_calls"]==2
     assert r["provider_trace"]["research_tool_receipt"]["duplicate_status_transitions"]==1
-    for invalid in ([item("ws1","completed"),item("ws2","completed"),item("ws3","searching")],
+    r=run([item("ws1","searching"),item("ws2","searching"),item("ws1","completed"),item("ws2","completed")])
+    assert r["search_calls"]==2 and r["completed_search_calls"]==2
+    for invalid in ([item("ws1","completed"),item("ws2","completed"),item("ws3","searching"),item("ws4","searching")],
+                    [item(None,"completed"),item(None,"completed"),item(None,"searching")],
+                    [item("ws1","completed"),item("ws2","completed"),item("ws3","searching")],
                     [item("ws1","searching","open_page"),item("ws1","completed"),item("ws2","completed")],
                     [item("ws1","completed"),item("ws1","completed")]):
         with pytest.raises(ProviderResponseError,match="openai_research_tool_missing_or_excess"):

@@ -11,7 +11,7 @@ from zoneinfo import ZoneInfo
 
 from api.middleware import _error, ok
 from api.routes.commands import _business_review, _record_owner_update, _topic_words
-from api.routes.owner_chat_intent import call_limit, call_queue_reply, previous_contacts
+from api.routes.owner_chat_intent import call_limit, call_queue_reply, previous_contacts, _call_stage
 from services.business_events import runtime
 from services.business_events.departments import ROLES
 from services.integrations.business_source import context_plan, load_business_context
@@ -1326,7 +1326,7 @@ def _execute_plan(plan, source, context, items, item, state, message, *, source_
         candidates = [row for row in context.get("lead_followups", [])
                       if today and row.get("due_date") == today and row.get("disposition") == "actionable"
                       and not row.get("blocked_reasons")
-                      and row.get("contact_identity_status") != "ambiguous_shared_phone"
+                      and _call_stage(row, lead=True) == "למעקב טלפוני"
                       and re.fullmatch(r"(?:0|\+972[ -]?)\d{1,2}[ -]?\d{7}", row.get("phone") or "")]
         if plan.get("only_previous"):
             allowed = previous_contacts(context, state).values()
@@ -1607,6 +1607,7 @@ def _web_evidence(response, status, source, context):
                 "screened_candidates": len(public_research.get("candidates", [])),
                 "revenue_axis_coverage": public_research.get("revenue_axis_coverage", {}),
                 "verified_new_leads": public_research.get("verified_new_leads", 0),
+                "verified_open_rfqs": public_research.get("verified_open_rfqs", 0),
             }
         if full:
             verified = actual_roles if assurance and ai_qa.get("passed") is True else []

@@ -463,7 +463,9 @@ const Shell = (() => {
       status.textContent = 'בודק את המסמך לקריאה בלבד…';
       const res = await API.ownerDocument(conversation, active.file, active.id);
       if (res._status === 401) needLogin();
-      else if (res.network || res._status === 409) {
+      else if (res._status === 404) {
+        status.textContent = res.error || 'השיחה פגה; אל תשלח שוב לפני אימות הפעולה הקודמת.';
+      } else if (res.network || res._status === 409) {
         status.textContent = 'התוצאה טרם התקבלה. לחץ שוב על מפרט לבדיקת אותה בקשה.';
       } else {
         bubble(res.data?.message || res.error || 'המסמך לא אומת.');
@@ -509,7 +511,9 @@ const Shell = (() => {
         bubble(res.data.message); showEvidence(res.data.evidence);
         pending = null; input.value = ''; status.textContent = '';
       } else if (res._status === 401) needLogin();
-      else if (res.network || res._status === 409) {
+      else if (res._status === 404) {
+        status.textContent = res.error || 'השיחה פגה; אל תשלח שוב לפני אימות הפעולה הקודמת.';
+      } else if (res.network || res._status === 409) {
         // Keep the same request ID for a lost transport response.
         status.textContent = res.error || 'התגובה לא התקבלה. אפשר לבדוק שוב את אותה הודעה.';
       } else {
@@ -535,7 +539,12 @@ const Shell = (() => {
         return;
       }
       if (res._status === 401) { needLogin(); busy(false); return; }
-      if (res._status !== 404) { status.textContent = res.error; busy(false); return; }
+      // An expired/unknown conversation must not silently become an empty
+      // one. Preserve the visible warning and require explicit "new chat".
+      status.textContent = res.error || 'השיחה אינה זמינה. בדוק שאין פעולה קודמת לא מאומתת לפני פתיחת שיחה חדשה.';
+      busy(false);
+      if (res._status === 404) input.disabled = attach.disabled = send.disabled = true;
+      return;
     }
     await openNew();
   }

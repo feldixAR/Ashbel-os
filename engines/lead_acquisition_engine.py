@@ -189,27 +189,64 @@ def run_acquisition(
 
 
 def screen_existing_prospects(records, areas=()):
-    """Shortlist existing CRM candidates for verification without creating leads or contacting anyone."""
-    from skills.lead_intelligence import enrich, normalize, score_lead
+    """Rank actual recorded needs before the historical CRM heat label.
 
+    Qualification is an internal screening state, not verification of demand,
+    profit, agreement or authorization. Preserve the canonical rows untouched.
+    """
+    import re
     import unicodedata
+    from skills.lead_intelligence import enrich, normalize, score_lead
+    from services.integrations.business_source import contact_permission_state, _due_date
+
     def city_key(value):
         return " ".join(unicodedata.normalize("NFKC", str(value or "")).split()).casefold()
 
-    selected = {city_key(area) for area in areas if city_key(area)}
-    candidates = []
+    selected_areas = {city_key(area) for area in areas if city_key(area)}
+    today = datetime.datetime.now(datetime.timezone.utc).date()
+    candidates, assessments = [], []
+    counts = {"qualified": 0, "needs_review": 0, "blocked": 0}
     for record in records:
-        if record["status"] not in {"חדש", "מעקב", "בטיפול"} or record["relevance"] not in {"חם", "אפשרי"}:
+        if selected_areas and city_key(record.get("city")) not in selected_areas:
             continue
-        # A broad CRM region can contain neighboring cities. An explicit city
-        # selection is not proof that such a record is located in that city.
-        if selected and city_key(record.get("city")) not in selected:
+        if record.get("status") not in {"חדש", "מעקב", "בטיפול"}:
             continue
-        signal = normalize({"name": record["name"], "city": record["city"], "project_stage": record["stage"],
-                            "work_type": record["work_type"], "source_type": "existing_crm"})
+        work = str(record.get("work_type") or "")
+        need = str(record.get("recorded_need") or "")
+        history = str(record.get("source_history") or "")
+        stage = str(record.get("stage") or "")
+        permission = contact_permission_state(record.get("contact_permission"), record.get("status"),
+                                              record.get("source_verification_status"))
+        relevant = bool(re.search(r"חלונ|ויטרינ|תריס|דלת.{0,10}אלומיניום|אלומיניום", work + " " + need))
+        requested = bool(re.search(r"בקשת|מבקש|ביקש|מעוניי|צריך|הצעת מחיר|הצעות מחיר|מפרט|דרוש", need))
+        incompatible = bool(re.search(r"קירות מסך בלבד|חשמל|ריצוף|פרגול.{0,10}בלבד", work) and not relevant)
+        closed_history = bool(re.search(r"סגר(?:ו|ה)? (?:אצל|עם) (?:אחר|מתחרה|קבלן)|לא מעוניי.{0,12}(?:באלומיניום|בפנייה)|אין לפנות", history))
+        # Dates and prior contact affect ordering; absence stays unknown.
+        date_values = [_due_date(str(record.get(k) or ""), today)
+                       for k in ("recorded_last_contact","source_published_date")]
+        last = max((d for d in date_values if d and d <= today), default=None)
+        age = (today - last).days if last else None
+        stale = age is not None and age > 90
+        if permission == "blocked" or closed_history or incompatible:
+            state = "blocked"
+            reason = "הרשאה בוטלה או היסטוריית סגירה" if permission == "blocked" or closed_history else "סוג עבודה מחוץ למיקוד"
+        elif relevant and requested and not stale:
+            state, reason = "qualified", "צורך מוצר מתועד בבקשה; עדיין נדרשים אימות עדכניות ומפרט"
+        else:
+            state, reason = "needs_review", ("הצורך או העדכניות אינם מאומתים" if relevant else "לא תועד צורך בליבת האלומיניום")
+        counts[state] += 1
+        assessments.append({"id": record["id"], "qualification": state, "reason": reason})
+        if state == "blocked":
+            continue
+        signal = normalize({"name": record["name"], "city": record["city"], "project_stage": stage,
+                            "work_type": work, "source_type": "existing_crm"})
         score = score_lead(enrich(signal), use_learning=False).score
-        candidates.append((record, score))
-    candidates.sort(key=lambda pair: (pair[0]["relevance"] != "חם", -pair[1], pair[0]["id"]))
+        ranked = {**record, "qualification": state, "qualification_reason": reason,
+                  "contact_gate": permission, "demand_verified": False, "profit_verified": False}
+        candidates.append((ranked, (state != "qualified", not relevant, not requested, stale,
+                           permission != "actionable", -score, age if age is not None else 9999,
+                           record.get("relevance") != "חם", record["id"])))
+    candidates.sort(key=lambda pair: pair[1])
     selected, seen_aliases = [], set()
     for record, _ in candidates:
         alias_ids = frozenset(a["id"] for a in record.get("contact_aliases", []))
@@ -221,8 +258,8 @@ def screen_existing_prospects(records, areas=()):
         if len(selected) == 3:
             break
     return {"records_read": len(records), "eligible": len(candidates),
-            "candidates": selected,
-            "external_search": False, "outreach_authorized": False}
+            "qualification_counts": counts, "screening_assessments": assessments,
+            "candidates": selected, "external_search": False, "outreach_authorized": False}
 
 
 
@@ -345,6 +382,17 @@ def review_public_opportunities(context, signals, areas, *, today=None, consulte
                     raise ValueError("private_home_scope_not_evidenced")
             elif not re.search(r"מגורים|דירות|בית פרטי|residential|apartments|private home", excerpt, re.I):
                 raise ValueError("residential_scope_not_evidenced")
+            conventional = bool(re.search(r"חלונ|תריס|ויטרינ|דלת|window|shutter|door", excerpt, re.I))
+            curtain = bool(re.search(r"קירות מסך|curtain wall", excerpt, re.I)
+                           and not re.search(r"ללא קירות מסך|no curtain wall", excerpt, re.I))
+            if opportunity in {"residential_project", "aluminum_rfq"} and curtain and (
+                    not conventional or re.search(r"קירות מסך בלבד|curtain walls? only", excerpt, re.I)):
+                rejected.append({"signal_index": index, "reason": "curtain_wall_scope_outside_focus",
+                                 "source_url": url, "project_name": name})
+                continue
+            sizes = set(int(x) for x in re.findall(r"(?<!\d)(\d{1,4})\s*(?:דירות|apartments|units)", excerpt, re.I))
+            units = next(iter(sizes)) if len(sizes) == 1 else None
+            first_building_fit = opportunity in {"residential_project", "aluminum_rfq"} and conventional and units is not None and 12 <= units <= 30
             if key(city) not in key(excerpt) or key(stage) not in key(excerpt):
                 raise ValueError("location_or_stage_not_evidenced")
             digest = hashlib.sha256(json.dumps(signal, ensure_ascii=False, sort_keys=True).encode()).hexdigest()
@@ -405,6 +453,42 @@ def review_public_opportunities(context, signals, areas, *, today=None, consulte
                 draft = draft_project_interest(name, city)
                 next_action = "אמת מקור, זהות פרויקט, זמינות עבודות אלומיניום וערוץ פנייה מורשה."
             contact = recommend_public_contact_route(signal, consulted_urls=consulted_urls)
+            route_verified = bool(corroborated and check.get("contact_route_verified") is True
+                                  and contact.get("source_url")
+                                  and check.get("contact_page_url") == contact.get("source_url"))
+            if route_verified:
+                contact = {**contact, "status": "independently_verified_business_route",
+                           "permission_verified": False, "can_send": False}
+            # Verification is scoped to public current evidence, not commercial
+            # availability/consent. A verified dated RFQ gets a concrete
+            # internal proposal task, never CRM creation or external submission.
+            try:
+                checked_at = datetime.datetime.fromisoformat(check.get("checked_at", ""))
+                current_check = checked_at.tzinfo is not None and checked_at.astimezone(
+                    ZoneInfo("Asia/Jerusalem")).date() == today
+            except (ValueError, TypeError):
+                current_check = False
+            open_rfq = bool(opportunity == "aluminum_rfq" and corroborated and route_verified
+                            and current_check and not check.get("rfq_status_conflict")
+                            and conventional and not re.search(r"מכרז.{0,20}(?:בוטל|נסגר)|tender.{0,20}(?:cancelled|closed)", excerpt, re.I))
+            if open_rfq:
+                next_action = "לבדוק תנאי סף, חבילת חלונות/תריסים, מפרט ותכולה, ולרכז טיוטת בקשת מסמכים לאישור לפני הדדליין."
+            elif corroborated and opportunity == "aluminum_rfq":
+                next_action = ("לאמת את ערוץ הרכש מול העמוד העסקי ואת זיהוי חבילת האלומיניום לפני הכנת טיוטה."
+                               if not route_verified else "לברר התאמת תכולת האלומיניום לחלונות/תריסים ותנאי הסף; לא להגיש.")
+            elif corroborated:
+                next_action = (contact["next_action"] if not route_verified else
+                               "לבדוק צורך פתוח והתאמה מסחרית לפי המקור המאומת; אין פנייה ללא אישור.")
+            internal_task = None
+            if open_rfq:
+                # Stable identity derives from the same project and city; the
+                # existing event/receipt owns the projection, no parallel queue.
+                task_id = hashlib.sha256(json.dumps(["public-rfq-review", *identity],
+                                                   ensure_ascii=False).encode()).hexdigest()
+                internal_task = {"id": task_id, "subject": name, "owner": "מכירות",
+                                 "source_url": url, "source_sha256": digest, "deadline": deadline.isoformat(),
+                                 "internal_due": today.isoformat(), "next_action": next_action,
+                                 "execution": "internal_review_only", "outreach_authorized": False}
             qualified.append({
                 "project_name": name, "city": city, "project_stage": stage,
                 "category": category,
@@ -415,9 +499,14 @@ def review_public_opportunities(context, signals, areas, *, today=None, consulte
                 "evidence_status": ("source_verified_candidate" if corroborated else
                                     "provider_consulted_unverified" if consulted_urls is not None else "supplied_unverified"),
                 **({"source_checked_at": check["checked_at"]} if corroborated else {}),
-                "score": score.score, "dedup_status": "no_exact_project_identity_match_review_required",
+                "score": score.score, "recorded_units": units, "first_building_fit": first_building_fit, "dedup_status": "no_exact_project_identity_match_review_required",
                 "next_action": next_action,
-                "approval_draft": draft.body, "approval_required": True, "contact_route": contact,
+                "approval_draft": (f"טיוטת בירור פנימית בלבד — {name}, {city}. "
+                                   f"נא לברר מסמכי חבילת האלומיניום, תנאי סף ומועד הגשה {deadline.isoformat()}; "
+                                   "אין לשלוח ללא אישור ממוקד." if open_rfq else draft.body),
+                "approval_required": True, "contact_route": contact,
+                "verified_public_rfq": open_rfq, "draft_eligible": open_rfq,
+                "internal_task": internal_task,
             })
             seen.add(identity)
             seen_urls.setdefault(url, []).append((candidate_lot, identity[1]))
@@ -434,8 +523,7 @@ def review_public_opportunities(context, signals, areas, *, today=None, consulte
     route_groups = {}
     for row in qualified:
         route = row["contact_route"]
-        row["contact_identity_status"] = "unverified"
-        row["draft_eligible"] = False
+        row["contact_identity_status"] = ("verified_unique_business_route" if row["draft_eligible"] else "unverified")
         if route.get("source_url"):
             route_groups.setdefault(route["source_url"], []).append(row)
     for group in route_groups.values():
@@ -445,7 +533,7 @@ def review_public_opportunities(context, signals, areas, *, today=None, consulte
         for index, row in enumerate(group):
             row.update(contact_identity_status="shared_route_requires_reconciliation",
                        identity_review_primary=index == 0, contact_aliases=aliases,
-                       approval_draft=None,
+                       approval_draft=None, draft_eligible=False, verified_public_rfq=False, internal_task=None,
                        next_action=("אמת ערוץ עסקי משותף וזהות היעד פעם אחת; שמור את שני המקורות."
                                     if index == 0 else "המתן לבירור הערוץ המשותף; אין משימה או טיוטה נוספת."))
     axes = ("private_homes", "residential_buildings", "referral_partners")
@@ -458,8 +546,8 @@ def review_public_opportunities(context, signals, areas, *, today=None, consulte
             "canonical_snapshot_sha256": context["snapshot_sha256"],
             "source_revision": spec["revision"], "crm_records_checked": len(records),
             "input_count": len(signals), "rejected": rejected,
-            "candidates": sorted(qualified, key=lambda a: (a["category"] != "rfq_needs_verification", -a["score"])),
-            "verified_new_leads": 0, "verified_open_rfqs": 0,
+            "candidates": sorted(qualified, key=lambda a: (not a.get("draft_eligible"), a["category"] != "rfq_needs_verification", not a["first_building_fit"], -a["score"])),
+            "verified_new_leads": 0, "verified_open_rfqs": sum(c["verified_public_rfq"] for c in qualified),
             "outreach_authorized": False, "crm_written": False, "sent_outreach": False}
 
 

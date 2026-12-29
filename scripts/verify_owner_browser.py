@@ -346,6 +346,27 @@ with sync_playwright() as p:
     page.get_by_text("גבייה ורווח בפועל לא אומתו",exact=False).last.wait_for()
     assert page.locator("#chatThread .business-chat-message.owner").count()==len(questions)
     assert page.evaluate("document.documentElement.scrollWidth <= innerWidth+1")
+    # Test actual browser transport: active conversation crosses the original
+    # two-hour boundary, retains turns, then requires an explicit reset once idle.
+    original_clock = owner_web._now
+    tick = [original_clock() + 7190]
+    owner_web._now = lambda: tick[0]
+    page.reload()
+    page.get_by_text("גבייה ורווח בפועל לא אומתו", exact=False).last.wait_for()
+    page.locator("#chatInput").fill("מה הצעד הבא?")
+    with page.expect_response(lambda r: r.url.endswith("/messages") and r.request.method=="POST") as sent:
+        page.locator("#chatSend").click()
+    assert sent.value.status == 200
+    page.wait_for_function("!document.querySelector('#chatSend').disabled")
+    tick[0] += 20
+    page.reload()
+    page.get_by_text("גבייה ורווח בפועל לא אומתו", exact=False).last.wait_for()
+    assert page.locator("#chatThread .business-chat-message.owner").count() == len(questions)+1
+    tick[0] += 7201
+    page.reload()
+    page.wait_for_function("document.querySelector('#chatStatus').textContent.includes('פג זמן ההמתנה')")
+    assert page.locator("#chatSend").is_disabled()
+    owner_web._now = original_clock
     assert not errors, errors
     print("PASS: short owner lifecycle questions, source receipt, context and reload, without provider invocation.")
     print("PASS: real mobile and desktop browser UI; auth, free text, follow-up, correction, new context, reload, same-ID transport retry, full-council synthesis, blocked department, restored role evidence, no stored key, logout. ACTUAL OWNER ROUTES AND SQLITE; CRM/POLICY/MODEL FIXTURES ONLY.")

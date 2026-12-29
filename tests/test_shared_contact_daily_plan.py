@@ -29,9 +29,9 @@ def work(i, due="2026-12-29", action="לחייג ללקוח", status="פתוח")
 
 
 def snapshot(leads, works=(), today=TODAY):
-    headers = [*LEAD_HEADERS, "טלפון", "תאריך פעולה"]
+    headers = [*LEAD_HEADERS, "טלפון", "תאריך פעולה", "הרשאת פנייה", "סטטוס אימות מקור"]
     return interpret_snapshot({"valueRanges": [
-        {"values": [headers, *[[row[k] for k in headers] for row in leads]]},
+        {"values": [headers, *[[row.get(k, "") for k in headers] for row in leads]]},
         {"values": [list(WORK_HEADERS), *works, ["מעקבי לידים"]]},
     ]}, "fixture", f"{today.isoformat()}T09:00:00+02:00")
 
@@ -112,6 +112,8 @@ def test_independent_project_actions_not_suppressed_and_resolution_restores_call
     one_review([i for i in items if i.get("contact_identity_review")])
     rows = pair()
     rows[1]["טלפון"] = "0501234568"  # source corrected after independent verification
+    for row in rows:
+        row.update({"הרשאת פנייה":"הסכמה מתועדת", "סטטוס אימות מקור":"מאומת"})
     ctx = snapshot(rows)
     assert len(priorities(ctx)) == 2
     assert call_queue_reply(ctx)[1] == 2

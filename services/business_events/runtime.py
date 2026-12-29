@@ -373,6 +373,9 @@ def process_event(event_id, context=None, clock=None):
                      f" נמצאו {selection['eligible']} מועמדים לבדיקה פנימית"
                      + (f" לפי אזור: {', '.join(areas)}." if areas else ".")]
             from services.business_events.owner_decisions import _public_text
+            counts = selection.get("qualification_counts") or {}
+            if counts:
+                lines.append(f"סינון פנימי: {counts['qualified']} עם צורך מתאים מתועד, {counts['needs_review']} לבירור, {counts['blocked']} חסומים. לא עסקאות מאומתות.")
             lines.append("סינון מקור בלבד, לא דירוג עסקאות מאומת:")
             for record in selection["candidates"]:
                 stage = _public_text(record.get("stage") or "שלב לא ידוע", 70)
@@ -382,8 +385,17 @@ def process_event(event_id, context=None, clock=None):
                              f" · {stage} · {work_type} ({record.get('range') or 'אסמכתה לא תועדה'})")
                 if need:
                     lines.append("  בקשה רשומה: " + need)
+                if record.get("qualification_reason"):
+                    lines.append("  סיווג: " + record["qualification_reason"])
                 if record.get("contact_aliases"):
                     lines.append("  לבדיקה פנימית: בירור זהות הערוץ המשותף ושיוך הפרויקטים פעם אחת, ללא פנייה.")
+                elif re.search(r"הצעת מחיר|הצעות מחיר", need):
+                    lines.append(f"  לבדיקה פנימית: לאתר בבקשת '{need}' מפרט פתחים וכמויות, לבדוק אם כבר קיימת הצעה תקפה ומה חסר להשוואה.")
+                elif re.search(r"מידות|מדיד|תכניות|תוכניות|מפרט", need):
+                    lines.append(f"  לבדיקה פנימית: לזהות את מסמך המידות/התוכניות האחרון עבור '{need}' ולסמן מה חסר לפני מחיר.")
+                elif record.get("recorded_next_action"):
+                    recorded = _public_text(record["recorded_next_action"], 100)
+                    lines.append(f"  לבדיקה פנימית: לאמת את מצב הפעולה הרשומה '{recorded}' מול ההיסטוריה והמועד, בלי לבצע פנייה.")
                 elif re.search(r"חלונ|ויטרינ|אלומיניום|תריס", work_type):
                     lines.append(f"  לבדיקה פנימית: לאתר אסמכתת מפרט ל־{work_type} בשלב {stage} ולוודא שהצורך עדיין פתוח.")
                 else:
@@ -486,6 +498,18 @@ def process_event(event_id, context=None, clock=None):
                             context, areas, timeout=bounded_timeout(45, context.get("owner_model_deadline"), reserve=38), axis=axis)
             except Exception as exc:
                 public_research = {"status": "blocked", "reason": type(exc).__name__}
+            if public_research["status"] == "screened_read_only":
+                # Existing persisted event and plan carry the same stable
+                # internal review, not a second queue or CRM lead creation.
+                tasks = {row["internal_task"]["id"]: row["internal_task"]
+                         for row in public_research.get("candidates", [])
+                         if row.get("draft_eligible") and row.get("internal_task")}
+                decision["public_opportunity_tasks"] = list(tasks.values())
+                daily = (decision.get("goal_progress") or {}).get("daily_action_plan")
+                if isinstance(daily, dict) and isinstance(daily.get("actions"), list):
+                    known = {row.get("id") for row in daily["actions"]}
+                    daily["actions"].extend({**task, "calendar_status": "internal_only"}
+                                            for ident, task in tasks.items() if ident not in known)
             if decision.get("review_message"):
                 if public_research["status"] == "screened_read_only":
                     candidates = public_research["candidates"]
@@ -500,12 +524,15 @@ def process_event(event_id, context=None, clock=None):
                         for axis, label in labels.items() if axis in coverage)
                     decision["review_message"] += (
                         "\n\nמחקר ציבורי: " + str(len(candidates)) + " הזדמנויות פוטנציאליות (טרם אומתו כלידים)."
+                        + f"\nבקשות מחיר פתוחות שאומתו במקור: {public_research.get('verified_open_rfqs', 0)}; לא עסקאות או לידים מאומתים."
                         + by_axis + "".join("\n- " + row["project_name"] + " · " + row["city"] + " · "
                                   + row["project_stage"] + " · " + row["source_url"]
                                   + "\n  " + row["next_action"]
                                   + ("\n  ערוץ עסקי לבירור בלבד: " + row["contact_route"]["source_url"]
-                                     if row.get("contact_route", {}).get("status") == "provider_consulted_route_needs_verification" else
+                                     if row.get("contact_route", {}).get("status") in {"provider_consulted_route_needs_verification", "independently_verified_business_route"} else
                                      "\n  ערוץ התקשרות טרם אומת.") for row in candidates)
+                        + "".join("\nטיוטה פנימית " + row["project_name"] + ": " + row["approval_draft"]
+                                  for row in candidates if row.get("draft_eligible") and row.get("approval_draft"))
                         + "\nלא נפתחה פנייה ולא נשמר ליד לא מאומת.")
                 elif public_research["status"] == "blocked":
                     decision["review_message"] += "\nמחקר ציבורי לא הושלם: " + public_research["reason"]
