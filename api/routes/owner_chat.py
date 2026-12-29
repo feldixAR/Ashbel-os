@@ -371,6 +371,8 @@ def _model_answer(message, state, context, candidates, item, *, tool_results=Non
         "כשיש tool_results, בקר אותם וענה ב-intent=answer בלבד. אל תחזור על דוח כשנשאלה שאלה ממוקדת. "
         "השתמש בתוצאות ובחוסרים בפועל. הסבר מה היית עושה ולמה, כאשר זה נדרש. "
         "prospecting = לאתר, לסנן או למצוא עוד לקוחות פוטנציאליים, גם אם מזכירים שיחות כמטרת המשך; "
+        "הכלי prospecting כבר קורא את היסטוריית המועמדים, בוחן התאמה, ערוץ התקשרות, חסמים, פעולות המשך ומפעיל מנכ״ל ובקרה. "
+        "כאשר אלה נדרשים לגבי המועמדים שאותרו, בחר prospecting יחיד ולא investigate; tasks/deals/calls רק לבקשה עצמאית ונפרדת לתור העבודה. "
         "בקשה לשנות את ההצגה של פרטי קשר שכבר הוצגו היא contact_cards. השתמש בה גם לבקשה להעתיק או לחייג בעצמו. "
         "בחר contact_ids מתוך previous_contacts לפי הרשומות המבוקשות, לפי סדרן, או את כולן כשהבקשה כללית. "
         "שינוי הצגה אחר של תשובה קודמת הוא revision גם כאשר נושא התשובה הקודמת היה תור השיחות. "
@@ -1123,6 +1125,42 @@ def _respond_context(message, state, source, context, source_ref):
     event_ids = []
     verified_write = {}
     web = source_ref == "ashbelos:owner-console"
+    # Discovery and candidate-specific next action belong to the same native
+    # prospecting event: its audited shortlist is not an ordinary work queue.
+    # If the planner additionally requests read-only queue views, retain them
+    # separately, without deferring the shortlist council to an unrelated
+    # generic portfolio draft or running a second planner. Do not collapse
+    # mixed requests involving a named project, write, pricing or permission.
+    prospect_steps = [step for step in plan["steps"] if step["intent"] == "prospecting"]
+    if (web and len(prospect_steps) == 1
+            and all(step["intent"] in {"prospecting", "tasks", "deals", "calls"}
+                    and not step.get("subject") for step in plan["steps"])):
+        response, status = _execute_plan(prospect_steps[0], source, context, items, item, state, message, **transport)
+        if status != 200:
+            return response, status
+        data = response.get_json()["data"]
+        primary = data["message"]
+        ids = [data["event_id"]] if data.get("event_id") else []
+        extra = []
+        # Preserve independently requested source queue views as receipts;
+        # they are not evidence of the candidates' own history or AI advice.
+        for step in plan["steps"]:
+            if step["intent"] == "prospecting":
+                continue
+            queue_response, queue_status = _execute_plan(
+                step, source, {**context, "owner_defer_models": True}, items, item, state, message, **transport)
+            queue = queue_response.get_json()
+            if queue_status == 200:
+                record = queue["data"]
+                extra.append({"tool": step["intent"], "status": "source_only", "detail": record["message"]})
+                if record.get("event_id"):
+                    ids.append(record["event_id"])
+            else:
+                extra.append({"tool": step["intent"], "status": "unverified", "detail": queue.get("error")})
+        # The main answer stays within the selected candidates. Queue views
+        # remain accessible as separately labelled source evidence.
+        return _receipt({**data, "intent": "business_prospecting", "event_ids": list(dict.fromkeys(ids)),
+                         "additional_source_results": extra}, primary, data.get("subject"))
     # A reported business fact changes priority. Apply its authorized write
     # first, then re-plan the subsequent read-only steps from fresh data.
     steps = sorted(plan["steps"], key=lambda step: step.get("intent") != "update")
@@ -1455,6 +1493,8 @@ def _web_evidence(response, status, source, context):
         evidence["pricing_source_version"] = data["pricing_source_version"]
     if data.get("lifecycle"):
         evidence["lifecycle"] = data["lifecycle"]
+    if data.get("additional_source_results"):
+        evidence["additional_source_results"] = data.pop("additional_source_results")
     if isinstance(data.get("project_audit_detail"), str):
         evidence["project_audit_detail"] = data.pop("project_audit_detail")
     project_ceo_bundle = data.pop("project_ceo_bundle", None)
@@ -1525,6 +1565,7 @@ def _web_evidence(response, status, source, context):
                "deterministic_roles": sorted(out.get("departments", {})),
                "deterministic_qa": audit.get("passed") is True,
                "model_status": ai.get("status", "not_run"),
+               "model_reason": ai.get("reason") or ai.get("error_code"),
                "model_qa": ai_qa.get("passed") is True and (not (facts.get("ceo_draft_sha256") or full or project) or assurance),
                "qa_task_id": ai_qa.get("task_id"),
                "qa_provider_response_id": ai_qa.get("provider_response_id"),

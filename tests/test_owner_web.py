@@ -1070,3 +1070,48 @@ def test_short_read_alias_unique_and_never_used_for_write():
     assert owner_chat._lifecycle_target(ctx, {}, query, selected="איתן")[0] is None
     ctx["prospect_records"].append({"id": "fixture-c", "name": "איתן נוסף"})
     assert owner_chat._lifecycle_target(ctx, {}, query, selected="איתן", allow_read_alias=True) == (None, "ambiguous")
+
+
+def test_prospecting_and_followup_plan_keeps_audited_council_and_skips_second_planner(app, monkeypatch):
+    from services.integrations import governing_spec
+    client = app.test_client()
+    csrf = login(client)
+    cid = new(client, csrf)
+    context = {"health": "read_ok", "snapshot_sha256": "fixture-candidates", "actions": [],
+               "decisions": [], "capacity_state": "confirmed", "prospect_records": []}
+    monkeypatch.setenv("ASHBEL_CRM_WRITEBACK_SOURCE", "isolated_fixture")
+    monkeypatch.setattr(owner_chat.runtime, "enabled", lambda: True)
+    monkeypatch.setattr(owner_chat, "load_business_context", lambda: context)
+    monkeypatch.setattr(governing_spec, "load_governing_spec", lambda: {
+        "health": "read_ok", "revision": "spec-one", "text": "fixture"})
+    plan = Mock(return_value={"intent": "investigate", "steps": [
+        {"intent": "prospecting", "areas": []}, {"intent": "deals"}, {"intent": "tasks"}]})
+    monkeypatch.setattr(owner_chat, "_model_answer", plan)
+    question = "אתר הזדמנויות עסקיות בשלושת צירי ההכנסה, בדוק את היסטוריית המועמדים והצע צעד הבא. אין ליצור קשר."
+    calls = []
+    def execute(step, source, ctx, items, item, state, message, **kwargs):
+        assert message == question
+        calls.append((step["intent"], ctx.get("owner_defer_models", False)))
+        return owner_chat._receipt({"event_id": step["intent"]},
+            "תוצאת איתור ממקור חי" if step["intent"] == "prospecting" else "תור נפרד ממקור חי")
+    monkeypatch.setattr(owner_chat, "_execute_plan", execute)
+    review = Mock(side_effect=AssertionError("generic review would lose shortlist"))
+    monkeypatch.setattr(owner_chat, "_review_generated_reply", review)
+    def event(eid):
+        return {"source": "isolated_fixture", "source_ref": "ashbelos:owner-console", "status": "analyzed",
+                "facts": {"spec_revision": "spec-one"}, "output": {"independent_auditor": {"passed": True},
+                "source_fingerprint": "fixture-candidates", "ai_specialists": {
+                    "status": "blocked" if eid == "prospecting" else "deferred_to_final_review",
+                    "reason": "coverage_budget_exceeded" if eid == "prospecting" else None}}}
+    monkeypatch.setattr(owner_chat.runtime, "get_event", event)
+    r = send(client, csrf, cid, question)
+    assert r.status_code == 200
+    d = r.json["data"]
+    assert calls == [("prospecting", False), ("deals", True), ("tasks", True)]
+    assert plan.call_count == 1
+    review.assert_not_called()
+    assert d["intent"] == "business_prospecting"
+    assert d["message"].startswith("תוצאת איתור ממקור חי") and "תור נפרד" not in d["message"]
+    assert [v["tool"] for v in d["evidence"]["additional_source_results"]] == ["deals", "tasks"]
+    assert d["evidence"]["runs"][0]["model_reason"] == "coverage_budget_exceeded"
+    assert d["evidence"]["model_status"] == "not_verified"
