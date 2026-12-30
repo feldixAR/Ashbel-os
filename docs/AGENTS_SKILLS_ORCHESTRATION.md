@@ -1,6 +1,8 @@
+> **Technical reference only (2026-12-30).** Not a policy, plan, enablement claim or authoritative runtime status. Verify actual code, current production SHA and live owner decisions; obsolete provider, scope, branch and phase examples below are illustrative history only. Do not follow obsolete commands or activate any additional provider/channel.
+
 # AshbelOS — Agents, Skills & Orchestration
 
-> Technical reference, not business authority. The live governing specification and current CRM/pricing records control business decisions. Updated inventory and business acceptance matrix: 2026-12-15. Sections describing legacy dispatch are not production proof.
+> Technical reference, not business authority. The live governing specification and current CRM/pricing records control business decisions. Historical inventory/acceptance examples dated 2026-12-15; the active acceptance matrix is maintained only in Issue #10. Sections describing legacy dispatch are not production proof.
 
 ---
 

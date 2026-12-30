@@ -1,4 +1,3 @@
-# AshbelOS — governance adapter
-Use root AGENTS.md (shared entry point). For technical contracts consult docs/AGENT.md and docs/ashbelos-token-efficiency-policy.md only as needed; they do not supersede the owner-approved live specification and current records.
-Preserve the existing intent → preview → explicit approval → execution → audit boundary. Draft approval is not confirmed delivery. No external outreach, disclosure, production credentials, real test leads, or change to permissions without specific authorization.
-Keep source-of-truth, deployment, task lifecycle, and QA boundaries intact. Use the shared verification commands and evidence gates in AGENTS.md. Record technical checkpoints in existing Issue #10, not this file.
+# Inactive historical assistant adapter
+
+OpenAI-only project. This file is not an active policy or required read. The single coding-agent entry point is root AGENTS.md. The former content is preserved in Git history at c812095be8aefb41751ef38bd2c7a85d9290e1b3. Do not use or activate Claude/Anthropic or other provider credentials.

@@ -1,3 +1,5 @@
+> **Technical reference only (2026-12-30).** Not a policy, plan, enablement claim or authoritative runtime status. Verify actual code, current production SHA and live owner decisions; obsolete provider, scope, branch and phase examples below are illustrative history only. Do not follow obsolete commands or activate any additional provider/channel.
+
 # AshbelOS — Agent Contracts
 
 > Technical contract; business authority is the live governing specification and owner-approved current records. Root `AGENTS.md` governs development. The legacy Phase 21 examples below are not current activation evidence.
@@ -28,7 +30,7 @@ class MyAgent(BaseAgent):
 
 ## Registered agents and role acceptance
 
-Do not maintain a second registry table. See the current inventory and business-process acceptance matrix in `docs/AGENTS_SKILLS_ORCHESTRATION.md`; the authoritative executable inventory is `agents/base/agent_registry.py` and `services/business_events/departments.py`. A class file, registered function, provider configuration or successful HTTP response is not a live model-agent trace. `MaintenanceAgent` and `SalesAssistantAgent` are legacy files, not built-in bootstrap registrations; do not activate them as-is. The fallback is not business acceptance.
+Do not maintain a second registry table. The authoritative executable inventory is `agents/base/agent_registry.py` and `services/business_events/departments.py`. A class file, registered function, provider configuration or successful HTTP response is not a live model-agent trace. `MaintenanceAgent` and `SalesAssistantAgent` are legacy files, not built-in bootstrap registrations; do not activate them as-is. The fallback is not business acceptance.
 
 ---
 
@@ -84,13 +86,7 @@ result = self._ai_call(task_type, system_prompt, user_prompt, priority, use_cach
 
 ## Token Routing Contract
 
-| Priority | Model | Use |
-|----------|-------|-----|
-| cheap | `claude-haiku-4-5-20251001` | Classification, routing, CRM lookups |
-| balanced | `claude-sonnet-4-6` | Drafting, outreach, analysis |
-| premium | `claude-opus-4-6` | Strategy, complex decisions |
-
-Pass via `_ai_call(..., priority="cheap"|"balanced"|"premium")`.
+OpenAI only within the approved pilot; no legacy Claude/Anthropic model routing. Use existing deterministic computation first and record actual model, receipt, measured and unknown usage. The exact authorization and limits are in AGENTS.md.
 
 ---
 

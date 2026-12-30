@@ -1,3 +1,5 @@
+> **Technical reference only (2026-12-30).** Not a policy, plan, enablement claim or authoritative runtime status. Verify actual code, current production SHA and live owner decisions; obsolete provider, scope, branch and phase examples below are illustrative history only. Do not follow obsolete commands or activate any additional provider/channel.
+
 # AshbelOS — API Reference
 
 **Base URL:** `https://ashbel-os-production.up.railway.app`
@@ -135,9 +137,9 @@ See `docs/TELEGRAM.md` for full multi-modal flow.
 
 | Method | Path | Auth | Purpose |
 |--------|------|------|---------|
-| POST | `/api/claude/preview` | Yes | Preview sensitive action |
-| POST | `/api/claude/dispatch` | Yes | Dispatch via Claude bridge |
-| GET | `/api/claude/tasks/<id>` | Yes | Get task status |
+| POST | `/api/claude/preview` | Yes | Historical bridge preview; not authorization to enable provider |
+| POST | `/api/claude/dispatch` | Yes | Historical disabled provider route; do not invoke |
+| GET | `/api/claude/tasks/<id>` | Yes | Historical route; verify active contract |
 | GET/POST | `/api/gpt/*` | Yes | GPT connector — review, redispatch |
 | POST | `/api/mcp` | No | MCP endpoint — `get_latest_claude_task` |
 

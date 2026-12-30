@@ -1,43 +1,22 @@
 # AshbelOS
 
-Autonomous Business Operating System for אשבל אלומיניום (Ashbal Aluminum).
+The existing autonomous business operating system for אשבל אלומיניום. Production: https://ashbel-os-production.up.railway.app
 
-**Production:** https://ashbel-os-production.up.railway.app
+## Working instructions
 
-## Documentation
+Read [AGENTS.md](AGENTS.md) once. It directly identifies the live governing specification and Issue #10, the sole technical work/acceptance record. There is no other mandatory-reading sequence or duplicated roadmap.
 
-| Doc | Purpose |
-|-----|---------|
-| [`AGENTS.md`](AGENTS.md) | Shared coding-agent entry point and verification gate |
-| [`CLAUDE.md`](CLAUDE.md) | Claude adapter to the shared instructions |
-| [`docs/ashbelos-governance.md`](docs/ashbelos-governance.md) | **Governance source of truth** — product layers, sensitive flow, Wave One, fallback |
-| [`docs/ashbelos-token-efficiency-policy.md`](docs/ashbelos-token-efficiency-policy.md) | **Token policy source of truth** |
-| [`docs/AGENT.md`](docs/AGENT.md) | Agent contracts — registration, routing, local-first |
-| [`docs/TELEGRAM.md`](docs/TELEGRAM.md) | Telegram integration — webhook, approval flow |
-| [`docs/FALLBACK.md`](docs/FALLBACK.md) | Fallback and failure mode behavior |
-| [`docs/INTEGRATIONS.md`](docs/INTEGRATIONS.md) | Connector inventory — status, credentials, scheduler |
-| [`docs/DEPLOY.md`](docs/DEPLOY.md) | Deploy runbook — Railway, env vars, rollback |
-| [`docs/API.md`](docs/API.md) | API reference |
-| [`.env.example`](.env.example) | Environment variables reference |
+## Reference only (read on demand; verify against current code)
+- [AGENT.md](docs/AGENT.md)
+- [AGENTS_SKILLS_ORCHESTRATION.md](docs/AGENTS_SKILLS_ORCHESTRATION.md)
+- [API.md](docs/API.md)
+- [BUSINESS_EVENTS.md](docs/BUSINESS_EVENTS.md)
+- [BUSINESS_SOURCE_CONTEXT.md](docs/BUSINESS_SOURCE_CONTEXT.md)
+- [DEPLOY.md](docs/DEPLOY.md)
+- [FALLBACK.md](docs/FALLBACK.md)
+- [INTEGRATIONS.md](docs/INTEGRATIONS.md)
+- [LEAD_DATA_FOLDERS.md](docs/LEAD_DATA_FOLDERS.md)
+- [TELEGRAM.md](docs/TELEGRAM.md)
+- [UI_UX_MOBILE_RULES.md](docs/UI_UX_MOBILE_RULES.md)
 
-## Stack
-
-- Python 3.11, Flask + Gunicorn
-- PostgreSQL (Railway add-on)
-- Deployed on Railway — verify the active source branch before release
-
-## Quick Start
-
-```bash
-python -m pip install -r requirements.txt
-python scripts/verify.py quick tests/test_verify_runner.py  # choose affected tests
-python scripts/verify.py full --junitxml=test-results.xml  # clean test checkout
-# Existing CI runs full regression + PostgreSQL integration; verify before release.
-```
-
-## Health Check
-
-```bash
-curl https://ashbel-os-production.up.railway.app/api/health
-# {"data":{"db":true,"status":"ok"},"success":true}
-```
+Older plans, audits and provider-specific instructions are historical, explicitly inactive, and retained only for provenance. Do not infer current functionality or permissions from them. No new source of business truth.
