@@ -128,6 +128,13 @@ def fixture_event(eid):
 
 
 owner_chat.runtime.get_event = fixture_event
+owner_chat.runtime.get_source_event = lambda source, slot: {
+    "id": "fixture-morning-event", "status": "analyzed", "trace_id": "fixture-morning",
+    "facts": {}, "output": {
+        "public_opportunity_research": {"status": "blocked", "reason": "fixture_budget_gate",
+            "revenue_axis_coverage": {"private_homes": {"status": "research_blocked",
+                                                        "reason": "fixture_budget_gate", "candidate_count": 0}}}}} \
+    if source == "scheduled_management" and slot.startswith("daily-plan:") else None
 @app.get("/")
 def index():
     return send_from_directory(root/"ui", "index.html")
@@ -198,6 +205,10 @@ with sync_playwright() as p:
     assert page.evaluate("document.documentElement.scrollWidth <= innerWidth+1")
     page.locator("#deskOpen").click()
     page.locator("#deskBody").get_by_text("לבדוק תחילה 3", exact=False).wait_for()
+    assert "תוצאת הריצה האוטונומית" in page.locator("#deskBody").inner_text()
+    assert "fixture_budget_gate" in page.locator("#deskBody").inner_text()
+    assert "בתים פרטיים: המחקר נחסם" in page.locator("#deskBody").inner_text()
+    assert "0 מועמדויות" not in page.locator("#deskBody").inner_text()
     page.get_by_role("button", name="שיווק ואסטרטגיה", exact=True).click()
     assert "3 חדשות" in page.locator("#deskBody").inner_text()
     assert "שיווק יזום מושהה" in page.locator("#deskBody").inner_text()

@@ -268,6 +268,36 @@ const Shell = (() => {
         } else add(card,'small','שליחה אינה זמינה: נדרשים שער הפעלה ואסמכתת הודעה חתומה בתוקף.');
       }
     }
+    function dailyManagement(data) {
+      const r = data.daily_management_result;
+      add(body,'h3','תוצאת הריצה האוטונומית');
+      if (!r) { add(body,'p','אין ראיה זמינה לריצת הבוקר.'); return; }
+      const names={private_homes:'בתים פרטיים',residential_buildings:'בנייני מגורים',referral_partners:'שותפי הפניה'};
+      const labels={not_recorded:'לא נשמרה תוצאה',receipt_unavailable:'קריאת תוצאת הריצה חסומה',
+        analyzed:'ניתוח נשמר',review_required:'דורש בדיקה',blocked:'חסום',retry:'ממתין להתאוששות',
+        processing:'בתהליך',screened_read_only:'סינון פנימי בוצע',research_blocked:'המחקר נחסם',
+        not_searched_in_this_batch:'לא נסרק באצווה זו',not_verified:'לא אומת',not_applicable:'לא נדרש'};
+      const label=x=>labels[x] || x || 'לא אומת';
+      add(body,'p',r.slot+' · '+label(r.status)+' · '+(r.qa_passed?'בקרת ניתוח אומתה':'בקרת ניתוח לא אומתה'),'deskNote');
+      add(body,'small','מחקר: '+label(r.research_status)+(r.research_reason?' · '+r.research_reason:''));
+      for (const [axis,name] of Object.entries(names)) {
+        const item=r.axes?.[axis] || {};
+        const count=Number.isInteger(item.candidate_count)?' · '+item.candidate_count+' מועמדויות':'';
+        add(body,'p',name+': '+label(item.status)+count+(item.reason?' · '+item.reason:''));
+      }
+      if (r.verified_open_rfqs!=null) add(body,'p','בקשות מחיר פתוחות שאומתו: '+r.verified_open_rfqs);
+      if (r.verified_new_leads!=null) add(body,'p','לידים חדשים שאומתו: '+r.verified_new_leads);
+      if (r.writeback_status || r.model_status)
+        add(body,'small','עדכון מקור: '+label(r.writeback_status)+' · מומחי AI: '+label(r.model_status)+(r.model_reason?' · '+r.model_reason:''));
+      if (r.reason) add(body,'small','חסם מתועד: '+r.reason);
+      for (const item of r.candidates || []) {
+        const tile=add(body,'section',null,'deskTile');
+        add(tile,'b',[item.project_name,item.city,item.project_stage].filter(Boolean).join(' · '));
+        if (item.next_action) add(tile,'p',item.next_action);
+        if (item.source_url) add(tile,'small',item.source_url);
+      }
+      add(body,'small','תוצאה שמורה במנוע בלבד; אין כאן הרצה חדשה או הוכחת עסקה, גבייה או רווח.');
+    }
     function showDesk(data, section) {
       generation++;
       body.replaceChildren();
@@ -282,6 +312,7 @@ const Shell = (() => {
         add(body,'h3','מה דורש טיפול היום');
         add(body,'p',data.action,'deskNote');
         metrics('actual_profit','monthly_profit_target','collected','cashflow');
+        dailyManagement(data);
       }
       if (section === 'מכירות' || section === 'הנהלה') {
         const pipeline=section === 'הנהלה' ? add(body,'details') : body;

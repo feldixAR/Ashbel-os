@@ -1115,3 +1115,47 @@ def test_prospecting_and_followup_plan_keeps_audited_council_and_skips_second_pl
     assert [v["tool"] for v in d["evidence"]["additional_source_results"]] == ["deals", "tasks"]
     assert d["evidence"]["runs"][0]["model_reason"] == "coverage_budget_exceeded"
     assert d["evidence"]["model_status"] == "not_verified"
+
+def test_daily_management_result_read_only_and_unknown_counts():
+    from datetime import datetime, timezone
+    from scheduler.management_review import read_daily_management_result
+    from unittest.mock import Mock
+
+    clock = datetime(2026, 12, 30, 6, 0, tzinfo=timezone.utc)
+    runtime = Mock()
+    runtime.get_source_event.return_value = None
+    result = read_daily_management_result(runtime=runtime, clock=clock)
+    assert result["status"] == "not_recorded"
+    assert all(a["candidate_count"] is None for a in result["axes"].values())
+    runtime.get_source_event.assert_called_once_with("scheduled_management", "daily-plan:2026-12-30")
+    runtime.reset_mock()
+    runtime.get_source_event.return_value = {
+        "id": "fixture-event", "status": "analyzed", "trace_id": "fixture-trace",
+        "facts": {"snapshot_sha256": "abc", "source_version": "fixture-version",
+                  "spec_revision": "fixture-policy", "tab_digests": {k:"digest" for k in ("לידים","תור עבודה","לוח בקרה")},
+                  "lead_review": {k: 0 for k in ("identified_records","active_unclosed_records",
+                                    "missing_next_action","missing_followup_date","dated_due_today","dated_overdue")}},
+        "output": {"source_fingerprint":"abc","external_execution":False,
+                   "independent_auditor":{"passed":True},
+                   "departments":{"sales":{}},
+                   "source_writeback":{"status":"not_attempted"},
+                   "public_opportunity_research":{
+                      "status":"screened_read_only","verified_open_rfqs":1,"verified_new_leads":0,
+                      "revenue_axis_coverage":{"private_homes":{"status":"research_blocked","reason":"budget","candidate_count":0},
+                                               "residential_buildings":{"status":"screened","candidate_count":1}},
+                      "candidates":[{"project_name":"Fixture building","city":"Fixture",
+                                     "next_action":"Verify RFQ", "private_contact":"not exported"}]}}}
+    result = read_daily_management_result(runtime=runtime, clock=clock)
+    assert result["qa_passed"] and not result["business_acceptance"]
+    assert result["axes"]["private_homes"]["reason"] == "budget"
+    assert result["axes"]["private_homes"]["candidate_count"] is None
+    assert result["axes"]["referral_partners"]["candidate_count"] is None
+    assert result["verified_open_rfqs"] == 1 and result["verified_new_leads"] == 0
+    assert result["candidates"][0]["next_action"] == "Verify RFQ"
+    assert "private_contact" not in result["candidates"][0]
+    runtime.get_source_event.assert_called_once_with("scheduled_management", "daily-plan:2026-12-30")
+    assert len(runtime.mock_calls) == 1
+    runtime.get_source_event.side_effect = RuntimeError("private detail")
+    result = read_daily_management_result(runtime=runtime, clock=clock)
+    assert result["status"] == "receipt_unavailable" and "private detail" not in str(result)
+

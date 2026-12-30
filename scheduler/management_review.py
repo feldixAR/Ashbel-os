@@ -313,3 +313,71 @@ def run_management_review(context, *, runtime=None, project_request=None):
     # authorized business action and its readback are required for completion.
     return receipt
 
+def read_daily_management_result(*, runtime=None, clock=None):
+    """Read only today's durable scheduled event; never invoke discovery or a retry.
+
+    A provider/scheduler failure is not a zero-lead outcome. Expose the
+    recorded states separately from actual business acceptance.
+    """
+    slot = (clock or datetime.now(ZoneInfo("Asia/Jerusalem"))).astimezone(
+        ZoneInfo("Asia/Jerusalem")).date().isoformat()
+    axes = ("private_homes", "residential_buildings", "referral_partners")
+    result = {"slot": slot, "status": "not_recorded", "business_acceptance": False,
+              "qa_passed": False, "research_status": "not_recorded",
+              "axes": {axis: {"status": "not_verified", "candidate_count": None}
+                       for axis in axes}}
+    try:
+        if runtime is None:
+            from services.business_events import runtime
+        event = runtime.get_source_event("scheduled_management", f"daily-plan:{slot}")
+    except Exception:
+        return {**result, "status": "receipt_unavailable"}
+    if not event:
+        return result
+    result.update(status=event.get("status") or "unverified",
+                  event_id=event.get("id"), trace_id=event.get("trace_id"),
+                  occurred_at=event.get("occurred_at"))
+    facts, output = event.get("facts") or {}, event.get("output") or {}
+    result.update(source_version=facts.get("source_version"),
+                  spec_revision=facts.get("spec_revision"),
+                  writeback_status=(output.get("source_writeback") or {}).get("status"),
+                  model_status=(output.get("ai_specialists") or {}).get("status"),
+                  model_reason=(output.get("ai_specialists") or {}).get("reason"),
+                  reason=event.get("last_error_code"))
+    # Do not label a structural receipt as independent business acceptance.
+    try:
+        result["qa_passed"] = bool(_background_evidence(event).get("qa_passed"))
+    except (TypeError, ValueError, KeyError):
+        result["qa_passed"] = False
+    research = output.get("public_opportunity_research")
+    if not isinstance(research, dict):
+        return result
+    result.update(research_status=research.get("status") or "unverified",
+                  research_reason=research.get("reason"))
+    coverage = research.get("revenue_axis_coverage") or {}
+    if not isinstance(coverage, dict):
+        coverage = {}
+    for axis in axes:
+        entry = coverage.get(axis) or {}
+        if not isinstance(entry, dict):
+            continue
+        count = entry.get("candidate_count")
+        if entry.get("status") in {"research_blocked", "not_searched_in_this_batch", "not_verified"}:
+            count = None
+        result["axes"][axis] = {
+            "status": entry.get("status") or "not_verified",
+            "reason": entry.get("reason"),
+            "candidate_count": count if type(count) is int and count >= 0 else None,
+        }
+    for key in ("verified_new_leads", "verified_open_rfqs"):
+        count = research.get(key)
+        result[key] = count if type(count) is int and count >= 0 else None
+    # Expose internal tasks only as recorded candidates, not contacts or leads.
+    if result["qa_passed"] and research.get("status") == "screened_read_only":
+        result["candidates"] = [
+            {k: str(row.get(k) or "")[:350] for k in
+             ("project_name", "city", "project_stage", "source_url", "next_action")}
+            for row in (research.get("candidates") or [])[:12] if isinstance(row, dict)
+        ]
+    return result
+

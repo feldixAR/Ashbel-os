@@ -340,7 +340,10 @@ def owner_overview():
         from api.routes.owner_chat import load_business_context
         from services.integrations.governing_spec import load_governing_spec
         from services.business_events.owner_decisions import overview
-        return _response(overview(load_business_context(), load_governing_spec()))
+        from scheduler.management_review import read_daily_management_result
+        result = overview(load_business_context(), load_governing_spec())
+        # Reuse the persisted event; no model, source research, write or new scheduler.
+        return _response({**result, "daily_management_result": read_daily_management_result()})
     except Exception:
         return _failure("לא ניתן לאמת את נתוני ההנהלה או את סעיף 10ג. נסה לרענן.", 503)
 
