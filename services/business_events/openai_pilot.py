@@ -43,6 +43,54 @@ def _amount(row):
     return value
 
 
+def _ledger_summary(rows):
+    """Same admission math as reserve; distinguish guarded holds from metered estimates."""
+    held = metered = settled_count = research_count = 0
+    for row in rows:
+        amount = _amount(row)
+        if row.action == "research":
+            research_count += 1
+        if (row.output_data or {}).get("settled") is True:
+            metered += amount
+            settled_count += 1
+        else:
+            held += amount
+    total = held + metered
+    def denial(research):
+        if len(rows) >= MAX_CALLS:
+            return "request_count_limit"
+        if research and research_count >= MAX_RESEARCH_CALLS:
+            return "research_count_limit"
+        if total + (SEARCH_HOLD if research else TEXT_HOLD) > LIMIT_MICRO_USD:
+            return "guarded_amount_limit"
+        return None
+    return {
+        "status": "verified_guard_ledger", "actual_billing_verified": False,
+        "guard_limit_micro_usd": LIMIT_MICRO_USD, "guarded_micro_usd": total,
+        "unsettled_hold_micro_usd": held, "settled_guard_estimate_micro_usd": metered,
+        "reservations": len(rows), "settled_reservations": settled_count,
+        "unsettled_reservations": len(rows) - settled_count,
+        "research_reservations": research_count,
+        "research_admission_blocker": denial(True), "text_admission_blocker": denial(False),
+    }
+
+
+def budget_snapshot():
+    """Read existing guard ledger only; no reservation, settlement or provider call."""
+    from services.storage.db import get_session
+    from services.storage.models.task import TaskModel
+    try:
+        with get_session() as session:
+            _locked(session)
+            rows = session.query(TaskModel).filter_by(type=LEDGER_TYPE).all()
+            return _ledger_summary(rows)
+    except ProviderAccessBlocked as exc:
+        return {"status": "blocked", "reason": str(exc), "actual_billing_verified": False}
+    except Exception:
+        return {"status": "blocked", "reason": "openai_pilot_durable_budget_unavailable",
+                "actual_billing_verified": False}
+
+
 def reserve(model, *, research=False):
     from services.storage.db import get_session
     from services.storage.models.task import TaskModel
@@ -53,9 +101,8 @@ def reserve(model, *, research=False):
         with get_session() as session:
             _locked(session)
             rows = session.query(TaskModel).filter_by(type=LEDGER_TYPE).all()
-            if (len(rows) >= MAX_CALLS
-                    or (research and sum(r.action == "research" for r in rows) >= MAX_RESEARCH_CALLS)
-                    or sum(_amount(r) for r in rows) + hold > LIMIT_MICRO_USD):
+            summary = _ledger_summary(rows)
+            if summary["research_admission_blocker" if research else "text_admission_blocker"]:
                 raise ProviderAccessBlocked("openai_pilot_lifetime_limit")
             ident = new_uuid()
             # Done means bookkeeping, not business work or successful API call.

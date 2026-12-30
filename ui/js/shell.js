@@ -271,11 +271,19 @@ const Shell = (() => {
     function dailyManagement(data) {
       const r = data.daily_management_result;
       add(body,'h3','תוצאת הריצה האוטונומית');
+      const budget=data.pilot_budget;
+      if (budget?.status==='verified_guard_ledger') {
+        const usd=n=>Number.isInteger(n)?'$'+(n/1000000).toFixed(2):'לא ידוע';
+        add(body,'small','מנגנון תקציב: '+usd(budget.guarded_micro_usd)+' מתוך '+usd(budget.guard_limit_micro_usd)
+          +' · שמור ללא מדידה '+usd(budget.unsettled_hold_micro_usd)
+          +' · אומדן מקבלות '+usd(budget.settled_guard_estimate_micro_usd)
+          +' · לא חיוב מאומת'+(budget.research_admission_blocker?' · '+budget.research_admission_blocker:''));
+      } else if (budget?.status==='blocked') add(body,'small','קריאת מנגנון התקציב חסומה: '+budget.reason);
       if (!r) { add(body,'p','אין ראיה זמינה לריצת הבוקר.'); return; }
       const names={private_homes:'בתים פרטיים',residential_buildings:'בנייני מגורים',referral_partners:'שותפי הפניה'};
       const labels={not_recorded:'לא נשמרה תוצאה',receipt_unavailable:'קריאת תוצאת הריצה חסומה',
         analyzed:'ניתוח נשמר',review_required:'דורש בדיקה',blocked:'חסום',retry:'ממתין להתאוששות',
-        processing:'בתהליך',screened_read_only:'סינון פנימי בוצע',research_blocked:'המחקר נחסם',
+        processing:'בתהליך',screened_read_only:'סינון פנימי בוצע',research_blocked:'המחקר נחסם', revalidated_sources_new_discovery_blocked:'מקורות קודמים אומתו מחדש; איתור חדש חסום',
         not_searched_in_this_batch:'לא נסרק באצווה זו',not_verified:'לא אומת',not_applicable:'לא נדרש'};
       const label=x=>labels[x] || x || 'לא אומת';
       add(body,'p',r.slot+' · '+label(r.status)+' · '+(r.qa_passed?'בקרת ניתוח אומתה':'בקרת ניתוח לא אומתה'),'deskNote');
@@ -433,6 +441,7 @@ const Shell = (() => {
             const item=research.revenue_axis_coverage[axis];
             if (!item) continue;
             const status=item.status==='research_blocked' ? 'המחקר נחסם או לא הושלם; אין מסקנה על היעדר הזדמנויות' :
+              item.status==='revalidated_sources_new_discovery_blocked' ? 'מקורות קודמים אומתו מחדש; איתור חדש חסום' :
               item.status==='not_searched_in_this_batch' ? 'טרם נסרק באצווה זו' :
               item.candidate_count ? item.candidate_count+' מועמדויות לבירור, לא לידים מאומתים' : 'לא נמצאה ראיה מתאימה באצווה';
             add(list,'li',label+': '+status);

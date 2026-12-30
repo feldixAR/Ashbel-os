@@ -476,7 +476,8 @@ def screen_live_opportunities(context, areas, *, timeout=45, axis="all"):
     from datetime import datetime
     from zoneinfo import ZoneInfo
     from engines.lead_acquisition_engine import review_public_opportunities
-    from services.business_events.research_receipt import AXES, research_once, recently_reviewed, fair_axis_order
+    from services.business_events.research_receipt import (AXES, research_once, recently_reviewed, fair_axis_order,
+                                                            revalidate_previous_sources)
     today = datetime.now(ZoneInfo("Asia/Jerusalem")).date()
     if axis not in AXES:
         raise ValueError("invalid_revenue_axis")
@@ -493,22 +494,23 @@ def screen_live_opportunities(context, areas, *, timeout=45, axis="all"):
     receipts, signals, consulted, failures, checks = {}, [], set(), {}, {}
     failure_receipts = {}
     pilot = os.getenv("ASHBEL_OPENAI_PILOT_ENABLED", "").lower() == "true"
+    admission_denial, guard = None, None
     try:
         if pilot:
-            from services.business_events.openai_pilot import authorize
+            from services.business_events.openai_pilot import authorize, budget_snapshot
             authorize(os.getenv("ASHBEL_OPENAI_SPECIALIST_MODEL", "").strip())
+            guard = budget_snapshot()
+            # Advisory snapshot only; reserve still locks/rechecks any actual call.
+            if guard.get("status") == "verified_guard_ledger" and guard.get("research_admission_blocker"):
+                admission_denial = "openai_pilot_lifetime_limit"
     except ProviderAccessBlocked as exc:
-        reason = str(exc)
-        for target in targets:
-            check["revenue_axis_coverage"][target].update(status="research_blocked", reason=reason)
-            failures[target] = reason
-        return {**check, "status": "blocked", "reason": reason, "axis_failures": failures,
-                "research": {"search_calls": 0, "consulted_sources": 0,
-                             "axis_receipts": {}, "axis_failures": failures, "axis_failure_receipts": {}}}
+        admission_denial = str(exc)  # direct evidence reads remain independent
     if pilot and axis == "all":
         targets = fair_axis_order(areas, today, targets)
-    for target in targets:
+    for target_index, target in enumerate(targets):
         def fetch():
+            if admission_denial:
+                raise ProviderAccessBlocked(admission_denial)
             remaining = deadline - time.monotonic()
             if remaining <= 1:
                 raise ProviderAccessBlocked("public_research_time_budget_exhausted")
@@ -519,7 +521,10 @@ def screen_live_opportunities(context, areas, *, timeout=45, axis="all"):
             # Do not claim a new durable receipt if there is no remaining time.
             # A completed receipt is still reusable after the time budget expires.
             research = (research_once(areas, today, fetch, axis=target,
-                                      can_fetch=lambda: deadline - time.monotonic() > 1)
+                                      can_fetch=lambda: deadline - time.monotonic() > 1,
+                                      revalidate=lambda: revalidate_previous_sources(
+                                          areas, today, target, deadline=min(deadline, time.monotonic() +
+                                              max(1, (deadline - time.monotonic()) / (len(targets) - target_index)))))
                         if pilot else fetch())
         except (ProviderAccessBlocked, ProviderResponseError) as exc:
             failures[target] = getattr(exc, "reason", None) or str(exc)
@@ -527,18 +532,31 @@ def screen_live_opportunities(context, areas, *, timeout=45, axis="all"):
                                         "receipt_reused": getattr(exc, "receipt_reused", False)}
             if isinstance(exc, ProviderResponseError):
                 failure_receipts[target]["provider_trace"] = exc.trace
+            if getattr(exc, "direct_revalidation_status", None):
+                failure_receipts[target]["direct_revalidation_status"] = exc.direct_revalidation_status
             continue
         except Exception as exc:
             failures[target] = type(exc).__name__
             continue
-        receipts[target] = {"search_calls": research["search_calls"],
+        direct_only = research.get("method") == "direct_revalidation"
+        if direct_only:
+            failures[target] = research["discovery_blocked_reason"]
+            failure_receipts[target] = {"reason": failures[target],
+                "receipt_reused": research.get("reused", False),
+                "direct_revalidation_status": research.get("direct_revalidation_status"),
+                **({"provider_trace": research["provider_trace"]} if research.get("provider_trace") else {})}
+        receipts[target] = {"method": "direct_revalidation" if direct_only else "provider_discovery",
+                            "new_discovery_completed": not direct_only,
+                            "search_calls": research["search_calls"],
                             "consulted_sources": len(research["consulted_urls"]),
                             "receipt_reused": research.get("reused", False),
                             "previous_exact_repeats_skipped": research.get("previous_exact_repeats_skipped", 0),
                             "searched_at": research.get("searched_at"),
                             "source_search_calls": research.get("source_search_calls", research["search_calls"]),
                             "partial_tool_receipt": research.get("partial_tool_receipt", False),
-                            "provider_trace": research["provider_trace"]}
+                            "provider_trace": research.get("provider_trace"),
+                            **({"direct_source_lineage": research["direct_source_lineage"]}
+                               if direct_only else {})}
         kinds = {"private_homes": {"private_home"}, "residential_buildings": {"residential_project", "aluminum_rfq"},
                  "referral_partners": {"referral_partner"}}
         signals.extend(s for s in research["signals"] if s.get("kind") in kinds[target])
@@ -552,7 +570,14 @@ def screen_live_opportunities(context, areas, *, timeout=45, axis="all"):
                                 "reason": next(iter(failures.values()), "public_research_unavailable"),
                                 "axis_failures": failures})
     for target, reason in failures.items():
-        result["revenue_axis_coverage"][target].update(status="research_blocked", reason=reason)
+        direct_only = (receipts.get(target) or {}).get("method") == "direct_revalidation"
+        result["revenue_axis_coverage"][target].update(
+            status="revalidated_sources_new_discovery_blocked" if direct_only else "research_blocked",
+            reason=reason, new_discovery_completed=False)
+    for candidate in result.get("candidates", []):
+        if (receipts.get(candidate.get("revenue_axis")) or {}).get("method") == "direct_revalidation":
+            candidate["research_method"] = "direct_revalidation"
+            candidate["new_discovery"] = False
     for target, receipt in receipts.items():
         if receipt["partial_tool_receipt"]:
             result["revenue_axis_coverage"][target]["partial_tool_receipt"] = True
@@ -565,7 +590,10 @@ def screen_live_opportunities(context, areas, *, timeout=45, axis="all"):
             if not receipt.get("receipt_reused"):
                 failed_measured += count
         elif receipt["reason"] not in {"public_research_time_budget_exhausted",
-                "openai_plan_access_pending", "openai_pilot_model_not_allowed"}:
+                "openai_plan_access_pending", "openai_pilot_model_not_allowed",
+                "openai_pilot_lifetime_limit", "openai_pilot_durable_budget_unavailable",
+                "openai_pilot_budget_ledger_unverified", "openai_research_not_enabled",
+                "openai_provider_not_configured", "public_research_domains_not_configured"}:
             unknown.append(target)
     unknown.extend(a for a in failures if a not in failure_receipts)
     return {**result, "research": {"search_calls": sum(r["search_calls"] for r in receipts.values()) + failed_measured,
@@ -576,4 +604,7 @@ def screen_live_opportunities(context, areas, *, timeout=45, axis="all"):
                                   "receipt_reused": bool(receipts) and all(r["receipt_reused"] for r in receipts.values()),
                                   "axis_receipts": receipts, "axis_failures": failures,
                                   "axis_failure_receipts": failure_receipts,
-                                  "provider_trace": next(iter(receipts.values()))["provider_trace"] if receipts else None}}
+                                   "directly_revalidated_axes": [a for a, r in receipts.items() if r["method"] == "direct_revalidation"],
+                                  "pilot_guard_before_research": guard,
+                                  "provider_trace": next((r["provider_trace"] for r in receipts.values()
+                                                          if r["method"] == "provider_discovery"), None)}}

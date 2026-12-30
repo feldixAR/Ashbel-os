@@ -59,3 +59,24 @@ def test_real_adapter_reserves_before_sdk_and_settles_receipt(monkeypatch):
     with pytest.raises(ProviderAccessBlocked, match="openai_pilot_lifetime_limit"):
         openai_responses.invoke("sales", "rules", "request", max_tokens=100, timeout=5)
     factory.assert_not_called()
+
+
+def test_guard_diagnostic_separates_unsettled_holds_and_settled_estimates(monkeypatch):
+    rows = [
+        NS(action="research", output_data={"guard_micro_usd": 850_000, "settled": False}),
+        NS(action="research", output_data={"guard_micro_usd": 21_000, "settled": True}),
+        NS(action="text", output_data={"guard_micro_usd": 270_000, "settled": False}),
+    ]
+    monkeypatch.setattr(openai_pilot, "LIMIT_MICRO_USD", 1_500_000)
+    summary = openai_pilot._ledger_summary(rows)
+    assert summary["guarded_micro_usd"] == 1_141_000
+    assert summary["unsettled_hold_micro_usd"] == 1_120_000
+    assert summary["settled_guard_estimate_micro_usd"] == 21_000
+    assert summary["reservations"] == 3 and summary["research_reservations"] == 2
+    assert summary["research_admission_blocker"] == "guarded_amount_limit"
+    assert summary["text_admission_blocker"] is None
+    assert summary["actual_billing_verified"] is False
+    assert rows[0].output_data == {"guard_micro_usd": 850_000, "settled": False}
+    rows[0].output_data["guard_micro_usd"] = "invalid"
+    with pytest.raises(ProviderAccessBlocked, match="ledger_unverified"):
+        openai_pilot._ledger_summary(rows)

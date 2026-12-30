@@ -517,7 +517,9 @@ def process_event(event_id, context=None, clock=None):
                     labels = {"private_homes": "בתים פרטיים", "residential_buildings": "בנייני מגורים",
                               "referral_partners": "שותפי הפניה"}
                     by_axis = "".join("\n- " + label + ": " +
-                        (str(coverage[axis]["candidate_count"]) + " מועמדויות לבדיקה" if coverage[axis]["candidate_count"]
+                        ("אומתו מחדש " + str(coverage[axis]["candidate_count"]) + " מועמדויות ממקורות קודמים; איתור חדש חסום"
+                         if coverage[axis]["status"] == "revalidated_sources_new_discovery_blocked" else
+                         str(coverage[axis]["candidate_count"]) + " מועמדויות לבדיקה" if coverage[axis]["candidate_count"]
                          else "לא נסרק באצווה זו" if coverage[axis]["status"] == "not_searched_in_this_batch"
                          else "המחקר נחסם ולא הושלם" if coverage[axis]["status"] == "research_blocked"
                          else "לא נמצאה ראיה מתאימה באצווה זו")

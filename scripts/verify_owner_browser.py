@@ -128,6 +128,12 @@ def fixture_event(eid):
 
 
 owner_chat.runtime.get_event = fixture_event
+from services.business_events import openai_pilot
+openai_pilot.budget_snapshot = lambda: {
+    "status": "verified_guard_ledger", "guarded_micro_usd": 4_500_000,
+    "guard_limit_micro_usd": 4_750_000, "unsettled_hold_micro_usd": 4_200_000,
+    "settled_guard_estimate_micro_usd": 300_000, "research_admission_blocker": "guarded_amount_limit",
+    "actual_billing_verified": False}
 owner_chat.runtime.get_source_event = lambda source, slot: {
     "id": "fixture-morning-event", "status": "analyzed", "trace_id": "fixture-morning",
     "facts": {}, "output": {
@@ -207,6 +213,8 @@ with sync_playwright() as p:
     page.locator("#deskBody").get_by_text("לבדוק תחילה 3", exact=False).wait_for()
     assert "תוצאת הריצה האוטונומית" in page.locator("#deskBody").inner_text()
     assert "fixture_budget_gate" in page.locator("#deskBody").inner_text()
+    assert "$4.20" in page.locator("#deskBody").inner_text()
+    assert "לא חיוב מאומת" in page.locator("#deskBody").inner_text()
     assert "בתים פרטיים: המחקר נחסם" in page.locator("#deskBody").inner_text()
     assert "0 מועמדויות" not in page.locator("#deskBody").inner_text()
     page.get_by_role("button", name="שיווק ואסטרטגיה", exact=True).click()
