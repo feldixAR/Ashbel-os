@@ -406,15 +406,11 @@ def _public_page_reader(domains, deadline):
     def norm(value):
         return " ".join(unicodedata.normalize("NFKC", str(value)).split())
 
-    pages = {}
-    def read(raw):
+    def fetch(raw, *, csv=False):
         url = public_opportunity_url(raw)
         host = urlsplit(url).hostname
         if not host or not any(host == d or host.endswith("." + d) for d in domains):
             return None
-        if url in pages:
-            return pages[url]
-        pages[url] = None  # cache failures too; no duplicate reads in this slice
         remaining = deadline - time.monotonic()
         if remaining <= 1:
             return None
@@ -426,29 +422,65 @@ def _public_page_reader(domains, deadline):
                 session.trust_env = False
                 with session.get(url, timeout=min(5, remaining), allow_redirects=False,
                                  stream=True, headers={"User-Agent": "AshbelOS public evidence reader"}) as response:
-                    if response.status_code != 200 or "html" not in response.headers.get("Content-Type", "").lower():
+                    content_type = response.headers.get("Content-Type", "").lower()
+                    if response.status_code != 200 or (not csv and "html" not in content_type):
+                        return None
+                    if csv and not any(t in content_type for t in ("csv", "text/plain", "application/octet-stream")):
                         return None
                     body = bytearray()
                     for chunk in response.iter_content(chunk_size=16384):
                         body.extend(chunk)
-                        if len(body) > 1_000_000 or time.monotonic() >= deadline:
+                        if len(body) > (2_000_000 if csv else 1_000_000) or time.monotonic() >= deadline:
                             return None
-                    parser = VisibleText()
-                    parser.feed(body.decode(response.encoding or "utf-8", errors="replace"))
-            links = []
-            for href, label in parser.links:
-                try:
-                    link = public_opportunity_url(urljoin(url, href))
-                    if urlsplit(link).hostname == host and link != url and label.strip():
-                        links.append((link, norm(label)))
-                except (ValueError, TypeError):
-                    continue
-            pages[url] = {"text": norm(" ".join(parser.parts)),
-                          "headings": [norm(h) for h in parser.headings],
-                          "links": links[:80]}
+                    return body.decode("utf-8-sig" if csv else response.encoding or "utf-8", errors="strict" if csv else "replace")
         except (ValueError, TypeError, OSError, requests.RequestException):
             return None
+
+    pages = {}
+    def read(raw):
+        url = public_opportunity_url(raw)
+        host = urlsplit(url).hostname
+        if url in pages:
+            return pages[url]
+        pages[url] = None
+        body = fetch(url)
+        if body is None:
+            return None
+        parser = VisibleText()
+        parser.feed(body)
+        links = []
+        for href, label in parser.links:
+            try:
+                link = public_opportunity_url(urljoin(url, href))
+                if urlsplit(link).hostname == host and link != url and label.strip():
+                    links.append((link, norm(label)))
+            except (ValueError, TypeError):
+                continue
+        pages[url] = {"text": norm(" ".join(parser.parts)),
+                      "headings": [norm(h) for h in parser.headings],
+                      "links": links}
+        # Only the expressly loaded public map feed of this known source.
+        # No script execution or generalized hidden endpoint probing.
+        if url == "https://www.bonim-beisrael.com/":
+            import re
+            feeds = set(re.findall(r"var\s+CSV_URL\s*=\s*['\"]([^'\"]+)['\"]", body))
+            if len(feeds) == 1:
+                try:
+                    feed = public_opportunity_url(urljoin(url, feeds.pop()))
+                    if (urlsplit(feed).hostname == host and
+                            re.fullmatch(r"/wp-content/uploads/[0-9/]+/projects-map[^/]*\.csv", urlsplit(feed).path)):
+                        pages[url]["public_map_feed"] = feed
+                except (ValueError, TypeError):
+                    pass
         return pages[url]
+
+    def read_bonim_feed(url):
+        # Require the exact same-origin URL advertised by the read homepage.
+        page = read("https://www.bonim-beisrael.com/")
+        if not page or url != page.get("public_map_feed"):
+            return None
+        return fetch(url, csv=True)
+    read.bonim_feed = read_bonim_feed
     return read
 
 
@@ -494,12 +526,15 @@ def _verify_public_sources(signals, consulted, domains, deadline, *, reader=None
             digest = hashlib.sha256(json.dumps(signal, ensure_ascii=False, sort_keys=True).encode()).hexdigest()
             checks[digest] = {"status": "verified_current_page", "source_url": url,
                               "checked_at": dt.datetime.now(dt.timezone.utc).isoformat()}
-            if signal.get("kind") != "referral_partner":
-                checks[digest]["demand_status_conflict"] = bool(re.search(
-                    r"(?:מכרז|בקשה).{0,25}(?:בוטל|נסגר)|נבחר ספק|tender.{0,25}(?:cancelled|canceled|closed)", page, re.I))
+            from skills.public_demand import public_demand_status
+            demand = public_demand_status(excerpt, signal.get("kind"))
+            page_demand = public_demand_status(page, signal.get("kind"))
+            if page_demand == "contradicted":
+                demand = page_demand
+            checks[digest]["demand_status"] = demand
+            checks[digest]["demand_status_conflict"] = demand == "contradicted"
             if signal.get("kind") == "aluminum_rfq":
-                checks[digest]["rfq_status_conflict"] = bool(re.search(
-                    r"מכרז.{0,20}(?:בוטל|נסגר)|tender.{0,20}(?:cancelled|canceled|closed)", page, re.I))
+                checks[digest]["rfq_status_conflict"] = demand == "contradicted"
             # Corroborate the exact business-route text separately. A provider
             # consultation or a project page alone never establishes a route.
             from skills.outreach_intelligence import recommend_public_contact_route
@@ -516,14 +551,14 @@ def _verify_public_sources(signals, consulted, domains, deadline, *, reader=None
     return checks
 
 
-def screen_live_opportunities(context, areas, *, timeout=45, axis="all"):
+def screen_live_opportunities(context, areas, *, timeout=45, axis="all", source_focus=None):
     """One shared CRM screen; independent, resumable axis receipts under the pilot."""
     import time
     from datetime import datetime
     from zoneinfo import ZoneInfo
     from engines.lead_acquisition_engine import review_public_opportunities
     from services.business_events.research_receipt import (AXES, research_once, recently_reviewed, fair_axis_order,
-                                                            revalidate_previous_sources)
+                                                            revalidate_previous_sources, configured_domains)
     today = datetime.now(ZoneInfo("Asia/Jerusalem")).date()
     if axis not in AXES:
         raise ValueError("invalid_revenue_axis")
@@ -536,9 +571,14 @@ def screen_live_opportunities(context, areas, *, timeout=45, axis="all"):
     order = ("referral_partners", "private_homes", "residential_buildings")
     offset = today.toordinal() % len(order)
     targets = order[offset:] + order[:offset] if axis == "all" else (axis,)
+    if source_focus is not None:
+        targets = tuple(a for a in targets if source_focus in configured_domains(a))
+        if not targets:
+            return {**check, "status": "blocked", "reason": "source_focus_not_configured"}
     deadline = time.monotonic() + timeout
     receipts, signals, consulted, failures, checks = {}, [], set(), {}, {}
     failure_receipts = {}
+    structured_sources = []
     pilot = os.getenv("ASHBEL_OPENAI_PILOT_ENABLED", "").lower() == "true"
     admission_denial, guard = None, None
     try:
@@ -551,10 +591,12 @@ def screen_live_opportunities(context, areas, *, timeout=45, axis="all"):
                 admission_denial = "openai_pilot_lifetime_limit"
     except ProviderAccessBlocked as exc:
         admission_denial = str(exc)  # direct evidence reads remain independent
-    if pilot and axis == "all":
+    if pilot and axis == "all" and source_focus is None:
         targets = fair_axis_order(areas, today, targets)
     for target_index, target in enumerate(targets):
         def fetch():
+            if source_focus:
+                raise ProviderAccessBlocked("public_research_source_focus_direct_only")
             if admission_denial:
                 raise ProviderAccessBlocked(admission_denial)
             remaining = deadline - time.monotonic()
@@ -568,11 +610,12 @@ def screen_live_opportunities(context, areas, *, timeout=45, axis="all"):
             # A completed receipt is still reusable after the time budget expires.
             research = (research_once(areas, today, fetch, axis=target,
                                       can_fetch=lambda: deadline - time.monotonic() > 1,
-                                      prefer_direct=not admission_denial,
+                                      prefer_direct=not admission_denial or bool(source_focus),
+                                      source_focus=source_focus,
                                       revalidate=lambda: revalidate_previous_sources(
-                                          areas, today, target, discover=True, deadline=min(deadline, time.monotonic() +
+                                          areas, today, target, discover=True, source_focus=source_focus, deadline=min(deadline, time.monotonic() +
                                               max(1, (deadline - time.monotonic()) / (len(targets) - target_index)))))
-                        if pilot else fetch())
+                        if pilot or source_focus else fetch())
         except (ProviderAccessBlocked, ProviderResponseError) as exc:
             failures[target] = getattr(exc, "reason", None) or str(exc)
             failure_receipts[target] = {"reason": failures[target],
@@ -581,12 +624,15 @@ def screen_live_opportunities(context, areas, *, timeout=45, axis="all"):
                 failure_receipts[target]["provider_trace"] = exc.trace
             if getattr(exc, "direct_revalidation_status", None):
                 failure_receipts[target]["direct_revalidation_status"] = exc.direct_revalidation_status
+            if getattr(exc, "structured_source_failure", None):
+                failure_receipts[target]["structured_source_failure"] = exc.structured_source_failure
             continue
         except Exception as exc:
             failures[target] = type(exc).__name__
             continue
-        direct_only = research.get("method") in {"direct_revalidation", "direct_discovery"}
+        direct_only = research.get("method") in {"direct_revalidation", "direct_discovery", "direct_structured_scan"}
         direct_new = research.get("method") == "direct_discovery"
+        structured_sources.extend(research.get("structured_sources", []))
         if direct_only:
             failures[target] = research["discovery_blocked_reason"]
             failure_receipts[target] = {"reason": failures[target],
@@ -602,10 +648,12 @@ def screen_live_opportunities(context, areas, *, timeout=45, axis="all"):
                             "searched_at": research.get("searched_at"),
                             "source_search_calls": research.get("source_search_calls", research["search_calls"]),
                             "partial_tool_receipt": research.get("partial_tool_receipt", False),
+                            "direct_scan_partial": research.get("direct_scan_partial", False),
                             "provider_trace": research.get("provider_trace"),
                             **({"direct_source_lineage": research["direct_source_lineage"],
                                 "direct_discovery_digests": research.get("direct_discovery_digests", []),
-                                "direct_attempts": research.get("direct_attempts", [])}
+                                "direct_attempts": research.get("direct_attempts", []),
+                                "structured_source_coverage": [{k: b[k] for k in ("source_url", "status", "counts", "area_coverage", "source_sha256", "material_changed", "observed_date")} for b in research.get("structured_sources", [])]}
                                if direct_only else {})}
         kinds = {"private_homes": {"private_home"}, "residential_buildings": {"residential_project", "aluminum_rfq"},
                  "referral_partners": {"referral_partner"}}
@@ -615,14 +663,32 @@ def screen_live_opportunities(context, areas, *, timeout=45, axis="all"):
     # An all-failed screen is still evidence of which axes were blocked,
     # not evidence they have no opportunities. Never discard failure receipts.
     result = (review_public_opportunities(context, signals, areas, today=today,
-                                          consulted_urls=consulted, axis=axis, source_checks=checks)
+                                          consulted_urls=consulted, axis=axis, source_checks=checks, structured_sources=structured_sources)
               if receipts else {**check, "status": "blocked",
                                 "reason": next(iter(failures.values()), "public_research_unavailable"),
                                 "axis_failures": failures})
+    # A durable owner rejection suppresses recurrence across fresh source rows,
+    # changed fingerprints and daily runs; a source change never reopens it.
+    if result.get("status") == "screened_read_only":
+        from services.business_events.owner_decisions import opportunity_identity, opportunity_decision
+        retained, suppressed = [], []
+        for candidate in result.get("candidates", []):
+            ident = opportunity_identity(candidate)
+            candidate["opportunity_id"] = ident
+            if opportunity_decision(ident) == "REJECT":
+                suppressed.append(ident)
+            else:
+                retained.append(candidate)
+        result["candidates"] = retained
+        result["owner_rejected_count"] = len(suppressed)
+        result["verified_open_rfqs"] = sum(c["verified_public_rfq"] for c in retained)
+        for target, coverage in result.get("revenue_axis_coverage", {}).items():
+            coverage["candidate_count"] = sum(c["revenue_axis"] == target for c in retained)
     for target, reason in failures.items():
         method = (receipts.get(target) or {}).get("method")
         result["revenue_axis_coverage"][target].update(
-            status=("direct_sources_discovered" if method == "direct_discovery" else
+            status=("structured_source_scanned" if method == "direct_structured_scan" else
+                    "direct_sources_discovered" if method == "direct_discovery" else
                     "revalidated_sources_new_discovery_blocked" if method == "direct_revalidation" else "research_blocked"),
             reason=reason, new_discovery_completed=method == "direct_discovery")
     for candidate in result.get("candidates", []):
@@ -632,6 +698,10 @@ def screen_live_opportunities(context, areas, *, timeout=45, axis="all"):
             candidate["research_method"] = "direct_discovery" if is_new else "direct_revalidation"
             candidate["new_discovery"] = is_new
     for target, receipt in receipts.items():
+        if receipt.get("structured_source_coverage"):
+            result["revenue_axis_coverage"][target]["structured_source_coverage"] = receipt["structured_source_coverage"]
+        if receipt.get("direct_scan_partial"):
+            result["revenue_axis_coverage"][target]["direct_scan_partial"] = True
         if receipt["partial_tool_receipt"]:
             result["revenue_axis_coverage"][target]["partial_tool_receipt"] = True
     failed_measured, unknown = 0, []
@@ -647,7 +717,7 @@ def screen_live_opportunities(context, areas, *, timeout=45, axis="all"):
                 "openai_pilot_lifetime_limit", "openai_pilot_durable_budget_unavailable",
                 "openai_pilot_budget_ledger_unverified", "openai_research_not_enabled",
                 "openai_provider_not_configured", "public_research_domains_not_configured",
-                "public_research_direct_evidence_preferred"}:
+                "public_research_direct_evidence_preferred", "public_research_source_focus_direct_only"}:
             unknown.append(target)
     unknown.extend(a for a in failures if a not in failure_receipts)
     return {**result, "research": {"search_calls": sum(r["search_calls"] for r in receipts.values()) + failed_measured,

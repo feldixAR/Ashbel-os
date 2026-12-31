@@ -119,7 +119,8 @@ def test_verified_rfq_progresses_to_internal_draft_not_send():
     assert screen({digest:check})["candidates"][0]["internal_task"]["id"]==candidate["internal_task"]["id"]
     assert not screen({})["candidates"][0]["draft_eligible"]
     assert not screen({digest:{**check,"checked_at":"2026-12-28T09:00:00+00:00"}})["candidates"][0]["draft_eligible"]
-    assert not screen({digest:{**check,"rfq_status_conflict":True}})["candidates"][0]["draft_eligible"]
+    rejected = screen({digest:{**check,"rfq_status_conflict":True}})
+    assert not rejected["candidates"] and rejected["rejected"][0]["reason"] == "source_demand_contradicted"
 
 
 def test_active_chat_sliding_inactivity_not_fixed_and_session_cap(app,monkeypatch):

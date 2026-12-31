@@ -217,6 +217,9 @@ def _run_role(role, event, context, trace_id, previous=None):
                      input_data={'event_id': event['id'], 'source_ref': event['source_ref'],
                                  'context_fingerprint': context.get('snapshot_sha256'),
                                  'contract': role_contract(role),
+                                 **({"phase1_round": previous["phase1_round"],
+                                     "opportunity_ids": [c["opportunity_id"] for c in previous.get("phase1_candidates", [])]}
+                                    if previous and "phase1_round" in previous else {}),
                                  **({'consultations': previous['consultations']}
                                     if previous and 'consultations' in previous else {})},
                      model_used='native_deterministic', risk_level=1)
@@ -521,10 +524,16 @@ def process_event(event_id, context=None, clock=None):
                     elif not areas:
                         public_research = {"status": "blocked", "reason": "public_research_areas_not_configured"}
                     else:
-                        from services.business_events.research_receipt import research_axis_for_question
+                        from services.business_events.research_receipt import research_axis_for_question, configured_domains
                         axis = research_axis_for_question(facts.get("owner_question")) if owner_discovery else "all"
+                        question = str(facts.get("owner_question") or "").lower() if owner_discovery else ""
+                        focus = sorted((d for d in configured_domains(axis) if d in question), key=len, reverse=True)
+                        focus = [d for d in focus if not any(x.endswith("." + d) for x in focus if x != d)]
+                        # Explicit source-domain focus is direct and cannot
+                        # pass free-form text or private facts to a provider.
+                        kwargs = {"source_focus": focus[0]} if len(focus) == 1 else {}
                         public_research = screen_live_opportunities(
-                            context, areas, timeout=bounded_timeout(45, context.get("owner_model_deadline"), reserve=38), axis=axis)
+                            context, areas, timeout=bounded_timeout(45, context.get("owner_model_deadline"), reserve=38), axis=axis, **kwargs)
             except Exception as exc:
                 public_research = {"status": "blocked", "reason": type(exc).__name__}
             if public_research["status"] == "screened_read_only":
@@ -544,6 +553,19 @@ def process_event(event_id, context=None, clock=None):
                 if not proof["passed"]:
                     public_research.update(status="blocked", reason="public_task_projection_unverified")
                     tasks = {}
+                # Use existing role dispatcher/task receipts. The first
+                # round checks actual domain constraints; the second weighs
+                # alternatives and independently audits, not invented economics.
+                rows = [r for r in public_research.get("candidates", []) if r.get("opportunity_id")]
+                if rows and proof["passed"]:
+                    try:
+                        from services.business_events.department_coordination import coordinate_phase1
+                        council = coordinate_phase1(rows, lambda role, packet: _run_role(role, event, context, trace_id, packet))
+                        public_research["phase1_council"] = council
+                        decision["phase1_council"] = {"status": council["status"], "decisions": council["decisions"]}
+                    except Exception as exc:
+                        public_research["phase1_council"] = {"status": "blocked", "reason": type(exc).__name__}
+                        decision["phase1_council"] = {"status": "blocked"}
                 decision["public_opportunity_tasks"] = list(tasks.values())
                 daily = (decision.get("goal_progress") or {}).get("daily_action_plan")
                 if isinstance(daily, dict) and isinstance(daily.get("actions"), list):
@@ -570,6 +592,8 @@ def process_event(event_id, context=None, clock=None):
                          if coverage[axis]["status"] == "revalidated_sources_new_discovery_blocked" else
                          str(coverage[axis]["candidate_count"]) + " מועמדויות ממחקר ישיר מאומת; לא ליד או עסקה"
                          if coverage[axis]["status"] == "direct_sources_discovered" else
+                         str(coverage[axis]["candidate_count"]) + " מועמדויות במאגר ציבורי, פתיחות וכפילות טרם אומתו"
+                         if coverage[axis]["status"] == "structured_source_scanned" else
                          str(coverage[axis]["candidate_count"]) + " מועמדויות לבדיקה" if coverage[axis]["candidate_count"]
                          else "לא נסרק באצווה זו" if coverage[axis]["status"] == "not_searched_in_this_batch"
                          else "המחקר נחסם ולא הושלם" if coverage[axis]["status"] == "research_blocked"
@@ -583,7 +607,7 @@ def process_event(event_id, context=None, clock=None):
                                   + "\n  " + row["next_action"]
                                   + ("\n  ערוץ עסקי לבירור בלבד: " + row["contact_route"]["source_url"]
                                      if row.get("contact_route", {}).get("status") in {"provider_consulted_route_needs_verification", "independently_verified_business_route"} else
-                                     "\n  ערוץ התקשרות טרם אומת.") for row in candidates)
+                                     "\n  ערוץ התקשרות טרם אומת.") for row in candidates[:10])
                         + "".join("\nטיוטה פנימית " + row["project_name"] + ": " + row["approval_draft"]
                                   for row in candidates if row.get("draft_eligible") and row.get("approval_draft"))
                         + "\nלא נפתחה פנייה ולא נשמר ליד לא מאומת.")

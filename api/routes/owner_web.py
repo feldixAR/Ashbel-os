@@ -458,3 +458,20 @@ def owner_reply_approval(approval_id):
         return _response({"status": status, "sent_outreach": False, "mode": "draft_only"})
     except Exception:
         return _failure("התוצאה לא אומתה. אין לנסות לשלוח שוב; בדוק את האסמכתה.", 503)
+
+
+@bp.post("/owner/opportunity-decision")
+def owner_opportunity_decision():
+    try:
+        if not _auth(mutate=True):
+            return _failure("נדרשת התחברות מאומתת.", 401)
+        data = request.get_json(silent=True) or {}
+        if not isinstance(data, dict) or set(data) != {"event_id", "opportunity_id", "action"}:
+            return _failure("החלטה לא תקינה.", 400)
+        from services.business_events.owner_decisions import record_opportunity_decision
+        result = record_opportunity_decision(data["event_id"], data["opportunity_id"], data["action"])
+        return _response(result)
+    except ValueError:
+        return _failure("המועמדות או ההחלטה לא אומתו.", 409)
+    except Exception:
+        return _failure("שמירת ההחלטה לא אומתה.", 503)

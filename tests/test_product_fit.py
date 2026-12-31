@@ -18,8 +18,9 @@ class TestProfileDrivenContext:
         assert p.name
         assert p.domain
 
-    def test_draft_first_contact_body_non_empty(self):
+    def test_draft_first_contact_body_non_empty(self, monkeypatch):
         from skills.outreach_intelligence import draft_first_contact
+        monkeypatch.setattr("skills.learning_skills.get_best_template", lambda *a, **kw: None)
         draft = draft_first_contact({"name": "דוד כהן", "city": "תל אביב"})
         assert draft.body and len(draft.body) > 20
 

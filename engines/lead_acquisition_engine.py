@@ -288,7 +288,7 @@ def public_opportunity_url(value):
     return urlunsplit(("https", host, u.path.rstrip("/") or "/", "", ""))
 
 
-def review_public_opportunities(context, signals, areas, *, today=None, consulted_urls=None, axis="all", source_checks=None):
+def review_public_opportunities(context, signals, areas, *, today=None, consulted_urls=None, axis="all", source_checks=None, structured_sources=()):
     """Bounded evidence screening against the canonical CRM, strictly read-only.
 
     A provided excerpt or provider consultation is NOT independent confirmation
@@ -316,7 +316,13 @@ def review_public_opportunities(context, signals, areas, *, today=None, consulte
         return {"status": "blocked", "reason": "canonical_crm_or_policy_unverified",
                 "outreach_authorized": False, "crm_written": False, "sent_outreach": False}
 
-    if not isinstance(signals, list) or len(signals) > 10:
+    if not isinstance(signals, list):
+        raise ValueError("invalid_research_batch")
+    # Keep the provider/unverified input guard; direct source verified rows
+    # are governed by the actual read deadline, not an arbitrary count.
+    if sum(not isinstance(v, dict) or (source_checks or {}).get(
+            hashlib.sha256(json.dumps(v, ensure_ascii=False, sort_keys=True).encode()).hexdigest(), {}).get("status")
+            != "verified_current_page" for v in signals) > 10:
         raise ValueError("invalid_research_batch")
 
     def key(value):
@@ -473,9 +479,15 @@ def review_public_opportunities(context, signals, areas, *, today=None, consulte
                     ZoneInfo("Asia/Jerusalem")).date() == today
             except (ValueError, TypeError):
                 current_check = False
+            from skills.public_demand import public_demand_status
+            demand = public_demand_status(excerpt, opportunity)
+            if check.get("demand_status_conflict") or check.get("rfq_status_conflict") or check.get("demand_status") == "contradicted":
+                demand = "contradicted"
+            if demand == "contradicted":
+                raise ValueError("source_demand_contradicted")
             open_rfq = bool(opportunity == "aluminum_rfq" and corroborated and route_verified
                             and current_check and not check.get("rfq_status_conflict") and not check.get("demand_status_conflict")
-                            and conventional and not re.search(r"מכרז.{0,20}(?:בוטל|נסגר)|tender.{0,20}(?:cancelled|closed)", excerpt, re.I))
+                            and conventional and demand == "active" and not re.search(r"מכרז.{0,20}(?:בוטל|נסגר)|tender.{0,20}(?:cancelled|closed)", excerpt, re.I))
             if open_rfq:
                 next_action = "לבדוק תנאי סף, חבילת חלונות/תריסים, מפרט ותכולה, ולרכז טיוטת בקשת מסמכים לאישור לפני הדדליין."
             elif corroborated and opportunity == "aluminum_rfq":
@@ -489,12 +501,9 @@ def review_public_opportunities(context, signals, areas, *, today=None, consulte
             # project is profitable. A portfolio/dated building alone is NOT
             # a verified aluminum need. Partners evidence professional fit,
             # not willingness to collaborate.
-            explicit_need = bool(conventional and not check.get("demand_status_conflict") and re.search(r"אלומיניום|aluminium|aluminum", excerpt, re.I)
-                and re.search(r"דרוש(?:ים)?|מבקש(?:ים)?|מחפש(?:ים)?|בקשת הצעות|הגשת הצעות|מכרז פתוח|open tender|request for quotation|seeking", excerpt, re.I)
-                and not re.search(r"(?:מכרז|בקשה).{0,25}(?:בוטל|נסגר)|tender.{0,25}(?:cancelled|canceled|closed)", excerpt, re.I))
-            review_ready = bool(current_check and corroborated and (
-                open_rfq or (opportunity in {"private_home", "residential_project"} and explicit_need)
-                or opportunity == "referral_partner"))
+            explicit_need = demand == "active"
+            review_ready = bool(current_check and corroborated and explicit_need and (
+                open_rfq or opportunity in {"private_home", "residential_project", "referral_partner"}))
             draft_ready = bool(review_ready and route_verified)
             internal_task = None
             if review_ready:
@@ -532,6 +541,9 @@ def review_public_opportunities(context, signals, areas, *, today=None, consulte
                                    f"נא לברר מסמכי חבילת האלומיניום, תנאי סף ומועד הגשה {deadline.isoformat()}; "
                                    "אין לשלוח ללא אישור ממוקד." if open_rfq else draft.body),
                 "approval_required": True, "contact_route": contact,
+                "demand_status": demand, "phase1_decision": "HOLD",
+                "ready_for_approval": False,
+                "phase1_missing_gates": ["verified_contact_permission", "commercial_fit_and_quality_review"],
                 "verified_public_rfq": open_rfq, "draft_eligible": draft_ready, "internal_review_ready": review_ready,
                 "internal_task": internal_task,
             })
@@ -563,6 +575,13 @@ def review_public_opportunities(context, signals, areas, *, today=None, consulte
                        approval_draft=None, draft_eligible=False, verified_public_rfq=False, internal_review_ready=False, internal_task=None,
                        next_action=("אמת ערוץ עסקי משותף וזהות היעד פעם אחת; שמור את שני המקורות."
                                     if index == 0 else "המתן לבירור הערוץ המשותף; אין משימה או טיוטה נוספת."))
+    # Structured public map rows use the same canonical snapshot and result,
+    # with a separate evidence category: no fabricated per-project webpage.
+    if axis in {"all", "private_homes"}:
+        from skills.bonim_public_map import review
+        for batch in structured_sources:
+            if batch.get("observed_date") == today.isoformat():
+                qualified.extend(review(batch, records, today))
     axes = ("private_homes", "residential_buildings", "referral_partners")
     coverage = {name: {"candidate_count": sum(c["revenue_axis"] == name for c in qualified),
                        "status": "candidate_needs_verification" if any(c["revenue_axis"] == name for c in qualified)

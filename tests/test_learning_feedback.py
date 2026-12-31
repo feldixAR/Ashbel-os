@@ -111,7 +111,9 @@ class TestTemplateFeedbackLoop(unittest.TestCase):
     def test_no_learned_template_uses_default(self):
         from skills.outreach_intelligence import draft_first_contact
         lead = {"name": "ללא למידה", "segment": "totally_new_segment_xyz"}
-        draft = draft_first_contact(lead)
+        from unittest.mock import patch
+        with patch("skills.learning_skills.get_best_template", return_value=None):
+            draft = draft_first_contact(lead)
         self.assertIn("אשבל", draft.body, "Default template must contain brand name")
         self.assertTrue(len(draft.body) > 50)
 

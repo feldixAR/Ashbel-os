@@ -626,6 +626,7 @@ def interpret_snapshot(payload: dict, spreadsheet_id: str, fetched_at: str) -> d
          "relevance": row.get("דירוג רלוונטיות", ""),
          "source_url": row.get("קישור למקור", ""),
          "source_category": row.get("קטגוריית מקור", ""),
+         "external_source_key": row.get("מפתח מקור חיצוני", ""),
          "recorded_need": row.get("מה ביקש", ""),
          "source_published_date": row.get("תאריך פרסום מקור", ""),
          "source_history": row.get("סיכום ומעקב", ""),

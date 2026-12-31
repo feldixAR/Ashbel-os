@@ -441,12 +441,50 @@ const Shell = (() => {
             const item=research.revenue_axis_coverage[axis];
             if (!item) continue;
             const status=item.status==='research_blocked' ? 'המחקר נחסם או לא הושלם; אין מסקנה על היעדר הזדמנויות' :
+              item.status==='structured_source_scanned' ? item.candidate_count+' מועמדויות במאגר ציבורי; פתיחות, כפילות והרשאה טרם אומתו' :
               item.status==='direct_sources_discovered' ? 'נמצאה ראיה חדשה במקור ישיר; לא ליד מאומת' :
               item.status==='revalidated_sources_new_discovery_blocked' ? 'מקורות קודמים אומתו מחדש; איתור חדש חסום' :
               item.status==='not_searched_in_this_batch' ? 'טרם נסרק באצווה זו' :
               item.candidate_count ? item.candidate_count+' מועמדויות לבירור, לא לידים מאומתים' : 'לא נמצאה ראיה מתאימה באצווה';
             add(list,'li',label+': '+status);
           }
+        }
+        if (Array.isArray(research?.candidates) && research.candidates.length) {
+          const group=add(details,'details');
+          add(group,'summary','מועמדויות לבירור ('+research.candidates.length+')');
+          const filter=add(group,'input');
+          filter.placeholder='סינון לפי עיר, ציר או מקור';
+          const results=add(group,'ul');
+          for (const candidate of research.candidates) {
+            const row=add(results,'li');
+            row.dataset.search=[candidate.project_name,candidate.city,candidate.revenue_axis,candidate.source_url].join(' ').toLowerCase();
+            add(row,'span',candidate.project_name+' · '+candidate.city+' · '+(candidate.phase1_decision || 'HOLD')+' · '+candidate.next_action);
+            const source=add(row,'a',' מקור ');
+            source.href=candidate.source_url; source.target='_blank'; source.rel='noopener noreferrer';
+            const focus=add(row,'button','חפש עוד במקור');
+            focus.type='button';
+            focus.onclick=()=> {
+              const axes={private_homes:'בתים פרטיים',residential_buildings:'בנייני מגורים',referral_partners:'שותפי הפניה'};
+              // Existing chat and its authorization/receipt path, no new search endpoint.
+              input.value='אתר הזדמנויות חדשות '+(axes[candidate.revenue_axis] || '')+' במקור '+new URL(candidate.source_url).hostname;
+              input.focus();
+            };
+            const reject=add(row,'button','דחה');
+            reject.type='button';
+            let action='reject';
+            reject.onclick=async()=> {
+              reject.disabled=true;
+              const response=await API.ownerOpportunityDecision({event_id:run.event_id,opportunity_id:candidate.opportunity_id,action});
+              reject.disabled=false;
+              if (response.success) {
+                action=action==='reject'?'reopen':'reject';
+                reject.textContent=action==='reject'?'דחה':'נדחה — פתח מחדש';
+              } else reject.textContent='לא אומת — נסה לבדוק';
+            };
+          }
+          filter.oninput=()=> {
+            for (const row of results.children) row.hidden=!row.dataset.search.includes(filter.value.toLowerCase());
+          };
         }
       }
       if (typeof evidence.project_audit_detail === 'string') {

@@ -157,3 +157,23 @@ def coordinate_native(roles, event, context, invoke, *, max_workers=1, resumed=N
         "consultations": [q for r in selected for q in exchanges.get(r, [])],
         "ai_recommendations_revised": False,
     })
+
+
+
+def coordinate_phase1(candidates, invoke):
+    """Two bounded rounds through the same native dispatcher. One batched
+    call per relevant role, no per-row model call and no new scheduler."""
+    roles = ("marketing", "sales", "engineering", "procurement", "operations", "finance", "strategy")
+    first = {role: invoke(role, {"phase1_round": 1, "phase1_candidates": candidates}) for role in roles}
+    packet = {"phase1_round": 2, "phase1_candidates": candidates, "phase1_first_round": first}
+    decision = invoke("strategy", packet)
+    audit = invoke("auditor", packet)
+    expected = {row["opportunity_id"] for row in candidates}
+    decisions = decision.get("phase1_findings", [])
+    passed = (audit.get("passed") is True and audit.get("task_id") and decision.get("task_id")
+              and {r.get("opportunity_id") for r in decisions} == expected
+              and all(r.get("decision") == "HOLD" and r.get("outreach_authorized") is False for r in decisions))
+    return {"status": "native_hold_review_audited" if passed else "blocked",
+            "round_one": first, "round_two": {"strategy": decision, "auditor": audit},
+            "decisions": decisions if passed else [], "independent_professional_qa": False,
+            "outreach_authorized": False}

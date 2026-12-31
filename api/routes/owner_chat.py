@@ -1605,6 +1605,10 @@ def _web_evidence(response, status, source, context):
                 "status": public_research.get("status"), "reason": public_research.get("reason"),
                 "research": public_research.get("research"),
                 "screened_candidates": len(public_research.get("candidates", [])),
+                "candidates": [{k: row.get(k) for k in ("opportunity_id", "project_name", "city", "revenue_axis",
+                    "source_url", "phase1_decision", "next_action", "evidence_status", "ready_for_approval")}
+                    for row in public_research.get("candidates", []) if row.get("opportunity_id")],
+                "owner_rejected_count": public_research.get("owner_rejected_count", 0),
                 "revenue_axis_coverage": public_research.get("revenue_axis_coverage", {}),
                 "verified_new_leads": public_research.get("verified_new_leads", 0),
                 "verified_open_rfqs": public_research.get("verified_open_rfqs", 0),

@@ -1,0 +1,220 @@
+"""Phase 1 acceptance regressions. Fixtures only: no live writes or paid calls."""
+import csv
+import datetime as dt
+import io
+import time
+from unittest.mock import Mock
+import pytest
+
+from engines.lead_acquisition_engine import review_public_opportunities
+from services.business_events.openai_responses import _verify_public_sources
+from services.business_events.research_receipt import _extract_direct_signal, research_once, revalidate_previous_sources
+from skills.bonim_public_map import ROOT, scan, COLUMNS
+from services.storage.db import create_all_tables, get_session
+from services.storage.models.business_event import BusinessEventModel
+from tests.test_public_opportunities import context
+from routing.provider_access import ProviderAccessBlocked
+
+AREA = ["פתח תקווה"]
+URL = "https://example.test/project"
+FEED = ROOT + "wp-content/uploads/2026/11/projects-map-test.csv"
+
+@pytest.mark.parametrize("axis,phrase", [
+    ("private_homes", "לא דרושים חלונות אלומיניום, העבודה כבר הוזמנה והקבלן מבצע אותה"),
+    ("private_homes", "אין צורך בחלונות אלומיניום; בעבר היו דרושים חלונות אלומיניום"),
+    ("residential_buildings", "בקשת הצעות חלונות אלומיניום אינה פתוחה עוד; ההתקשרות הושלמה"),
+    ("private_homes", "דרושים חשמלאים. חלונות אלומיניום כבר הותקנו"),
+    ("residential_buildings", "דרושים טייחים. חלונות אלומיניום הוזמנו"),
+    ("residential_buildings", "בקשת הצעות לעבודות חשמל. חלונות אלומיניום אינם כלולים במכרז"),
+    ("referral_partners", "ניהול פרויקטים פיקוח בנייה. החברה נסגרה ואינה פעילה יותר"),
+    ("referral_partners", "בעבר ניהלנו פרויקטים, כיום איננו עוסקים בפיקוח בנייה ואין קבלת שותפים חדשים"),
+])
+def test_dot_negative_actual_extraction_verification_review(axis, phrase):
+    from zoneinfo import ZoneInfo
+    today = dt.datetime.now(ZoneInfo("Asia/Jerusalem")).date()
+    if axis == "referral_partners":
+        name, kind, stage, scope = "משרד בדיקה", "referral_partner", "פיקוח בנייה", "פיקוח בנייה"
+    elif axis == "private_homes":
+        name, kind, stage, scope = "פרויקט בדיקה", "private_home", "שלב שלד", "בית פרטי"
+    else:
+        name, kind, stage, scope = "פרויקט בדיקה", "residential_project", "שלב שלד", "מגורים 22 דירות"
+    excerpt = f"{name} {AREA[0]} {scope} {stage}. {phrase}. פנייה עסקית. פורסם {today.isoformat()}"
+    page = {"headings": [name], "text": excerpt, "links": []}
+    assert _extract_direct_signal(page, URL, AREA, today, axis) is None
+    signal = {"kind":kind,"project_name":name,"city":AREA[0],"project_stage":stage,
+              "source_url":URL,"published_date":today.isoformat(),"observed_date":today.isoformat(),
+              "deadline":"","evidence_text":excerpt,"contact_page_url":URL,
+              "contact_route":"business_inquiry","contact_evidence":"פנייה עסקית"}
+    checks = _verify_public_sources([signal], {URL}, ["example.test"], time.monotonic()+5, reader=lambda _:page)
+    assert checks
+    result = review_public_opportunities(context(), [signal], AREA, axis=axis, today=today, consulted_urls={URL}, source_checks=checks)
+    assert not any(r["internal_review_ready"] or r["draft_eligible"] or r["ready_for_approval"] for r in result["candidates"])
+    assert not result["verified_open_rfqs"] and not result["sent_outreach"]
+
+@pytest.mark.parametrize("axis,name,scope,phrase", [
+    ("private_homes", "פרויקט בית בדיקה", "בית פרטי בשלב שלד", "דרושים חלונות אלומיניום"),
+    ("residential_buildings", "פרויקט בניין בדיקה", "מגורים 22 דירות בשלב שלד", "בקשת הצעות חלונות אלומיניום"),
+    ("referral_partners", "משרד בדיקה", "ניהול פרויקטים פיקוח בנייה", "פנייה עסקית"),
+])
+def test_positive_current_source_internal_only(axis,name,scope,phrase):
+    from zoneinfo import ZoneInfo
+    today = dt.datetime.now(ZoneInfo("Asia/Jerusalem")).date()
+    page = {"headings":[name],"text":f"{name} {AREA[0]} {scope} {phrase}. פורסם {today} פנייה עסקית", "links":[]}
+    signal = _extract_direct_signal(page, URL, AREA, today, axis)
+    assert signal
+    checks = _verify_public_sources([signal], {URL}, ["example.test"], time.monotonic()+5, reader=lambda _:page)
+    result = review_public_opportunities(context(), [signal], AREA, today=today, consulted_urls={URL}, source_checks=checks, axis=axis)
+    row = result["candidates"][0]
+    assert row["internal_review_ready"] and row["phase1_decision"] == "HOLD"
+    assert not row["ready_for_approval"] and not row["contact_route"]["can_send"]
+
+
+def fixture_csv(day, *, count=35, changed=False):
+    f = io.StringIO()
+    writer = csv.DictWriter(f, fieldnames=[*COLUMNS,"manager","phone"])
+    writer.writeheader()
+    for i in range(count):
+        writer.writerow({"id":str(i+100),"city":"פתח תקוה","region":"מרכז","type":"בית פרטי","size_sqm":"120",
+                         "stage":"טיח" if not changed or i else "סוף שלד", "needs":"אלומיניום וחלונות",
+                         "updated":day.isoformat(),"status":"פנוי","slots_left":"2","manager":"PRIVATE TEST","phone":"0501234567"})
+    return f.getvalue()
+
+
+def test_structured_feed_complete_five_day_idempotence_and_crm_reconciliation(monkeypatch):
+    create_all_tables()
+    monkeypatch.setenv("ASHBEL_OPPORTUNITY_ALLOWED_DOMAINS","bonim-beisrael.com")
+    start = dt.date(2032, 1, 1)
+    fetch = Mock(side_effect=ProviderAccessBlocked("public_research_direct_evidence_preferred"))
+    class Reader:
+        def __call__(self, url):
+            return {"text":"public map","headings":[],"links":[],"public_map_feed":FEED} if url == ROOT else None
+        def bonim_feed(self, url):
+            assert url == FEED
+            return fixture_csv(start, changed=self.changed)
+    reader=Reader()
+    for i in range(5):
+        day=start+dt.timedelta(days=i)
+        reader.changed=i>=3
+        def revalidate():
+            return revalidate_previous_sources(AREA,day,"private_homes",deadline=time.monotonic()+10,discover=True,reader=reader)
+        result=research_once(AREA,day,fetch,axis="private_homes",prefer_direct=True,revalidate=revalidate)
+        batch=result["structured_sources"][0]
+        assert batch["counts"]["rows_read"] == 35 and len(batch["candidates"]) == 35
+        assert batch["material_changed"] == (i in (0,3))
+        assert "PRIVATE TEST" not in str(batch) and "0501234567" not in str(batch)
+        crm=context([{"id":"crm-1","name":"existing","external_source_key":"bonim:100"}])
+        screened=review_public_opportunities(crm,[],AREA,today=day,axis="private_homes",structured_sources=[batch])
+        assert len(screened["candidates"]) == 34
+        assert all(r["phase1_decision"]=="HOLD" and not r["draft_eligible"] for r in screened["candidates"])
+        assert screened["verified_new_leads"] == 0 and not screened["crm_written"]
+        replay=research_once(AREA,day,fetch,axis="private_homes",prefer_direct=True,revalidate=revalidate)
+        assert replay["reused"] and replay["structured_sources"] == result["structured_sources"]
+    fetch.assert_not_called()
+
+
+def test_source_focus_same_existing_receipt_and_never_paid(monkeypatch):
+    create_all_tables()
+    monkeypatch.setenv("ASHBEL_OPPORTUNITY_ALLOWED_DOMAINS","bonim-beisrael.com")
+    day=dt.date(2033,1,1)
+    batch=scan(fixture_csv(day),FEED,AREA,day)
+    direct={"status":"structured_source_scanned","signals":[],"source_checks":{},"source_lineage":{},
+            "consulted_urls":[ROOT,FEED],"structured_sources":[batch]}
+    revalidate=Mock(return_value=direct)
+    fetch=Mock()
+    for _ in range(2):
+        result=research_once(AREA,day,fetch,axis="private_homes",prefer_direct=True,revalidate=revalidate,source_focus="bonim-beisrael.com")
+        assert result["method"]=="direct_structured_scan"
+    revalidate.assert_called_once()
+    fetch.assert_not_called()
+
+
+def test_owner_rejection_stable_and_explicit_reopen():
+    from services.business_events.owner_decisions import opportunity_identity, opportunity_decision, record_opportunity_decision
+    from services.business_events.runtime import tenant
+    import uuid
+    create_all_tables()
+    row={"project_name":"פרויקט בדיקה לדחייה","city":"פתח תקווה","source_sha256":"a"*64}
+    ident=opportunity_identity(row)
+    eid=str(uuid.uuid4())
+    with get_session() as session:
+        session.add(BusinessEventModel(id=eid,business_id=tenant(),source="test",source_event_id=eid,
+            event_type="source.snapshot",source_ref="fixture",occurred_at="2030-01-01",fingerprint="b"*64,
+            facts={},status="analyzed",output={"independent_auditor":{"passed":True},
+                "public_opportunity_research":{"status":"screened_read_only","projection_audit":{"passed":True},"candidates":[row]}}))
+    assert record_opportunity_decision(eid,ident,"reject")["decision"]=="REJECT"
+    assert opportunity_identity({**row,"source_sha256":"f"*64,"source_url":"https://else.test/"})==ident
+    assert opportunity_decision(ident)=="REJECT"
+    assert record_opportunity_decision(eid,ident,"reopen")["decision"]=="REOPENED"
+    assert opportunity_decision(ident)=="REOPENED"
+    with pytest.raises(ValueError):
+        record_opportunity_decision(eid,"f"*64,"reject")
+
+
+def test_phase1_two_actual_native_rounds():
+    from services.business_events.department_coordination import coordinate_phase1
+    from services.business_events.departments import DepartmentExpert,register_department_experts
+    from services.business_events.runtime import _run_role
+    import uuid
+    create_all_tables()
+    register_department_experts()
+    ctx=context()
+    event={"id":str(uuid.uuid4()),"fingerprint":"a"*64,"source_ref":"fixture","occurred_at":"2030-01-01",
+           "event_type":"source.snapshot","facts":{}}
+    row={"opportunity_id":"f"*64,"source_sha256":"a"*64,"revenue_axis":"private_homes","demand_status":"active",
+         "phase1_decision":"HOLD","ready_for_approval":False,"internal_review_ready":True,"next_action":"בדיקת התאמה"}
+    report=coordinate_phase1([row], lambda role,packet:_run_role(role,event,ctx,event["id"],packet))
+    assert report["status"]=="native_hold_review_audited"
+    assert len(report["round_one"])==7 and len(report["round_two"])==2
+    assert len({r["task_id"] for r in [*report["round_one"].values(),*report["round_two"].values()]})==9
+    assert not report["independent_professional_qa"] and not report["outreach_authorized"]
+
+
+def test_direct_public_reader_reads_only_advertised_same_origin_map(monkeypatch):
+    from unittest.mock import MagicMock
+    import socket
+    import sys
+    from types import SimpleNamespace
+    from services.business_events.openai_responses import _public_page_reader
+    day=dt.date(2030,1,1)
+    html=("<html><script>var CSV_URL = '"+FEED+"';</script><body>public map</body></html>").encode()
+    session=MagicMock()
+    handle=session.return_value.__enter__.return_value
+    response=handle.get.return_value.__enter__.return_value
+    response.status_code=200
+    response.encoding="utf-8"
+    data=fixture_csv(day).encode()
+    def get(url, **kwargs):
+        assert kwargs["allow_redirects"] is False
+        response.headers={"Content-Type":"text/html" if url==ROOT else "text/csv"}
+        response.iter_content.return_value=[html if url==ROOT else data]
+        return handle.get.return_value
+    handle.get.side_effect=get
+    monkeypatch.setitem(sys.modules,"requests",SimpleNamespace(Session=session,RequestException=RuntimeError))
+    monkeypatch.setattr(socket,"getaddrinfo",lambda *a,**k:[(2,1,6,"",("93.184.216.34",443))])
+    reader=_public_page_reader(["bonim-beisrael.com"],time.monotonic()+10)
+    assert reader(ROOT)["public_map_feed"] == FEED
+    assert reader.bonim_feed("https://other.test/x.csv") is None
+    assert reader.bonim_feed(FEED)==data.decode()
+    assert handle.get.call_count==2
+
+
+def test_live_direct_discovers_more_than_legacy_three_pages(monkeypatch):
+    from zoneinfo import ZoneInfo
+    create_all_tables()
+    monkeypatch.setenv("ASHBEL_OPPORTUNITY_ALLOWED_DOMAINS","broad-fixture.test")
+    day=dt.datetime.now(ZoneInfo("Asia/Jerusalem")).date()
+    base="https://broad-fixture.test/"
+    links=[(base+str(i),"פרויקט מגורים") for i in range(15)]
+    def reader(url):
+        if url==base:
+            return {"headings":[],"text":"מאגר פרויקטים","links":links}
+        if url not in dict(links):
+            return None
+        name="פרויקט בדיקה "+url.rsplit("/",1)[1]
+        return {"headings":[name],"text":f"{name} פתח תקווה מגורים 22 דירות בשלב שלד. דרושים חלונות אלומיניום. פורסם {day}.","links":[]}
+    result=revalidate_previous_sources(AREA,day,"residential_buildings",deadline=time.monotonic()+10,discover=True,reader=reader)
+    assert len(result["signals"])==15
+    screened=review_public_opportunities(context(),result["signals"],AREA,today=day,axis="residential_buildings",
+                                          source_checks=result["source_checks"],consulted_urls=set(result["consulted_urls"]))
+    assert len(screened["candidates"])==15
+    assert all(r["internal_review_ready"] and not r["ready_for_approval"] for r in screened["candidates"])

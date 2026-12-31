@@ -172,7 +172,11 @@ class TestOutreachIntelligence(unittest.TestCase):
         self.assertEqual(c, "linkedin_dm")
 
     def test_draft_first_contact_requires_approval(self):
-        d = self.first_contact(self._lead())
+        # This assertion is specifically about the deterministic default;
+        # learned templates have their own feedback-loop acceptance tests.
+        from unittest.mock import patch
+        with patch("skills.learning_skills.get_best_template", return_value=None):
+            d = self.first_contact(self._lead())
         self.assertTrue(d.requires_approval)
         self.assertIn("יוסי", d.body)
         self.assertEqual(d.language, "he")

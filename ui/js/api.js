@@ -48,6 +48,7 @@ const API = (() => {
     clearKey() { legacyKey = ''; },
     hasKey() { return !!legacyKey; },
     isRemembered() { return false; },
+    ownerOpportunityDecision: data => request('POST', '/owner/opportunity-decision', data),
     ownerOverview: () => request('GET', '/owner/overview'),
     ownerReplyApprovals: () => request('GET', '/owner/reply-approvals'),
     ownerReplyApproval: (id, data) => request('POST', '/owner/reply-approvals/' + encodeURIComponent(id), data),

@@ -274,6 +274,8 @@ class DepartmentExpert(BaseAgent):
             result['actions'].append({'code': code, 'requires_owner_approval': False, **extra})
         def missing(summary, *fields):
             result.update(status='missing_data', summary=summary, missing=list(fields))
+        if previous.get("phase1_round") in (1, 2):
+            return phase1_finding(self.role, result, context, previous)
         prices = supplier_prices(event)
         if self.role == 'sales':
             if event['event_type'] == 'supplier.updated':
@@ -491,6 +493,84 @@ class DepartmentExpert(BaseAgent):
                           summary='נמצאו הפרות המחייבות חסימה.' if violations else 'ההכרעה עומדת בשערי מקור, הרשאה וכסף.',
                           passed=not violations, violations=violations)
         return result
+
+
+def phase1_finding(role, result, context, previous):
+    """Actual domain review of the same source-bound opportunity packet.
+    Deterministic checks cannot substitute for professional model judgment
+    or create missing commercial/legal evidence.
+    """
+    rows = previous.get("phase1_candidates") or []
+    round_number = previous["phase1_round"]
+    if round_number == 2:
+        first = previous.get("phase1_first_round") or {}
+        if role == "auditor":
+            required = {"marketing", "sales", "engineering", "procurement", "operations", "finance", "strategy"}
+            expected = {r["opportunity_id"] for r in rows}
+            passed = (required == set(first) and all(
+                f.get("task_id") and f.get("evidence", {}).get("context_fingerprint") == context.get("snapshot_sha256")
+                and {v.get("opportunity_id") for v in f.get("phase1_findings", [])} == expected
+                for f in first.values()) and all(
+                r.get("ready_for_approval") is False and r.get("phase1_decision") == "HOLD" for r in rows))
+            result.update(status="action" if passed else "missing_data", passed=passed,
+                          summary="נבדקו אסמכתאות וסייגי המחלקות; אין אישור פנייה." if passed else "תיאום ההזדמנויות לא אומת.",
+                          phase1_round=2)
+            return result
+        if role != "strategy":
+            raise ValueError("invalid_phase1_second_round")
+        findings = []
+        for row in rows:
+            ident = row["opportunity_id"]
+            concerns = {r: next((v["open_questions"] for v in f.get("phase1_findings", [])
+                                 if v.get("opportunity_id") == ident), ["missing_role_finding"])
+                        for r, f in first.items()}
+            # Prefer an internal clarification when there is evidence worth
+            # pursuing; otherwise follow the direct source, without an outreach task.
+            next_action = (row["next_action"] if row.get("internal_review_ready")
+                           else "לאמת זהות, צורך נוכחי והרשאה במקור מורשה; אין טיוטה לשליחה.")
+            findings.append({"opportunity_id": ident, "decision": "HOLD",
+                             "alternatives": ["בירור פנימי ממוקד", "המתנה לשינוי מאומת במקור"],
+                             "chosen_action": next_action, "department_questions": concerns,
+                             "ready_for_approval": False, "outreach_authorized": False})
+        result.update(status="action", summary="הכרעה עסקית פנימית לאחר ממצאי המחלקות, ללא אישור פנייה.",
+                      phase1_round=2, phase1_findings=findings)
+        return result
+    findings = []
+    for row in rows:
+        axis = row["revenue_axis"]
+        if role == "marketing":
+            missing = ["canonical_identity_reconciliation"] if "requires" in row.get("dedup_status", "") or "required" in row.get("dedup_status", "") else []
+            basis = row.get("dedup_status")
+        elif role == "sales":
+            missing = ([] if row.get("demand_status") == "active" else ["current_open_demand"])
+            if not row.get("contact_route", {}).get("permission_verified"):
+                missing.append("legal_contact_permission_and_recipient")
+            if axis == "referral_partners":
+                missing.append("willingness_and_referral_terms")
+            basis = row.get("demand_status")
+        elif role == "engineering":
+            missing = ["project_scope_and_product_fit"] if axis != "referral_partners" else ["partner_project_scope"]
+            basis = row.get("project_stage")
+        elif role == "procurement":
+            missing = ["project_specific_supplier_capacity_and_quote"]
+            basis = context.get("capacity_state")
+        elif role == "operations":
+            missing = ["installation_capacity_and_timing"]
+            basis = row.get("recorded_units")
+        elif role == "finance":
+            missing = ["commercial_value_and_full_cost", "payment_terms_and_cashflow"]
+            basis = "no_project_specific_verified_economics"
+        elif role == "strategy":
+            missing = ["profitability_and_owner_time_tradeoff"]
+            basis = row.get("first_building_fit")
+        else:
+            raise ValueError("invalid_phase1_role")
+        findings.append({"opportunity_id": row["opportunity_id"], "source_sha256": row["source_sha256"],
+                         "axis": axis, "basis": basis, "open_questions": missing})
+    result.update(status="missing_data" if any(f["open_questions"] for f in findings) else "action",
+                  summary="ממצאי שלב 1 לפי ראיות המקור; נתון חסר אינו אומדן.",
+                  phase1_round=1, phase1_findings=findings)
+    return result
 
 
 def register_department_experts():

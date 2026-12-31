@@ -258,3 +258,70 @@ def goal_progress(context, spec, priorities):
         },
         "external_execution": False, "source_write": False,
     }
+
+
+def opportunity_identity(candidate):
+    """Stable project identity across dates, fingerprints and repeated URLs."""
+    import hashlib
+    import json
+    import unicodedata
+    def key(value):
+        return "".join(c for c in unicodedata.normalize("NFKC", str(value or "")).casefold() if c.isalnum())
+    external = candidate.get("external_source_key")
+    parts = ["external", external] if external else [
+        "project", key(candidate.get("revenue_axis")), key(candidate.get("project_name")), key(candidate.get("city"))]
+    return hashlib.sha256(json.dumps(parts, ensure_ascii=False).encode()).hexdigest()
+
+
+def _opportunity_memory(ident):
+    import uuid
+    from services.business_events.runtime import tenant
+    ns = "ashbel:owner-decision:public-opportunity:" + tenant()
+    return ns, str(uuid.uuid5(uuid.NAMESPACE_URL, ns + ":" + ident))
+
+
+def opportunity_decision(ident):
+    from memory.memory_store import MemoryStore
+    record = MemoryStore.strict_read(*_opportunity_memory(ident))
+    return record[0].get("decision") if record else None
+
+
+def record_opportunity_decision(event_id, ident, action):
+    """Only an authenticated, explicit owner selection on a stored candidate.
+    No outreach, no CRM write, no new work item. Persist through existing memory.
+    """
+    import re
+    from sqlalchemy.exc import IntegrityError
+    from memory.memory_store import MemoryStore
+    from services.business_events.runtime import get_event
+    if action not in {"reject", "reopen"} or not re.fullmatch(r"[0-9a-f]{64}", str(ident or "")):
+        raise ValueError("invalid_decision")
+    event = get_event(event_id)
+    output = (event or {}).get("output") or {}
+    research = output.get("public_opportunity_research") or {}
+    if (research.get("status") != "screened_read_only"
+            or not (research.get("projection_audit") or {}).get("passed")
+            or not (output.get("independent_auditor") or {}).get("passed")
+            or not any(opportunity_identity(c) == ident for c in research.get("candidates", []))):
+        raise ValueError("opportunity_not_verified_in_event")
+    ns, rid = _opportunity_memory(ident)
+    desired = "REJECT" if action == "reject" else "REOPENED"
+    for _ in range(2):
+        old = MemoryStore.strict_read(ns, rid)
+        if old and old[0].get("decision") == desired:
+            break
+        if action == "reopen" and (not old or old[0].get("decision") != "REJECT"):
+            raise ValueError("opportunity_not_rejected")
+        value = {"decision": desired, "opportunity_id": ident, "event_id": event_id}
+        if old:
+            if MemoryStore.strict_cas(ns, rid, old[1], value):
+                break
+        else:
+            try:
+                MemoryStore.strict_create(ns, rid, value)
+                break
+            except IntegrityError:
+                continue
+    if opportunity_decision(ident) != desired:
+        raise RuntimeError("opportunity_decision_not_verified")
+    return {"opportunity_id": ident, "decision": desired, "outreach_authorized": False}
