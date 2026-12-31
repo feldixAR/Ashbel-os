@@ -69,7 +69,7 @@ def _existing_receipt(row, scope):
         reason = data.get("reason")
         if isinstance(reason, str) and re.fullmatch(r"[a-z_]{1,80}", reason):
             direct = data.get("direct_revalidation")
-            if isinstance(direct, dict) and direct.get("status") == "verified_previous_sources":
+            if isinstance(direct, dict) and direct.get("status") in {"verified_previous_sources", "verified_direct_sources"}:
                 return _restore_direct(direct, reason, data.get("provider_trace"),
                                        data.get("searched_at"), reused=True)
             if isinstance(data.get("provider_trace"), dict) and reason.startswith("openai_research_"):
@@ -83,7 +83,7 @@ def _existing_receipt(row, scope):
     raise ProviderAccessBlocked("public_research_already_attempted_current_scope")
 
 
-def research_once(areas, today, fetch, *, axis="all", can_fetch=None, revalidate=None):
+def research_once(areas, today, fetch, *, axis="all", can_fetch=None, revalidate=None, prefer_direct=False):
     """Return one current-scope receipt or obtain it once, then reuse without billing.
 
     Exact area/domain/model/prompt/day matches are reusable. The next local day
@@ -111,7 +111,21 @@ def research_once(areas, today, fetch, *, axis="all", can_fetch=None, revalidate
                 return _existing_receipt(row, scope)
         raise ProviderAccessBlocked("public_research_already_attempted_current_scope") from None
     from services.business_events.openai_responses import ProviderResponseError
+    direct_first = None
+    if prefer_direct and revalidate is not None:
+        try:
+            direct_first = revalidate()
+        except Exception:
+            # Do not lose a checkpoint or mislabel unavailable direct sources.
+            with get_session() as session:
+                row = session.get(TaskModel, ident)
+                direct_first = {**((row.output_data or {}).get("direct_revalidation", {}) if row else {}),
+                                "status": "direct_revalidation_unavailable"}
     try:
+        if (direct_first or {}).get("status") == "verified_direct_sources":
+            # The existing direct evidence path suffices for this bounded
+            # review; no provider admission or invocation is necessary.
+            raise ProviderAccessBlocked("public_research_direct_evidence_preferred")
         receipt = fetch()
     except (ProviderResponseError, ProviderAccessBlocked) as exc:
         # Admission denial is not a provider attempt. Preserve the exact cause
@@ -119,17 +133,27 @@ def research_once(areas, today, fetch, *, axis="all", can_fetch=None, revalidate
         reason = getattr(exc, "reason", None) or str(exc)
         if not isinstance(reason, str) or not re.fullmatch(r"[a-z_]{1,80}", reason):
             reason = "public_research_unavailable"
-        metadata = {"reason": reason, "searched_at": dt.datetime.now(dt.timezone.utc).isoformat()}
+        metadata = {"reason": reason, "searched_at": dt.datetime.now(dt.timezone.utc).isoformat(),
+                    **({"direct_revalidation": direct_first} if direct_first is not None else {})}
         if isinstance(exc, ProviderResponseError):
             metadata["provider_trace"] = exc.trace
-        # Optional direct READ of pre-existing receipt sources; no new search,
-        # provider invocation, queue, CRM write or permission.
+        # Preserve admission/provider outcome before direct network I/O. A
+        # process interruption must not trigger another paid request.
+        with get_session() as session:
+            row = session.get(TaskModel, ident)
+            if row is None or row.type != TYPE or row.status != "running" or row.input_data != scope:
+                raise ProviderAccessBlocked("public_research_receipt_unverified") from None
+            row.output_data = metadata
         if revalidate is not None:
             try:
-                direct = revalidate()
+                direct = direct_first if direct_first is not None else revalidate()
                 metadata["direct_revalidation"] = direct
             except Exception:
-                metadata["direct_revalidation"] = {"status": "direct_revalidation_unavailable"}
+                # Retain progress checkpoints even if the direct reader fails.
+                with get_session() as session:
+                    saved = session.get(TaskModel, ident)
+                    direct = (saved.output_data or {}).get("direct_revalidation", {}) if saved else {}
+                metadata["direct_revalidation"] = {**direct, "status": "direct_revalidation_unavailable"}
         with get_session() as session:
             row = session.get(TaskModel, ident)
             if row is None or row.type != TYPE or row.status != "running" or row.input_data != scope:
@@ -137,14 +161,15 @@ def research_once(areas, today, fetch, *, axis="all", can_fetch=None, revalidate
             row.output_data = metadata
             row.status = "failed"
         direct = metadata.get("direct_revalidation") or {}
-        if direct.get("status") == "verified_previous_sources":
+        if direct.get("status") in {"verified_previous_sources", "verified_direct_sources"}:
             return _restore_direct(direct, reason, metadata.get("provider_trace"),
                                    metadata["searched_at"], reused=False)
         exc.direct_revalidation_status = direct.get("status")
         raise
     data = {**receipt, "signals": [s for s in receipt["signals"] if _public_signal(s)],
             "consulted_urls": sorted(receipt["consulted_urls"]),
-            "searched_at": dt.datetime.now(dt.timezone.utc).isoformat()}
+            "searched_at": dt.datetime.now(dt.timezone.utc).isoformat(),
+            **({"direct_revalidation": direct_first} if direct_first is not None else {})}
     with get_session() as session:
         row = session.get(TaskModel, ident)
         if row is None or row.type != TYPE or row.status != "running" or row.input_data != scope:
@@ -170,32 +195,164 @@ def _restore_direct(data, reason, trace, searched_at, *, reused):
         check, origin = checks.get(digest), lineage.get(digest)
         if (not isinstance(check, dict) or check.get("status") != "verified_current_page"
                 or check.get("source_url") != signal.get("source_url") or signal.get("source_url") not in consulted
-                or not isinstance(origin, dict) or not origin.get("origin_provider_response_id")
-                or not origin.get("source_receipt_id")):
+                or not isinstance(origin, dict) or not origin.get("source_receipt_id")
+                or not (origin.get("origin_provider_response_id")
+                        or (origin.get("origin_direct_url") == signal.get("source_url")
+                            and re.fullmatch(r"[0-9a-f]{64}", str(origin.get("origin_page_sha256", "")))))):
             raise ProviderAccessBlocked("public_research_receipt_unverified")
+    new_ids = data.get("new_source_digests", [])
+    if (not isinstance(new_ids, list) or any(not isinstance(k, str) for k in new_ids)
+            or len(new_ids) != len(set(new_ids))
+            or any(k not in {_signal_digest(signal) for signal in signals}
+                   or not lineage[k].get("origin_direct_url") for k in new_ids)
+            or bool(new_ids) != (data.get("status") == "verified_direct_sources")):
+        raise ProviderAccessBlocked("public_research_receipt_unverified")
     return {"signals": signals, "source_checks": checks, "consulted_urls": set(consulted),
             "search_calls": 0, "source_search_calls": 0, "reused": reused,
             "searched_at": searched_at, "provider_trace": trace,
-            "method": "direct_revalidation", "discovery_blocked_reason": reason,
+            "method": "direct_discovery" if data["status"] == "verified_direct_sources" else "direct_revalidation",
+            "discovery_blocked_reason": reason,
             "partial_tool_receipt": False, "direct_revalidation_status": data["status"],
-            "direct_source_lineage": data.get("source_lineage", {})}
+            "direct_source_lineage": data.get("source_lineage", {}),
+            "direct_discovery_digests": data.get("new_source_digests", []),
+            "direct_attempts": data.get("attempts", [])}
 
 
-def revalidate_previous_sources(areas, today, axis, *, deadline, verify=None):
-    """Re-read exact source evidence from previous successful public receipts.
+def _signal_digest(signal):
+    return hashlib.sha256(json.dumps(signal, ensure_ascii=False, sort_keys=True).encode()).hexdigest()
 
-    Preserve the original name, excerpt, publication/deadline, and origin. Only
-    today's observed date changes, and only a currently corroborated page is
-    returned. A prior candidate is carryover, not newly found demand.
+
+def _source_identity(signal):
+    return (signal["project_name"].casefold(), signal["city"].casefold(), signal["source_url"])
+
+
+def _direct_checkpoint(areas, today, axis, attempts, links):
+    """Checkpoint only in the already claimed daily receipt, before I/O."""
+    from services.storage.db import get_session
+    from services.storage.models.task import TaskModel
+    ident, scope = _identity(areas, today, axis)
+    with get_session() as session:
+        row = session.get(TaskModel, ident)
+        if row is not None and row.type == TYPE and row.status == "running" and row.input_data == scope:
+            row.output_data = {**(row.output_data or {}), "direct_revalidation": {
+                "status": "direct_revalidation_in_progress", "attempts": list(attempts), "links": list(links)}}
+
+
+def _extract_direct_signal(page, url, areas, today, axis):
+    """Conservative extraction from explicit public text, never inferred fields.
+
+    A listing or portfolio without a dated demand signal is not procurement.
+    A current official professional business page may identify a referral
+    candidate, not consent, a lead or a confirmed commercial need.
+    """
+    if not isinstance(page, dict) or not isinstance(page.get("text"), str):
+        return None
+    text = page["text"]
+    headings = list(dict.fromkeys(page.get("headings") or []))
+    name = headings[0] if len(headings) == 1 else ""
+    # An official company introduction is also exact visible identity evidence
+    # when the H1 is generic (e.g. "About"). Do not guess a name from a URL.
+    if axis == "referral_partners" and not re.search(r'חברה|חברת|משרד|בע[״”"]מ|שותפות|studio|company|ltd|office|architects', str(name), re.I):
+        intro = re.search(r"((?:חברת|משרד) [א-תA-Za-z0-9 ״”\-]{3,65}?)\s+(?:הינה|היא|נוסדה|מתמחה|פועלת|מספקת)", text)
+        name = intro.group(1) if intro else ""
+
+    if not isinstance(name, str) or not 5 <= len(name) <= 100 or name.casefold() in {
+            "דף הבית", "אודותינו", "צור קשר", "פרויקטים", "home", "about us", "contact us"}:
+        return None
+    # Restrict to a single directly evidenced city and contiguous excerpt.
+    start = text.casefold().find(name.casefold())
+    if start < 0:
+        return None
+    excerpt = text[start:start + 1200].strip()
+    # Keep only a verbatim prefix before personal contact details. Never
+    # retain or redact/reconstruct hidden text to manufacture evidence.
+    private = re.search(r"[\w.+-]+@[\w.-]+\.[A-Za-z]{2,}|(?:\+?972|0)[-\s]?\d(?:[-\s]?\d){7,9}", excerpt)
+    if private:
+        excerpt = excerpt[:private.start()].rstrip()
+    cities = [city for city in areas if re.search(r"(?<![א-תA-Za-z])(?:[בלמו])?" + re.escape(city) + r"(?![א-תA-Za-z])", excerpt, re.I)]
+    if len(cities) != 1:
+        return None
+    city = cities[0]
+    def first(pattern):
+        match = re.search(pattern, excerpt, re.I)
+        return match.group(0) if match else ""
+    if axis == "referral_partners":
+        stage = first(r"ניהול פרויקט(?:ים)?|פיקוח בנייה|אדריכלות|אדריכל(?:ים)?|עיצוב פנים|קבלן(?:י)? בנייה|project management|construction supervision|architects?|interior design")
+        # Official company/project title, not a private person's name.
+        if not stage or not re.search(r'חברה|חברת|משרד|בע[״”"]מ|שותפות|studio|company|ltd|office|architects', name, re.I):
+            return None
+        kind = "referral_partner"
+    else:
+        if not re.search(r"פרויקט|מכרז|מגרש|project|tender|lot", name, re.I):
+            return None
+        if not re.search(r"אלומיניום|aluminium|aluminum", excerpt, re.I) or not re.search(
+                r"חלונ|תריס|ויטרינ|דלת|window|shutter|door", excerpt, re.I):
+            return None
+        if not re.search(r"דרוש(?:ים)?|מבקש(?:ים)?|מחפש(?:ים)?|בקשת הצעות|הגשת הצעות|מכרז פתוח|open tender|request for quotation|seeking", excerpt, re.I):
+            return None
+        if re.search(r"(?:מכרז|בקשה).{0,25}(?:בוטל|נסגר)|tender.{0,25}(?:cancelled|canceled|closed)", excerpt, re.I):
+            return None
+        stage = first(r"שלב (?:השלד|שלד|הטיח|טיח|גמר|יסודות)|עבודות גמר|סוף שלד|אמצע שלד|תחילת שלד|מכרז פתוח|under construction|open tender")
+        if not stage:
+            return None
+        if axis == "private_homes":
+            if not first(r"בית פרטי|בתים פרטיים|בנייה פרטית|בית צמוד קרקע|וילה|private home|villa|detached house"):
+                return None
+            kind = "private_home"
+        elif axis == "residential_buildings":
+            if not first(r"מגורים|דירות|residential|apartments"):
+                return None
+            kind = "residential_project"
+        else:
+            return None
+    def labelled_date(pattern):
+        match = re.search(pattern + r"\s*[:：-]?\s*(\d{4}-\d{2}-\d{2}|\d{2}[./]\d{2}[./]\d{4})", excerpt, re.I)
+        if not match:
+            return ""
+        raw = match.group(1)
+        try:
+            return (dt.date.fromisoformat(raw) if "-" in raw else
+                    dt.datetime.strptime(raw.replace("/", "."), "%d.%m.%Y").date()).isoformat()
+        except ValueError:
+            return ""
+    published = labelled_date(r"(?:פורסם(?: בתאריך)?|תאריך פרסום|published(?: on)?)")
+    due = labelled_date(r"(?:מועד אחרון(?: להגשה)?|מועד הגשה|הגשת הצעות עד|deadline)")
+    if kind != "referral_partner" and not published:
+        return None
+    if published and (dt.date.fromisoformat(published) > today or (today - dt.date.fromisoformat(published)).days > 90):
+        return None
+    if due and dt.date.fromisoformat(due) <= today:
+        return None
+    if kind == "residential_project" and due and first(r"מכרז|בקשת הצעות|tender|rfq"):
+        kind = "aluminum_rfq"
+    route, contact = "", ""
+    # Only a directly visible route on the same page, with the exact identity;
+    # no personal recipient or guessed address.
+    if re.search(r"פורטל ספקים|מאגר ספקים|עמוד רכש|הגשה באמצעות|vendor portal|procurement portal", excerpt[:500], re.I):
+        route, contact = "vendor_portal", excerpt[:500]
+    elif re.search(r"צור קשר|יצירת קשר|פנייה עסקית|contact|inquiry|enquiry", excerpt[:500], re.I):
+        route, contact = "business_inquiry", excerpt[:500]
+    signal = {"kind": kind, "project_name": name, "city": city, "project_stage": stage,
+              "source_url": url, "published_date": published, "observed_date": today.isoformat(),
+              "deadline": due if kind != "referral_partner" else "", "evidence_text": excerpt,
+              "contact_page_url": url if route else "", "contact_route": route, "contact_evidence": contact}
+    return signal if _public_signal(signal) else None
+
+
+def revalidate_previous_sources(areas, today, axis, *, deadline, verify=None, discover=False, reader=None):
+    """Bounded continuation of the existing daily receipt, across local days.
+
+    Three candidate reads max per axis/slice. Reserve one slot for new public
+    discovery when enabled, and use durable attempted identities instead of
+    repeating the first three failed historical signals. No new paid request.
     """
     from sqlalchemy import select
     from services.storage.db import get_session
     from services.storage.models.task import TaskModel
-    from datetime import datetime
     from zoneinfo import ZoneInfo
     from urllib.parse import urlsplit
     from engines.lead_acquisition_engine import public_opportunity_url
-    from services.business_events.openai_responses import PUBLIC_RESEARCH_FIELDS, _verify_public_sources
+    from services.business_events.openai_responses import PUBLIC_RESEARCH_FIELDS, _verify_public_sources, _public_page_reader
     import time
     domains = configured_domains(axis)
     if not domains:
@@ -205,10 +362,14 @@ def revalidate_previous_sources(areas, today, axis, *, deadline, verify=None):
     kinds = {"private_homes": {"private_home"},
              "residential_buildings": {"residential_project", "aluminum_rfq"},
              "referral_partners": {"referral_partner"}}
-    signals, consulted, seen, lineage = [], set(), set(), {}
-    scopes = {}
-    # One bounded DB read, exact scope/day and successful provider lineage.
-    # Same-day other-axis "all" receipts and last 7 days only.
+    def permitted(raw):
+        try:
+            url = public_opportunity_url(raw)
+            host = urlsplit(url).hostname
+            return url if host and any(host == d or host.endswith("." + d) for d in domains) else None
+        except (ValueError, TypeError):
+            return None
+    candidates, history, hints, known, scopes = {}, {}, {}, set(), {}
     for days in range(0, 8):
         for candidate_axis in (axis, "all"):
             for revision in (PROMPT_REVISION, "three-revenue-channels-v3"):
@@ -219,79 +380,174 @@ def revalidate_previous_sources(areas, today, axis, *, deadline, verify=None):
     with get_session() as session:
         rows = session.execute(select(TaskModel).where(
             TaskModel.id.in_(tuple(scopes)), TaskModel.type == TYPE,
-            TaskModel.status == "done")).scalars().all()
+            TaskModel.status.in_(("done", "failed", "running")))).scalars().all()
         receipts = {row.id: row for row in rows}
         for ident, scope in scopes.items():
             row = receipts.get(ident)
             if row is None or row.input_data != scope:
                 continue
+            data = row.output_data or {}
+            direct = data.get("direct_revalidation") or {}
+            # Only exact axis/scope attempts affect the cursor, including a
+            # pre-I/O checkpoint left by an interrupted process.
+            if scope["axis"] == axis:
+                for item in direct.get("attempts", []):
+                    if isinstance(item, dict) and re.fullmatch(r"[0-9a-f]{64}", str(item.get("id", ""))):
+                        history.setdefault(item["id"], (scope["day"], item.get("status")))
+                for hint in direct.get("links", []):
+                    if (isinstance(hint, dict) and permitted(hint.get("url")) and permitted(hint.get("parent"))
+                            and urlsplit(hint["url"]).hostname == urlsplit(hint["parent"]).hostname):
+                        hints.setdefault(hint["url"], hint["parent"])
             try:
-                prior = _restore(row.output_data)
+                if row.status == "done":
+                    prior = _restore(data)
+                elif direct.get("status") in {"verified_previous_sources", "verified_direct_sources"}:
+                    prior = _restore_direct(direct, data.get("reason"), data.get("provider_trace"), data.get("searched_at"), reused=True)
+                else:
+                    continue
             except ProviderAccessBlocked:
                 continue
             for raw in prior["signals"]:
                 if (not isinstance(raw, dict) or set(raw) != set(PUBLIC_RESEARCH_FIELDS)
                         or any(not isinstance(value, str) for value in raw.values())
-                        or raw["kind"] not in kinds[axis] or raw["city"] not in areas
-                        or not _public_signal(raw)):
+                        or raw["kind"] not in kinds[axis] or raw["city"] not in areas or not _public_signal(raw)):
+                    continue
+                url = permitted(raw["source_url"])
+                if not url or url not in prior["consulted_urls"]:
                     continue
                 try:
-                    url = public_opportunity_url(raw["source_url"])
-                    host = urlsplit(url).hostname
-                    if (url not in prior["consulted_urls"] or not host
-                            or not any(host == d or host.endswith("." + d) for d in domains)):
-                        continue
-                    # Do not re-read already expired/future evidence; do not
-                    # transform an undated building into a current prospect.
                     published = dt.date.fromisoformat(raw["published_date"]) if raw["published_date"] else None
                     if (published is None and raw["kind"] != "referral_partner"
                             or published is not None and (published > today or (today - published).days > 90)
                             or raw["deadline"] and dt.date.fromisoformat(raw["deadline"]) <= today):
                         continue
-                    identity = (raw["project_name"].casefold(), raw["city"].casefold(), url,
-                                material_evidence_signature(raw))
-                    if identity in seen:
+                    identity = _source_identity(raw)
+                    known.add(identity)
+                    sig_id = _signal_digest({"identity": identity, "material": material_evidence_signature(raw)})
+                    if prior.get("method") in {"direct_revalidation", "direct_discovery"}:
+                        origin = prior["direct_source_lineage"].get(_signal_digest(raw))
+                    else:
+                        origin = {"source_receipt_id": ident, "source_day": scope["day"],
+                                  "origin_provider_response_id": prior["provider_trace"]["provider_response_id"]}
+                    if not origin:
                         continue
-                    seen.add(identity)
                     candidate = {**raw, "source_url": url, "observed_date": today.isoformat()}
-                    signals.append(candidate)
-                    digest = hashlib.sha256(json.dumps(candidate, ensure_ascii=False, sort_keys=True).encode()).hexdigest()
-                    lineage[digest] = {"source_receipt_id": ident, "source_day": scope["day"],
-                                       "origin_provider_response_id": prior["provider_trace"]["provider_response_id"]}
-                    consulted.add(url)
-                    # Only a previously consulted exact contact page can be read;
-                    # independent source verifier retains its allowlist checks.
-                    if raw["contact_page_url"] in prior["consulted_urls"]:
-                        consulted.add(raw["contact_page_url"])
-                    if len(signals) == 3:
-                        break
+                    urls = {url}
+                    if raw["contact_page_url"] in prior["consulted_urls"] and permitted(raw["contact_page_url"]):
+                        urls.add(raw["contact_page_url"])
+                    candidates.setdefault(sig_id, (candidate, urls, origin))
                 except (ValueError, TypeError):
                     continue
-            if len(signals) == 3:
-                break
-    if not signals:
-        return {"status": "no_previous_source_evidence"}
-    checks = (verify or _verify_public_sources)(signals, consulted, domains, deadline)
-    validated, validated_digests = [], set()
-    for signal in signals:
-        digest = hashlib.sha256(json.dumps(signal, ensure_ascii=False, sort_keys=True).encode()).hexdigest()
-        check = checks.get(digest, {})
+    attempts, links, validated, lineage, checks, consulted, new_digests = [], [], [], {}, {}, set(), []
+    ident, _ = _identity(areas, today, axis)
+    # Reserve direct discovery capacity only for configured domains (the
+    # public reader rejects private DNS); old callers can use revalidation only.
+    social = ("facebook.com", "instagram.com", "linkedin.com", "whatsapp.com")
+    direct_domains = [d for d in domains if not any(d == host or d.endswith("." + host) for host in social)]
+    roots = [url for d in direct_domains if (url := permitted("https://" + d + "/"))]
+    roots += [url for d in direct_domains if not d.startswith("www.")
+              and (url := permitted("https://www." + d + "/"))]
+    direct_slot = discover and bool(roots)
+    def rank(key):
+        return history.get(key, ("", ""))[0]
+    def eligible(key):
+        last, state = history.get(key, ("", ""))
+        # Failed/uncertain evidence is not tried again on the immediately
+        # following day unless its material identity changes.
+        return not last or (today - dt.date.fromisoformat(last)).days > (1 if state != "verified" else 0)
+    def checkpoint(key, status):
+        if attempts and attempts[-1]["id"] == key:
+            attempts[-1] = {"id": key, "status": status}
+        else:
+            attempts.append({"id": key, "status": status})
+        _direct_checkpoint(areas, today, axis, attempts, links)
+    shared_reader = reader or (_public_page_reader(domains, deadline) if discover else None)
+    def validate(signal, urls, origin, new=False, actual_reader=None):
+        result = ((verify or _verify_public_sources)([signal], urls, domains, deadline, reader=actual_reader)
+                  if actual_reader is not None and verify is None
+                  else (verify or _verify_public_sources)([signal], urls, domains, deadline))
+        digest = _signal_digest(signal)
+        check = result.get(digest, {})
         try:
-            checked = datetime.fromisoformat(check.get("checked_at", ""))
+            checked = dt.datetime.fromisoformat(check.get("checked_at", ""))
             current = checked.tzinfo is not None and checked.astimezone(ZoneInfo("Asia/Jerusalem")).date() == today
         except (ValueError, TypeError):
             current = False
-        if (check.get("status") == "verified_current_page" and check.get("source_url") == signal["source_url"]
-                and current):
-            validated.append(signal)
-            validated_digests.add(digest)
-    if not validated:
-        return {"status": "previous_sources_not_currently_verified"}
-    return {"status": "verified_previous_sources", "signals": validated,
-            "consulted_urls": sorted(consulted),
-            "source_checks": {key: value for key, value in checks.items() if key in validated_digests},
-            "source_lineage": {key: value for key, value in lineage.items() if key in validated_digests},
-            "previous_signals_checked": len(signals), "new_discovery": False}
+        if check.get("status") != "verified_current_page" or check.get("source_url") != signal["source_url"] or not current:
+            return False
+        if any(_source_identity(s) == _source_identity(signal) for s in validated):
+            return False
+        validated.append(signal)
+        lineage[digest] = origin
+        checks[digest] = check
+        consulted.update(urls)
+        if new:
+            new_digests.append(digest)
+        return True
+
+    # Untried material comes first, then the oldest eligible attempt. Stable
+    # sort preserves original receipt order rather than randomizing results.
+    for key in sorted(candidates, key=rank):
+        if len(attempts) >= (2 if direct_slot else 3) or deadline - time.monotonic() <= 1:
+            break
+        if not eligible(key):
+            continue
+        signal, urls, origin = candidates[key]
+        checkpoint(key, "attempted")
+        ok = validate(signal, urls, origin, actual_reader=shared_reader)
+        checkpoint(key, "verified" if ok else "unverified")
+
+    direct_read = False
+    if direct_slot and deadline - time.monotonic() > 1:
+        # Only roots from the exact approved allowlist and same-host URLs
+        # observed on those pages previously; no broad scraping or new host.
+        options = [url for url in dict.fromkeys([*hints, *roots, *(c[0]["source_url"] for c in candidates.values())])
+                   if not any(urlsplit(url).hostname == host or urlsplit(url).hostname.endswith("." + host) for host in social)]
+        def url_key(url):
+            return _signal_digest({"direct_url": url})
+        options = sorted(options, key=lambda url: (rank(url_key(url)), url not in hints))
+        for url in options:
+            if len(attempts) >= 3 or len(validated) >= 3 or deadline - time.monotonic() <= 1:
+                break
+            key = url_key(url)
+            if not eligible(key):
+                continue
+            checkpoint(key, "attempted")
+            page = shared_reader(url)
+            if not page:
+                checkpoint(key, "unavailable")
+                continue
+            direct_read = True
+            for link, label in page.get("links", []):
+                if (permitted(link) and urlsplit(link).hostname == urlsplit(url).hostname
+                        and re.search(r"מכרז|רכש|ספק|פרויקט|בניי|אדריכל|פיקוח|שותפ|tender|vendor|project|architect|construction" +
+                                      (r"|אודות|שירותים|about|services" if axis == "referral_partners" else ""), label, re.I)):
+                    hint = {"url": link, "parent": url}
+                    if hint not in links:
+                        links.append(hint)
+                    if len(links) >= 6:
+                        break
+            signal = _extract_direct_signal(page, url, areas, today, axis)
+            ok = False
+            if signal:
+                origin = {"source_receipt_id": ident, "source_day": today.isoformat(),
+                          "origin_direct_url": url, "origin_page_sha256": hashlib.sha256(page["text"].encode()).hexdigest()}
+                ok = validate(signal, {url}, origin, new=_source_identity(signal) not in known, actual_reader=shared_reader)
+            checkpoint(key, "verified" if ok else "no_qualified_direct_evidence")
+            # At most one fresh discovery page per axis when historic candidates
+            # have consumed the other slots. Use free slots on empty histories.
+    status = ("verified_direct_sources" if new_digests else "verified_previous_sources" if validated
+              else "previous_sources_not_currently_verified" if candidates
+              else "direct_sources_no_qualified_evidence" if direct_read
+              else "direct_sources_unavailable" if direct_slot else "no_previous_source_evidence")
+    result = {"status": status}
+    if attempts or links:
+        result.update(attempts=attempts, links=links)
+    if validated:
+        result.update(signals=validated, consulted_urls=sorted(consulted), source_checks=checks,
+                      source_lineage=lineage, previous_signals_checked=sum(a["id"] in candidates for a in attempts),
+                      new_discovery=bool(new_digests), new_source_digests=new_digests)
+    return result
 
 
 def material_evidence_signature(signal):
@@ -330,6 +586,7 @@ def fair_axis_order(areas, today, rotated):
                     # A known pre-provider denial is not a discovery attempt.
                     data = row.output_data or {}
                     if (row.status == "failed" and not data.get("provider_trace")
+                            and not (data.get("direct_revalidation") or {}).get("attempts")
                             and data.get("reason") in {"openai_pilot_lifetime_limit",
                                 "openai_plan_access_pending", "openai_pilot_model_not_allowed",
                                 "openai_pilot_durable_budget_unavailable",

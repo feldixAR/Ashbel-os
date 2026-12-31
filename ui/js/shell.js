@@ -283,7 +283,7 @@ const Shell = (() => {
       const names={private_homes:'בתים פרטיים',residential_buildings:'בנייני מגורים',referral_partners:'שותפי הפניה'};
       const labels={not_recorded:'לא נשמרה תוצאה',receipt_unavailable:'קריאת תוצאת הריצה חסומה',
         analyzed:'ניתוח נשמר',review_required:'דורש בדיקה',blocked:'חסום',retry:'ממתין להתאוששות',
-        processing:'בתהליך',screened_read_only:'סינון פנימי בוצע',research_blocked:'המחקר נחסם', revalidated_sources_new_discovery_blocked:'מקורות קודמים אומתו מחדש; איתור חדש חסום',
+        processing:'בתהליך',screened_read_only:'סינון פנימי בוצע',research_blocked:'המחקר נחסם', direct_sources_discovered:'נמצאה ראיה חדשה במקור ישיר; טעונה קידום', revalidated_sources_new_discovery_blocked:'מקורות קודמים אומתו מחדש; איתור חדש חסום',
         not_searched_in_this_batch:'לא נסרק באצווה זו',not_verified:'לא אומת',not_applicable:'לא נדרש'};
       const label=x=>labels[x] || x || 'לא אומת';
       add(body,'p',r.slot+' · '+label(r.status)+' · '+(r.qa_passed?'בקרת ניתוח אומתה':'בקרת ניתוח לא אומתה'),'deskNote');
@@ -441,6 +441,7 @@ const Shell = (() => {
             const item=research.revenue_axis_coverage[axis];
             if (!item) continue;
             const status=item.status==='research_blocked' ? 'המחקר נחסם או לא הושלם; אין מסקנה על היעדר הזדמנויות' :
+              item.status==='direct_sources_discovered' ? 'נמצאה ראיה חדשה במקור ישיר; לא ליד מאומת' :
               item.status==='revalidated_sources_new_discovery_blocked' ? 'מקורות קודמים אומתו מחדש; איתור חדש חסום' :
               item.status==='not_searched_in_this_batch' ? 'טרם נסרק באצווה זו' :
               item.candidate_count ? item.candidate_count+' מועמדויות לבירור, לא לידים מאומתים' : 'לא נמצאה ראיה מתאימה באצווה';

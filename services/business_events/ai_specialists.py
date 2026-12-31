@@ -355,7 +355,7 @@ def _payload(event, context):
                  for axis, receipt in ((research.get("research") or {}).get("axis_receipts") or {}).items()
                  if isinstance(receipt, dict)},
              "remaining_budget_status": "not_verified",
-             "candidates": [{k: row.get(k) for k in ("project_name", "city", "project_stage", "source_url", "category", "revenue_axis", "evidence_status", "research_method", "new_discovery", "next_action", "contact_route", "contact_identity_status", "identity_review_primary", "contact_aliases", "draft_eligible", "verified_public_rfq", "internal_task")} for row in _research_candidates(research)],
+             "candidates": [{k: row.get(k) for k in ("project_name", "city", "project_stage", "source_url", "category", "revenue_axis", "evidence_status", "research_method", "new_discovery", "next_action", "contact_route", "contact_identity_status", "identity_review_primary", "contact_aliases", "draft_eligible", "verified_public_rfq", "internal_review_ready", "internal_task")} for row in _research_candidates(research)],
              "verification_limit": "Screened candidates; verified_public_rfq only when dated scope and unique business route independently corroborated. No verified CRM lead, contact permission, submission or completed action."}}
            if research is not None else {}),
     }
@@ -762,6 +762,9 @@ def _ceo_coverage(source, accepted):
             if status == "candidate_needs_verification" and type(count) is int and count > 0:
                 state = f"{count} מועמדים לבדיקה; אין צורך מאומת"
                 step = "בדיקת הראיות הקיימות, כפילות מול CRM ו" + question
+            elif status == "direct_sources_discovered":
+                state = f"{count} מועמדויות ממקורות ישירים; אין הוכחת ליד, רווח או הרשאה"
+                step = "לקדם משימת בדיקה פנימית על בסיס ראיה, תמחור וערוץ עסקי; " + question
             elif status == "revalidated_sources_new_discovery_blocked":
                 state = "מקורות קודמים אומתו מחדש; איתור חדש חסום, אין מסקנה על ביקוש חדש"
                 step = "לקדם רק ראיות קודמות שנקראו מחדש ואינן כפולות; " + question
@@ -781,7 +784,7 @@ def _ceo_coverage(source, accepted):
             # Use only a date present in a provider receipt, not the current
             # date or a promised future scan. A missing receipt is explicit.
             when = searched[:10] if isinstance(searched, str) and re.fullmatch(r"\d{4}-\d{2}-\d{2}(?:T.*)?", searched) else "לא אומת"
-            date_label = "מועד קריאה חוזרת" if receipt.get("method") == "direct_revalidation" else "מועד חיפוש"
+            date_label = "מועד קריאה חוזרת" if receipt.get("method") == "direct_revalidation" else "מועד מחקר ישיר" if receipt.get("method") == "direct_discovery" else "מועד חיפוש"
             lines.append(f"• {label}: {state}. {date_label}: {when}. פעולה: {step}.")
         lines.append("יתרת תקציב לא אומתה בתוצר; אין פנייה או שינוי CRM; נדרש מקור מאומת לפני קידום מועמד.")
     # Original questions are paired with the accepted revision receipt, not

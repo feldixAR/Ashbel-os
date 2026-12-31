@@ -138,6 +138,35 @@ def previous_verified_reconciliation(slot):
         return None
 
 
+def _previous_public_task_dates(slot):
+    """Recover due dates from the same audited daily events, not a new queue."""
+    with get_session() as session:
+        rows = (session.query(BusinessEventModel)
+                .filter(BusinessEventModel.business_id == tenant(),
+                        BusinessEventModel.source == "scheduled_management",
+                        BusinessEventModel.source_event_id < f"daily-plan:{slot}",
+                        BusinessEventModel.source_event_id.like("daily-plan:%"),
+                        BusinessEventModel.status.in_(("analyzed", "review_required")))
+                .order_by(BusinessEventModel.source_event_id.desc()).limit(45).all())
+        due = {}
+        for row in rows:
+            output = row.output or {}
+            research = output.get("public_opportunity_research") or {}
+            if not (output.get("independent_auditor") or {}).get("passed") or not (
+                    research.get("projection_audit") or {}).get("passed"):
+                continue
+            if research.get("canonical_snapshot_sha256") != output.get("source_fingerprint"):
+                continue
+            for task in (output.get("ceo_decision") or {}).get("public_opportunity_tasks", []):
+                try:
+                    day = dt.date.fromisoformat(task["internal_due"]).isoformat()
+                    if re.fullmatch(r"[0-9a-f]{64}", task["id"]) and day <= slot:
+                        due[task["id"]] = min(day, due.get(task["id"], day))
+                except (TypeError, ValueError, KeyError):
+                    continue
+        return due
+
+
 def recent_events(limit=30):
     with get_session() as s:
         rows = s.query(BusinessEventModel).filter_by(business_id=tenant()).order_by(BusinessEventModel.created_at.desc()).limit(min(max(limit, 1), 100)).all()
@@ -503,13 +532,33 @@ def process_event(event_id, context=None, clock=None):
                 # internal review, not a second queue or CRM lead creation.
                 tasks = {row["internal_task"]["id"]: row["internal_task"]
                          for row in public_research.get("candidates", [])
-                         if row.get("draft_eligible") and row.get("internal_task")}
+                         if (row.get("internal_review_ready") or row.get("draft_eligible")) and row.get("internal_task")}
+                slot = context.get("as_of_date_il") if scheduled_discovery else None
+                previous_dates = _previous_public_task_dates(slot) if slot and tasks else {}
+                tasks = {ident: {**task, "internal_due": min(task["internal_due"],
+                                     previous_dates.get(ident, task["internal_due"]))}
+                         for ident, task in tasks.items()}
+                from services.business_events.departments import audit_public_task_projection
+                proof = audit_public_task_projection(context, public_research, list(tasks.values()), previous_dates)
+                public_research["projection_audit"] = proof
+                if not proof["passed"]:
+                    public_research.update(status="blocked", reason="public_task_projection_unverified")
+                    tasks = {}
                 decision["public_opportunity_tasks"] = list(tasks.values())
                 daily = (decision.get("goal_progress") or {}).get("daily_action_plan")
                 if isinstance(daily, dict) and isinstance(daily.get("actions"), list):
                     known = {row.get("id") for row in daily["actions"]}
                     daily["actions"].extend({**task, "calendar_status": "internal_only"}
                                             for ident, task in tasks.items() if ident not in known)
+                # Existing canonical management work item only, behind its
+                # existing opt-in writer and CAS/readback. A task is not a lead.
+                if (scheduled_discovery and tasks and facts.get("review_scope") == "portfolio"
+                        and quality and quality == facts.get("lead_review") and len(target) == 1):
+                    if not decision.get("management_reconciliation"):
+                        decision["management_reconciliation"] = {
+                            "work_item": target[0], "lead_review": quality,
+                            "source_version": context["source_version"], "public_tasks_only": True}
+                    decision["management_reconciliation"]["public_task_projection"] = proof
             if decision.get("review_message"):
                 if public_research["status"] == "screened_read_only":
                     candidates = public_research["candidates"]
@@ -519,6 +568,8 @@ def process_event(event_id, context=None, clock=None):
                     by_axis = "".join("\n- " + label + ": " +
                         ("אומתו מחדש " + str(coverage[axis]["candidate_count"]) + " מועמדויות ממקורות קודמים; איתור חדש חסום"
                          if coverage[axis]["status"] == "revalidated_sources_new_discovery_blocked" else
+                         str(coverage[axis]["candidate_count"]) + " מועמדויות ממחקר ישיר מאומת; לא ליד או עסקה"
+                         if coverage[axis]["status"] == "direct_sources_discovered" else
                          str(coverage[axis]["candidate_count"]) + " מועמדויות לבדיקה" if coverage[axis]["candidate_count"]
                          else "לא נסרק באצווה זו" if coverage[axis]["status"] == "not_searched_in_this_batch"
                          else "המחקר נחסם ולא הושלם" if coverage[axis]["status"] == "research_blocked"

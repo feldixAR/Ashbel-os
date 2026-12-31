@@ -407,6 +407,11 @@ def review_public_opportunities(context, signals, areas, *, today=None, consulte
                     or (published is not None and (published > observed or (today - published).days > 90))):
                 raise ValueError("stale_or_future_source")
             deadline = None
+            if signal.get("deadline") and opportunity != "aluminum_rfq":
+                deadline = date(signal.get("deadline"))
+                if deadline <= today or (published is not None and deadline < published) or not any(
+                        d in excerpt for d in (deadline.isoformat(), deadline.strftime("%d.%m.%Y"), deadline.strftime("%d/%m/%Y"))):
+                    raise ValueError("expired_or_unverified_deadline")
             if opportunity == "aluminum_rfq":
                 deadline = date(signal.get("deadline"))
                 if deadline <= today or deadline < published:
@@ -469,7 +474,7 @@ def review_public_opportunities(context, signals, areas, *, today=None, consulte
             except (ValueError, TypeError):
                 current_check = False
             open_rfq = bool(opportunity == "aluminum_rfq" and corroborated and route_verified
-                            and current_check and not check.get("rfq_status_conflict")
+                            and current_check and not check.get("rfq_status_conflict") and not check.get("demand_status_conflict")
                             and conventional and not re.search(r"מכרז.{0,20}(?:בוטל|נסגר)|tender.{0,20}(?:cancelled|closed)", excerpt, re.I))
             if open_rfq:
                 next_action = "לבדוק תנאי סף, חבילת חלונות/תריסים, מפרט ותכולה, ולרכז טיוטת בקשת מסמכים לאישור לפני הדדליין."
@@ -479,22 +484,44 @@ def review_public_opportunities(context, signals, areas, *, today=None, consulte
             elif corroborated:
                 next_action = (contact["next_action"] if not route_verified else
                                "לבדוק צורך פתוח והתאמה מסחרית לפי המקור המאומת; אין פנייה ללא אישור.")
+            # Current public evidence can advance to internal commercial
+            # qualification without pretending the person consented or the
+            # project is profitable. A portfolio/dated building alone is NOT
+            # a verified aluminum need. Partners evidence professional fit,
+            # not willingness to collaborate.
+            explicit_need = bool(conventional and not check.get("demand_status_conflict") and re.search(r"אלומיניום|aluminium|aluminum", excerpt, re.I)
+                and re.search(r"דרוש(?:ים)?|מבקש(?:ים)?|מחפש(?:ים)?|בקשת הצעות|הגשת הצעות|מכרז פתוח|open tender|request for quotation|seeking", excerpt, re.I)
+                and not re.search(r"(?:מכרז|בקשה).{0,25}(?:בוטל|נסגר)|tender.{0,25}(?:cancelled|canceled|closed)", excerpt, re.I))
+            review_ready = bool(current_check and corroborated and (
+                open_rfq or (opportunity in {"private_home", "residential_project"} and explicit_need)
+                or opportunity == "referral_partner"))
+            draft_ready = bool(review_ready and route_verified)
             internal_task = None
-            if open_rfq:
-                # Stable identity derives from the same project and city; the
-                # existing event/receipt owns the projection, no parallel queue.
+            if review_ready:
+                # Preserve the original RFQ identity across stages and dates.
                 task_id = hashlib.sha256(json.dumps(["public-rfq-review", *identity],
                                                    ensure_ascii=False).encode()).hexdigest()
+                if opportunity == "referral_partner":
+                    next_action = "בדוק התאמת פעילות לשיתוף פעולה, ערוץ עסקי ותנאי תגמול; הכן טיוטה לאישור בלבד."
+                    gates = ["התאמת שיתוף פעולה ותנאי תגמול", "הרשאה וזהות נמען"]
+                else:
+                    next_action = ("בדוק תנאי סף, חבילת חלונות/תריסים, מפרט ותכולה, ולרכז טיוטת בקשת מסמכים לאישור לפני הדדליין."
+                                   if open_rfq else
+                                   "בדוק שהצורך עדיין פתוח, מפרט, עלות מלאה, התאמת ספק והתקנה; הכן בירור לאישור.")
+                    gates = ["מפרט ותכולה מאומתים", "עלות ייצור והתקנה מספק מתאים", "רווחיות ותזרים", "הרשאה וזהות נמען"]
                 internal_task = {"id": task_id, "subject": name, "owner": "מכירות",
-                                 "source_url": url, "source_sha256": digest, "deadline": deadline.isoformat(),
+                                 "source_url": url, "source_sha256": digest,
+                                 "deadline": deadline.isoformat() if deadline else None,
                                  "internal_due": today.isoformat(), "next_action": next_action,
-                                 "execution": "internal_review_only", "outreach_authorized": False}
+                                 "execution": "internal_review_only", "outreach_authorized": False,
+                                 "commercial_status": "requires_source_based_assessment",
+                                 "decision": "HOLD", "missing_gates": gates}
             qualified.append({
                 "project_name": name, "city": city, "project_stage": stage,
                 "category": category,
                 "revenue_axis": ("private_homes" if opportunity == "private_home" else
                                  "referral_partners" if opportunity == "referral_partner" else "residential_buildings"),
-                "source_url": url, "published_date": published.isoformat() if published else None,
+                "source_url": url, "source_sha256": digest, "published_date": published.isoformat() if published else None,
                 "observed_date": observed.isoformat(), "deadline": deadline.isoformat() if deadline else None,
                 "evidence_status": ("source_verified_candidate" if corroborated else
                                     "provider_consulted_unverified" if consulted_urls is not None else "supplied_unverified"),
@@ -505,7 +532,7 @@ def review_public_opportunities(context, signals, areas, *, today=None, consulte
                                    f"נא לברר מסמכי חבילת האלומיניום, תנאי סף ומועד הגשה {deadline.isoformat()}; "
                                    "אין לשלוח ללא אישור ממוקד." if open_rfq else draft.body),
                 "approval_required": True, "contact_route": contact,
-                "verified_public_rfq": open_rfq, "draft_eligible": open_rfq,
+                "verified_public_rfq": open_rfq, "draft_eligible": draft_ready, "internal_review_ready": review_ready,
                 "internal_task": internal_task,
             })
             seen.add(identity)
@@ -533,7 +560,7 @@ def review_public_opportunities(context, signals, areas, *, today=None, consulte
         for index, row in enumerate(group):
             row.update(contact_identity_status="shared_route_requires_reconciliation",
                        identity_review_primary=index == 0, contact_aliases=aliases,
-                       approval_draft=None, draft_eligible=False, verified_public_rfq=False, internal_task=None,
+                       approval_draft=None, draft_eligible=False, verified_public_rfq=False, internal_review_ready=False, internal_task=None,
                        next_action=("אמת ערוץ עסקי משותף וזהות היעד פעם אחת; שמור את שני המקורות."
                                     if index == 0 else "המתן לבירור הערוץ המשותף; אין משימה או טיוטה נוספת."))
     axes = ("private_homes", "residential_buildings", "referral_partners")

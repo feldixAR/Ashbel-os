@@ -130,7 +130,7 @@ def test_budget_blocked_three_axes_direct_read_prior_sources_not_new_leads(monke
     monkeypatch.setattr(openai_pilot, "budget_snapshot", guard)
     provider = Mock(side_effect=AssertionError("must not invoke provider"))
     monkeypatch.setattr(openai_responses, "research_public_opportunities", provider)
-    def verify(signals, consulted, domains, deadline):
+    def verify(signals, consulted, domains, deadline, *, reader=None):
         checks = {}
         assert domains == ["budget-direct.test"]
         for sig in signals:
@@ -145,6 +145,7 @@ def test_budget_blocked_three_axes_direct_read_prior_sources_not_new_leads(monke
         return checks
     verify_mock = Mock(side_effect=verify)
     monkeypatch.setattr(openai_responses, "_verify_public_sources", verify_mock)
+    monkeypatch.setattr(openai_responses, "_public_page_reader", lambda *args: lambda url: None)
     result = openai_responses.screen_live_opportunities(context(), [city])
     assert result["status"] == "screened_read_only"
     assert set(result["research"]["directly_revalidated_axes"]) == set(axes)
@@ -178,7 +179,150 @@ def test_budget_blocked_three_axes_direct_read_prior_sources_not_new_leads(monke
     import time
     unverified = revalidate_previous_sources([city], today, "residential_buildings",
         deadline=time.monotonic() + 10, verify=lambda *args: {})
-    assert unverified == {"status": "previous_sources_not_currently_verified"}
+    assert unverified["status"] == "previous_sources_not_currently_verified"
     empty = revalidate_previous_sources(["בית אריה"], today, "private_homes",
         deadline=time.monotonic() + 10, verify=Mock(side_effect=AssertionError("no source to read")))
     assert empty == {"status": "no_previous_source_evidence"}
+
+
+def test_cursor_reaches_fourth_and_skips_interrupted_attempt(monkeypatch):
+    from datetime import timedelta, datetime, timezone
+    from services.business_events.research_receipt import revalidate_previous_sources, _signal_digest
+    from services.storage.db import get_session
+    from services.storage.models.task import TaskModel
+    from services.business_events.research_receipt import _identity
+    import time
+    create_all_tables()
+    monkeypatch.setenv("ASHBEL_OPPORTUNITY_ALLOWED_DOMAINS", "cursor.test")
+    day = date(2030, 3, 10)
+    area = ["ראש העין"]
+    axis = "private_homes"
+    raws = [{"kind": "private_home", "project_name": f"פרויקט בית {i}", "city": area[0],
+             "project_stage": "שלב שלד", "source_url": f"https://cursor.test/{i}",
+             "published_date": (day-timedelta(days=1)).isoformat(), "observed_date": (day-timedelta(days=1)).isoformat(),
+             "deadline": "", "evidence_text": f"פרויקט בית {i} ראש העין שלב שלד בית פרטי",
+             "contact_page_url": "", "contact_route": "", "contact_evidence": ""} for i in range(1,5)]
+    research_once(area, day-timedelta(days=1), lambda: {"signals":raws, "consulted_urls":{s["source_url"] for s in raws},
+        "search_calls":1,"provider_trace":{"provider_response_id":"prior"}},axis=axis)
+    reads=[]
+    def attempt(today, interrupt=False):
+        def verify(signals, consulted, domains, deadline):
+            s=signals[0]
+            reads.append(s["source_url"])
+            if interrupt:
+                raise KeyboardInterrupt()
+            if not s["source_url"].endswith("/4"):
+                return {}
+            return {_signal_digest(s): {"status":"verified_current_page","source_url":s["source_url"],
+                "checked_at":datetime.combine(today,datetime.min.time(),timezone.utc).isoformat()}}
+        return research_once(area,today,Mock(side_effect=ProviderAccessBlocked("openai_pilot_lifetime_limit")),
+            axis=axis,revalidate=lambda:revalidate_previous_sources(area,today,axis,
+                deadline=time.monotonic()+10,verify=verify))
+    with pytest.raises(KeyboardInterrupt):
+        attempt(day, interrupt=True)
+    with get_session() as db:
+        row=db.get(TaskModel,_identity(area,day,axis)[0])
+        assert row.status=="running" and row.output_data["direct_revalidation"]["attempts"][0]["status"]=="attempted"
+    with pytest.raises(ProviderAccessBlocked,match="already_attempted"):
+        attempt(day)
+    assert reads==["https://cursor.test/1"]
+    result=attempt(day+timedelta(days=1))
+    assert reads==[f"https://cursor.test/{i}" for i in range(1,5)]
+    assert result["signals"][0]["source_url"].endswith("/4")
+    assert result["method"]=="direct_revalidation"
+
+
+def test_five_business_days_direct_discovery_no_paid_calls_and_canonical_progress(monkeypatch):
+    """Real receipt store, existing qualification and current source proof.
+    Controlled public pages only; no production requests or CRM writes.
+    """
+    from datetime import datetime,timedelta,timezone
+    from services.business_events.research_receipt import revalidate_previous_sources, _signal_digest
+    from engines.lead_acquisition_engine import review_public_opportunities
+    import time
+    create_all_tables()
+    monkeypatch.setenv("ASHBEL_OPPORTUNITY_ALLOWED_DOMAINS","new-direct.test")
+    area=["רעננה"]
+    axes=("private_homes","residential_buildings","referral_partners")
+    start=date(2030,4,1)
+    base="https://new-direct.test/"
+    kinds={
+        "private_homes":("פרויקט בית בדיקה","בית פרטי בשלב שלד דרושים חלונות אלומיניום","פנייה עסקית"),
+        "residential_buildings":("מכרז פרויקט בדיקה","מגורים 22 דירות שלב שלד בקשת הצעות חלונות אלומיניום ותריסים","פורטל ספקים"),
+        "referral_partners":("משרד שותפות בדיקה","ניהול פרויקטים פיקוח בנייה","פנייה עסקית")}
+    links=[(base+axis,"פרויקט פיקוח מכרז") for axis in axes]
+    calls=[]
+    def fixture_context(rows=()):
+        return {"health":"read_ok","source_freshness":"verified_same_version",
+                "source_coverage":{"לידים":{"rows":10}},"snapshot_sha256":"a"*64,
+                "governing_spec":{"health":"read_ok","revision":"fixture"},
+                "prospect_records":list(rows),"lead_review":{"identified_records":len(rows)}}
+    seen_tasks={}
+    discovery_axes=set()
+    denied=Mock(side_effect=ProviderAccessBlocked("openai_pilot_lifetime_limit"))
+    for offset in range(5):
+        today=start+timedelta(days=offset)
+        for axis in axes:
+            def read(url):
+                calls.append((today,axis,url))
+                if url==base:
+                    return {"headings":["פרויקטים"],"text":"פרויקטים","links":links}
+                if url!=base+axis:
+                    return None
+                name,scope,route=kinds[axis]
+                text=f"{name} רעננה {scope} פורסם {start.isoformat()} {route}"
+                if axis=="residential_buildings":
+                    text+=f" מועד אחרון להגשה {(start+timedelta(days=15)).isoformat()}"
+                # Day 3 changes content without inventing new identity; day 4
+                # one source becomes unavailable, and CRM already contains another.
+                if offset==2:
+                    text+=" עדכון תנאי סף"
+                if offset==3 and axis=="private_homes":
+                    return None
+                return {"headings":[name],"text":text,"links":[]}
+            def verify(signals, consulted, domains, deadline):
+                return {_signal_digest(s): {"status":"verified_current_page","source_url":s["source_url"],
+                    "checked_at":datetime.combine(today,datetime.min.time(),timezone.utc).isoformat(),
+                    "contact_route_verified":bool(s["contact_page_url"]),"contact_page_url":s["contact_page_url"]}
+                    for s in signals if read(s["source_url"]) is not None}
+            try:
+                receipt=research_once(area,today,denied,axis=axis,
+                    revalidate=lambda:revalidate_previous_sources(area,today,axis,deadline=time.monotonic()+10,
+                                                                 discover=True,reader=read,verify=verify))
+            except ProviderAccessBlocked:
+                continue
+            if receipt["method"]=="direct_discovery":
+                discovery_axes.add(axis)
+            rows=[{"id":"existing","name":kinds["residential_buildings"][0],"city":area[0]}] if offset>=3 else []
+            result=review_public_opportunities(fixture_context(rows),receipt["signals"],area,today=today,
+                consulted_urls=receipt["consulted_urls"],axis=axis,source_checks=receipt["source_checks"])
+            assert not result["sent_outreach"] and not result["crm_written"] and result["verified_new_leads"]==0
+            if axis=="residential_buildings" and offset>=3:
+                assert not result["candidates"]
+                continue
+            for c in result["candidates"]:
+                task=c["internal_task"]
+                assert task and task["decision"]=="HOLD" and task["missing_gates"] and not task["outreach_authorized"]
+                assert task["id"]==seen_tasks.setdefault(axis,task["id"])
+                assert c["score"]>=0
+            # A same-day replay cannot touch provider, source or queue again.
+            before=len(calls)
+            replay=research_once(area,today,Mock(side_effect=AssertionError("no retry")),axis=axis)
+            assert replay["reused"] and len(calls)==before
+    assert discovery_axes==set(axes) and set(seen_tasks)==set(axes)
+
+
+def test_direct_extraction_requires_current_explicit_demand_and_official_identity():
+    from services.business_events.research_receipt import _extract_direct_signal
+    day=date(2030,4,1)
+    area=["רעננה"]
+    name="פרויקט בדיקה מגורים"
+    page={"headings":[name],"text":name+" רעננה מגורים 22 דירות שלב שלד פורסם 2030-04-01"}
+    assert _extract_direct_signal(page,"https://example.test/p",area,day,"residential_buildings") is None
+    page["text"]+=" בקשת הצעות חלונות אלומיניום מועד אחרון להגשה 2030-04-05 פורטל ספקים"
+    signal=_extract_direct_signal(page,"https://example.test/p",area,day,"residential_buildings")
+    assert signal["kind"]=="aluminum_rfq" and signal["deadline"]=="2030-04-05"
+    assert _extract_direct_signal(page,"https://example.test/p",area,date(2030,4,5),"residential_buildings") is None
+    p={"headings":["אודותינו"],"text":"חברת בדיקה להנדסה הינה חברה לניהול פרויקטים ברעננה פנייה עסקית"}
+    partner=_extract_direct_signal(p,"https://example.test/about",area,day,"referral_partners")
+    assert partner and partner["project_name"]=="חברת בדיקה להנדסה"

@@ -1239,3 +1239,22 @@ def test_verified_rfq_internal_task_is_persisted_once(monkeypatch):
     assert rt.process_event(event_id,context=source)["status"]=="not_claimed"
     assert rt.get_event(event_id)["output"]["ceo_decision"]["public_opportunity_tasks"]==[task]
     scan.assert_called_once()
+
+
+def test_previous_public_review_due_survives_days_and_ignores_unverified_history():
+    """Persisted canonical event readback, not new task storage."""
+    task_id="b"*64
+    for day,passed in (("2030-04-01",True),("2030-04-02",True),("2030-04-03",False)):
+        event=envelope("daily-plan:"+day)
+        event.update(source="scheduled_management",event_type="source.snapshot")
+        ident=rt.ingest_event(event)["id"]
+        with get_session() as db:
+            row=db.get(BusinessEventModel,ident)
+            row.status="analyzed"
+            row.output={"source_fingerprint":"fixture-source",
+                "independent_auditor":{"passed":True},
+                "public_opportunity_research":{"canonical_snapshot_sha256":"fixture-source",
+                    "projection_audit":{"passed":passed}},
+                "ceo_decision":{"public_opportunity_tasks":[{"id":task_id if passed else "c"*64,
+                                                             "internal_due":day}]}}
+    assert rt._previous_public_task_dates("2030-04-05")=={task_id:"2030-04-01"}

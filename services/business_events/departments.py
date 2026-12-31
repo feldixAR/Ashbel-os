@@ -499,3 +499,40 @@ def register_department_experts():
         agent_registry.register(DepartmentExpert(role))
 
 
+
+
+def audit_public_task_projection(context, research, tasks, previous_dates):
+    """Independent deterministic check of post-research task projection.
+
+    The existing native audit ran before network research. Validate the later
+    projection before it can enter the daily plan or authorized writeback.
+    Does not claim independent model QA.
+    """
+    import datetime as dt
+    from engines.lead_acquisition_engine import public_opportunity_url
+    candidates = {c["internal_task"]["id"]: c for c in research.get("candidates", [])
+                  if c.get("internal_task") and (c.get("internal_review_ready") or c.get("draft_eligible"))}
+    valid = (research.get("canonical_snapshot_sha256") == context.get("snapshot_sha256")
+             and research.get("source_revision") == (context.get("governing_spec") or {}).get("revision")
+             and research.get("verified_new_leads") == 0
+             and all(research.get(k) is False for k in ("outreach_authorized", "crm_written", "sent_outreach"))
+             and len(tasks) == len(candidates) == len({t.get("id") for t in tasks}))
+    for task in tasks:
+        try:
+            candidate = candidates[task["id"]]
+            original = candidate["internal_task"]
+            due = min(original["internal_due"], previous_dates.get(task["id"], original["internal_due"]))
+            checked = dt.datetime.fromisoformat(candidate["source_checked_at"])
+            if (checked.tzinfo is None or candidate.get("evidence_status") != "source_verified_candidate"
+                    or task != {**original, "internal_due": due}
+                    or public_opportunity_url(task["source_url"]) != candidate["source_url"]
+                    or task["source_sha256"] != candidate["source_sha256"]
+                    or task.get("execution") != "internal_review_only" or task.get("outreach_authorized") is not False
+                    or task.get("decision") != "HOLD" or not task.get("missing_gates")
+                    or not task.get("owner") or not task.get("next_action")):
+                valid = False
+        except (KeyError, TypeError, ValueError):
+            valid = False
+    return {"passed": bool(valid), "mode": "native_deterministic",
+            "source_fingerprint": context.get("snapshot_sha256"),
+            "task_ids": sorted(t["id"] for t in tasks) if valid else []}

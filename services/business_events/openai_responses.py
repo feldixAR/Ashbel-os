@@ -361,24 +361,14 @@ def research_public_opportunities(areas, today, *, client_factory=None, timeout=
             "partial_tool_receipt": completed != searches, "provider_trace": trace}
 
 
-def _verify_public_sources(signals, consulted, domains, deadline):
-    """Independently corroborate exact excerpts, not inferred demand or permission.
-
-    No redirects, credentials, query strings, external submission or stored page
-    bodies. Use only a configured, public host from a completed tool receipt.
-    Limit response bytes and reserve time for synthesis. Unreadable pages remain
-    unverified; never replace missing dates with the current date.
-    """
-    import datetime as dt
-    import hashlib
+def _public_page_reader(domains, deadline):
+    """Bounded allowlisted direct HTTPS reader shared by discovery and verification."""
     import ipaddress
-    import json
-    import re
     import socket
     import time
     import unicodedata
     from html.parser import HTMLParser
-    from urllib.parse import urlsplit
+    from urllib.parse import urlsplit, urljoin
     from engines.lead_acquisition_engine import public_opportunity_url
     import requests
 
@@ -386,50 +376,103 @@ def _verify_public_sources(signals, consulted, domains, deadline):
         def __init__(self):
             super().__init__(convert_charrefs=True)
             self.skip = 0
-            self.parts = []
+            self.parts, self.headings, self.links = [], [], []
+            self.heading, self.anchor = None, None
         def handle_starttag(self, tag, attrs):
+            attrs = dict(attrs)
             if tag in {"script", "style", "noscript", "template"}:
                 self.skip += 1
+            elif not self.skip and tag == "h1":
+                self.heading = []
+            elif not self.skip and tag == "a" and attrs.get("href"):
+                self.anchor = (attrs["href"], [])
         def handle_endtag(self, tag):
             if tag in {"script", "style", "noscript", "template"} and self.skip:
                 self.skip -= 1
+            elif tag == "h1" and self.heading is not None:
+                self.headings.append(" ".join(self.heading))
+                self.heading = None
+            elif tag == "a" and self.anchor is not None:
+                self.links.append((self.anchor[0], " ".join(self.anchor[1])))
+                self.anchor = None
         def handle_data(self, data):
             if not self.skip:
                 self.parts.append(data)
+                if self.heading is not None:
+                    self.heading.append(data)
+                if self.anchor is not None:
+                    self.anchor[1].append(data)
+
+    def norm(value):
+        return " ".join(unicodedata.normalize("NFKC", str(value)).split())
+
+    pages = {}
+    def read(raw):
+        url = public_opportunity_url(raw)
+        host = urlsplit(url).hostname
+        if not host or not any(host == d or host.endswith("." + d) for d in domains):
+            return None
+        if url in pages:
+            return pages[url]
+        pages[url] = None  # cache failures too; no duplicate reads in this slice
+        remaining = deadline - time.monotonic()
+        if remaining <= 1:
+            return None
+        try:
+            addresses = socket.getaddrinfo(host, 443, type=socket.SOCK_STREAM)
+            if not addresses or any(not ipaddress.ip_address(a[4][0]).is_global for a in addresses):
+                return None
+            with requests.Session() as session:
+                session.trust_env = False
+                with session.get(url, timeout=min(5, remaining), allow_redirects=False,
+                                 stream=True, headers={"User-Agent": "AshbelOS public evidence reader"}) as response:
+                    if response.status_code != 200 or "html" not in response.headers.get("Content-Type", "").lower():
+                        return None
+                    body = bytearray()
+                    for chunk in response.iter_content(chunk_size=16384):
+                        body.extend(chunk)
+                        if len(body) > 1_000_000 or time.monotonic() >= deadline:
+                            return None
+                    parser = VisibleText()
+                    parser.feed(body.decode(response.encoding or "utf-8", errors="replace"))
+            links = []
+            for href, label in parser.links:
+                try:
+                    link = public_opportunity_url(urljoin(url, href))
+                    if urlsplit(link).hostname == host and link != url and label.strip():
+                        links.append((link, norm(label)))
+                except (ValueError, TypeError):
+                    continue
+            pages[url] = {"text": norm(" ".join(parser.parts)),
+                          "headings": [norm(h) for h in parser.headings],
+                          "links": links[:80]}
+        except (ValueError, TypeError, OSError, requests.RequestException):
+            return None
+        return pages[url]
+    return read
+
+
+def _verify_public_sources(signals, consulted, domains, deadline, *, reader=None):
+    """Corroborate exact public excerpts; unreadable sources remain unverified."""
+    import datetime as dt
+    import hashlib
+    import json
+    import re
+    import unicodedata
+    from engines.lead_acquisition_engine import public_opportunity_url
+    import requests
 
     def norm(value):
         return " ".join(unicodedata.normalize("NFKC", str(value)).casefold().split())
 
-    pages, checks = {}, {}
-
+    read = reader or _public_page_reader(domains, deadline)
+    checks = {}
     def page_for(raw):
         url = public_opportunity_url(raw)
-        host = urlsplit(url).hostname
-        if url not in consulted or host not in domains and not any(host.endswith("." + d) for d in domains):
+        if url not in consulted:
             return None
-        if url in pages:
-            return pages[url]
-        remaining = deadline - time.monotonic()
-        if remaining <= 1:
-            return None
-        addresses = socket.getaddrinfo(host, 443, type=socket.SOCK_STREAM)
-        if not addresses or any(not ipaddress.ip_address(a[4][0]).is_global for a in addresses):
-            return None
-        with requests.Session() as session:
-            session.trust_env = False
-            with session.get(url, timeout=min(5, remaining), allow_redirects=False,
-                             stream=True, headers={"User-Agent": "AshbelOS public evidence reader"}) as response:
-                if response.status_code != 200 or "html" not in response.headers.get("Content-Type", "").lower():
-                    return None
-                body = bytearray()
-                for chunk in response.iter_content(chunk_size=16384):
-                    body.extend(chunk)
-                    if len(body) > 1_000_000 or time.monotonic() >= deadline:
-                        return None
-                parser = VisibleText()
-                parser.feed(body.decode(response.encoding or "utf-8", errors="replace"))
-                pages[url] = norm(" ".join(parser.parts))
-        return pages[url]
+        page = read(url)
+        return norm(page["text"]) if page else None
 
     for signal in signals:
         try:
@@ -451,6 +494,9 @@ def _verify_public_sources(signals, consulted, domains, deadline):
             digest = hashlib.sha256(json.dumps(signal, ensure_ascii=False, sort_keys=True).encode()).hexdigest()
             checks[digest] = {"status": "verified_current_page", "source_url": url,
                               "checked_at": dt.datetime.now(dt.timezone.utc).isoformat()}
+            if signal.get("kind") != "referral_partner":
+                checks[digest]["demand_status_conflict"] = bool(re.search(
+                    r"(?:מכרז|בקשה).{0,25}(?:בוטל|נסגר)|נבחר ספק|tender.{0,25}(?:cancelled|canceled|closed)", page, re.I))
             if signal.get("kind") == "aluminum_rfq":
                 checks[digest]["rfq_status_conflict"] = bool(re.search(
                     r"מכרז.{0,20}(?:בוטל|נסגר)|tender.{0,20}(?:cancelled|canceled|closed)", page, re.I))
@@ -522,8 +568,9 @@ def screen_live_opportunities(context, areas, *, timeout=45, axis="all"):
             # A completed receipt is still reusable after the time budget expires.
             research = (research_once(areas, today, fetch, axis=target,
                                       can_fetch=lambda: deadline - time.monotonic() > 1,
+                                      prefer_direct=not admission_denial,
                                       revalidate=lambda: revalidate_previous_sources(
-                                          areas, today, target, deadline=min(deadline, time.monotonic() +
+                                          areas, today, target, discover=True, deadline=min(deadline, time.monotonic() +
                                               max(1, (deadline - time.monotonic()) / (len(targets) - target_index)))))
                         if pilot else fetch())
         except (ProviderAccessBlocked, ProviderResponseError) as exc:
@@ -538,15 +585,16 @@ def screen_live_opportunities(context, areas, *, timeout=45, axis="all"):
         except Exception as exc:
             failures[target] = type(exc).__name__
             continue
-        direct_only = research.get("method") == "direct_revalidation"
+        direct_only = research.get("method") in {"direct_revalidation", "direct_discovery"}
+        direct_new = research.get("method") == "direct_discovery"
         if direct_only:
             failures[target] = research["discovery_blocked_reason"]
             failure_receipts[target] = {"reason": failures[target],
                 "receipt_reused": research.get("reused", False),
                 "direct_revalidation_status": research.get("direct_revalidation_status"),
                 **({"provider_trace": research["provider_trace"]} if research.get("provider_trace") else {})}
-        receipts[target] = {"method": "direct_revalidation" if direct_only else "provider_discovery",
-                            "new_discovery_completed": not direct_only,
+        receipts[target] = {"method": research["method"] if direct_only else "provider_discovery",
+                            "new_discovery_completed": direct_new or not direct_only,
                             "search_calls": research["search_calls"],
                             "consulted_sources": len(research["consulted_urls"]),
                             "receipt_reused": research.get("reused", False),
@@ -555,7 +603,9 @@ def screen_live_opportunities(context, areas, *, timeout=45, axis="all"):
                             "source_search_calls": research.get("source_search_calls", research["search_calls"]),
                             "partial_tool_receipt": research.get("partial_tool_receipt", False),
                             "provider_trace": research.get("provider_trace"),
-                            **({"direct_source_lineage": research["direct_source_lineage"]}
+                            **({"direct_source_lineage": research["direct_source_lineage"],
+                                "direct_discovery_digests": research.get("direct_discovery_digests", []),
+                                "direct_attempts": research.get("direct_attempts", [])}
                                if direct_only else {})}
         kinds = {"private_homes": {"private_home"}, "residential_buildings": {"residential_project", "aluminum_rfq"},
                  "referral_partners": {"referral_partner"}}
@@ -570,14 +620,17 @@ def screen_live_opportunities(context, areas, *, timeout=45, axis="all"):
                                 "reason": next(iter(failures.values()), "public_research_unavailable"),
                                 "axis_failures": failures})
     for target, reason in failures.items():
-        direct_only = (receipts.get(target) or {}).get("method") == "direct_revalidation"
+        method = (receipts.get(target) or {}).get("method")
         result["revenue_axis_coverage"][target].update(
-            status="revalidated_sources_new_discovery_blocked" if direct_only else "research_blocked",
-            reason=reason, new_discovery_completed=False)
+            status=("direct_sources_discovered" if method == "direct_discovery" else
+                    "revalidated_sources_new_discovery_blocked" if method == "direct_revalidation" else "research_blocked"),
+            reason=reason, new_discovery_completed=method == "direct_discovery")
     for candidate in result.get("candidates", []):
-        if (receipts.get(candidate.get("revenue_axis")) or {}).get("method") == "direct_revalidation":
-            candidate["research_method"] = "direct_revalidation"
-            candidate["new_discovery"] = False
+        receipt = receipts.get(candidate.get("revenue_axis")) or {}
+        if receipt.get("method") in {"direct_discovery", "direct_revalidation"}:
+            is_new = candidate.get("source_sha256") in receipt.get("direct_discovery_digests", [])
+            candidate["research_method"] = "direct_discovery" if is_new else "direct_revalidation"
+            candidate["new_discovery"] = is_new
     for target, receipt in receipts.items():
         if receipt["partial_tool_receipt"]:
             result["revenue_axis_coverage"][target]["partial_tool_receipt"] = True
@@ -593,7 +646,8 @@ def screen_live_opportunities(context, areas, *, timeout=45, axis="all"):
                 "openai_plan_access_pending", "openai_pilot_model_not_allowed",
                 "openai_pilot_lifetime_limit", "openai_pilot_durable_budget_unavailable",
                 "openai_pilot_budget_ledger_unverified", "openai_research_not_enabled",
-                "openai_provider_not_configured", "public_research_domains_not_configured"}:
+                "openai_provider_not_configured", "public_research_domains_not_configured",
+                "public_research_direct_evidence_preferred"}:
             unknown.append(target)
     unknown.extend(a for a in failures if a not in failure_receipts)
     return {**result, "research": {"search_calls": sum(r["search_calls"] for r in receipts.values()) + failed_measured,
@@ -605,6 +659,7 @@ def screen_live_opportunities(context, areas, *, timeout=45, axis="all"):
                                   "axis_receipts": receipts, "axis_failures": failures,
                                   "axis_failure_receipts": failure_receipts,
                                    "directly_revalidated_axes": [a for a, r in receipts.items() if r["method"] == "direct_revalidation"],
+                                  "directly_discovered_axes": [a for a, r in receipts.items() if r["method"] == "direct_discovery"],
                                   "pilot_guard_before_research": guard,
                                   "provider_trace": next((r["provider_trace"] for r in receipts.values()
                                                           if r["method"] == "provider_discovery"), None)}}
