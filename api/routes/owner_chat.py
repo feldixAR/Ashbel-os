@@ -1025,6 +1025,17 @@ def _source_cashflow_reply(message):
 def _respond_context(message, state, source, context, source_ref):
     transport = {} if source_ref == SOURCE_REF else {"source_ref": source_ref}
     if source_ref == "ashbelos:owner-console":
+        # The exact existing source-focus action is deterministic; do not
+        # spend tokens on reclassifying a known read-only chat intent.
+        focused = re.fullmatch(r"אתר הזדמנויות חדשות (בתים פרטיים|בנייני מגורים|שותפי הפניה) במקור ([a-z0-9.-]+)", message)
+        if focused:
+            from services.business_events.research_receipt import configured_domains, research_axis_for_question
+            axis = research_axis_for_question(message)
+            host = focused.group(2)
+            domains = configured_domains(axis)
+            if not any(host == d or host.endswith("." + d) for d in domains):
+                return _error("המקור אינו ברשימת המקורות המורשים לציר זה.", 403)
+            return _execute_plan({"intent":"prospecting"}, source, context, [], None, state, message, **transport)
         # A bounded direct tool for explicit reconciliation of the existing
         # event, not a general natural-language instruction to create/move one.
         calendar_intent = re.fullmatch(
@@ -1606,7 +1617,8 @@ def _web_evidence(response, status, source, context):
                 "research": public_research.get("research"),
                 "screened_candidates": len(public_research.get("candidates", [])),
                 "candidates": [{k: row.get(k) for k in ("opportunity_id", "project_name", "city", "revenue_axis",
-                    "source_url", "phase1_decision", "next_action", "evidence_status", "ready_for_approval")}
+                    "source_url", "phase1_decision", "next_action", "evidence_status", "ready_for_approval", "phase1_qa_task_id")} |
+                    ({"approval_draft": row.get("approval_draft")} if row.get("ready_for_approval") else {})
                     for row in public_research.get("candidates", []) if row.get("opportunity_id")],
                 "owner_rejected_count": public_research.get("owner_rejected_count", 0),
                 "revenue_axis_coverage": public_research.get("revenue_axis_coverage", {}),

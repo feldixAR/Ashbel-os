@@ -60,6 +60,12 @@ owner_chat._model_answer = model
 owner_chat._review = Mock(return_value={"intent": "business_review", "event_id": "fixture-event", "message": "בדיקה"})
 def fixture_event(eid):
     import hashlib
+    if eid == "fixture-focused":
+        return {"source":"fixture-source", "source_ref":"ashbelos:owner-console","trace_id":"focus","status":"analyzed",
+                "facts":{"spec_revision":"fixture-v1"}, "output":{"source_fingerprint":"fixture-crm",
+                "departments":{}, "independent_auditor":{"passed":True}, "ai_specialists":{"status":"not_applicable"},
+                "public_opportunity_research":{"status":"screened_read_only","candidates":[],
+                "revenue_axis_coverage":{"private_homes":{"status":"structured_source_scanned","candidate_count":0}}}}}
     review = owner_chat._review.call_args
     if review.kwargs.get("question") == "סקירת הנהלה מלאה":
         from services.business_events.ai_specialists import ROLES
@@ -124,6 +130,11 @@ def fixture_event(eid):
     ai["coverage"]["selected_roles"] = roles
     ai["specialists"] = {role: {**ai["specialists"]["finance"], "task_id": "fixture-" + role,
                                  "provider_response_id": "fixture-response-" + role} for role in roles}
+    if review.kwargs.get("question") == "בדיקה במחשב":
+        out["public_opportunity_research"]={"status":"screened_read_only","candidates":[
+            {"opportunity_id":"f"*64,"project_name":"פרויקט מקור לבדיקה","city":"פתח תקווה","revenue_axis":"private_homes",
+             "source_url":"https://www.bonim-beisrael.com/","phase1_decision":"HOLD","next_action":"בירור פנימי","ready_for_approval":False}],
+            "revenue_axis_coverage":{"private_homes":{"status":"structured_source_scanned","candidate_count":1}}}
     return event
 
 
@@ -298,6 +309,29 @@ with sync_playwright() as p:
     assert page.get_by_role("button", name="שלח את התשובה המאושרת", exact=True).count()==0
     page.locator("#deskClose").click()
     assert page.evaluate("document.documentElement.scrollWidth <= innerWidth+1")
+    # Click through the actual authenticated browser composer and deterministic
+    # source-focus routing; the source engine is isolated, not a live request.
+    os.environ["ASHBEL_OPPORTUNITY_ALLOWED_DOMAINS"]="bonim-beisrael.com"
+    os.environ["ASHBEL_OPPORTUNITY_AREAS"]="פתח תקווה"
+    from api.middleware import ok
+    original_review=owner_chat._business_review
+    focused=Mock(side_effect=lambda *a,**k:ok({"message":"סריקת מקור ממוקדת — fixture", "event_id":"fixture-focused"}))
+    owner_chat._business_review=focused
+    original_model=owner_chat._model_answer
+    owner_chat._model_answer=Mock(side_effect=AssertionError("source focus must not invoke planner"))
+    page.locator(".chat-evidence").last.locator("summary").first.click()
+    page.get_by_text("מועמדויות לבירור (1)",exact=True).last.click()
+    with page.expect_response(lambda r: r.url.endswith("/messages") and r.request.method=="POST") as focus_response:
+        page.get_by_role("button",name="חפש עוד במקור",exact=True).last.click()
+    assert focus_response.value.status==200
+    focus_data=focus_response.value.json()["data"]
+    assert "סריקת מקור ממוקדת — fixture" in focus_data["message"],focus_data["message"]
+    page.get_by_text("סריקת מקור ממוקדת — fixture",exact=False).last.wait_for()
+    assert focused.call_count==1 and focused.call_args.kwargs["question"]=="אתר הזדמנויות חדשות בתים פרטיים במקור www.bonim-beisrael.com"
+    assert owner_chat._model_answer.call_count==0
+    owner_chat._model_answer=original_model
+    owner_chat._business_review=original_review
+    print("PASS: source-focus button submits through existing authenticated chat, no planner call.")
     # Short, real-world owner questions through the actual source-only
     # lifecycle adapter and durable web conversation; no provider calls or
     # synthetic customer row inserted into any live source.

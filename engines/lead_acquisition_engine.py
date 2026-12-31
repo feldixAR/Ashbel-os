@@ -469,7 +469,8 @@ def review_public_opportunities(context, signals, areas, *, today=None, consulte
                                   and check.get("contact_page_url") == contact.get("source_url"))
             if route_verified:
                 contact = {**contact, "status": "independently_verified_business_route",
-                           "permission_verified": False, "can_send": False}
+                           "permission_verified": bool(check.get("public_invitation_evidence")),
+                           "public_invitation_evidence": check.get("public_invitation_evidence"), "can_send": False}
             # Verification is scoped to public current evidence, not commercial
             # availability/consent. A verified dated RFQ gets a concrete
             # internal proposal task, never CRM creation or external submission.
@@ -542,6 +543,7 @@ def review_public_opportunities(context, signals, areas, *, today=None, consulte
                                    "אין לשלוח ללא אישור ממוקד." if open_rfq else draft.body),
                 "approval_required": True, "contact_route": contact,
                 "demand_status": demand, "phase1_decision": "HOLD",
+                "scope_evidence": excerpt if corroborated and current_check else None,
                 "ready_for_approval": False,
                 "phase1_missing_gates": ["verified_contact_permission", "commercial_fit_and_quality_review"],
                 "verified_public_rfq": open_rfq, "draft_eligible": draft_ready, "internal_review_ready": review_ready,
@@ -592,6 +594,10 @@ def review_public_opportunities(context, signals, areas, *, today=None, consulte
             "canonical_snapshot_sha256": context["snapshot_sha256"],
             "source_revision": spec["revision"], "crm_records_checked": len(records),
             "input_count": len(signals), "rejected": rejected,
+            "source_performance": {"status": "not_verified",
+                "reason": "source_specific_qualified_to_collected_profit_cohorts_not_verified",
+                "allocation_basis": "evidence_fit_recency_and_documented_commercial_scenario_only",
+                "actual_conversion": None, "actual_profit": None},
             "candidates": sorted(qualified, key=lambda a: (not a.get("draft_eligible"), a["category"] != "rfq_needs_verification", not a["first_building_fit"], -a["score"])),
             "verified_new_leads": 0, "verified_open_rfqs": sum(c["verified_public_rfq"] for c in qualified),
             "outreach_authorized": False, "crm_written": False, "sent_outreach": False}

@@ -18,7 +18,13 @@ def _hash(value):
 
 
 def _city(value):
-    return re.sub(r"[^א-תa-z]", "", value.casefold()).replace("תקוה", "תקווה")
+    key = re.sub(r"[^א-תa-z]", "", value.casefold()).replace("תקוה", "תקווה")
+    aliases = {"שהם": "שוהם", "כפרתפוח": "תפוח",
+               "הרצליהפיתוח": "הרצליה", "מודיעיןמכביםרעות": "מודיעין",
+               "מכביםרעות": "מודיעין", "רעות": "מודיעין",
+               "כוכביאירצוריגאל": "כוכביאיר", "צוריגאל": "כוכביאיר",
+               "תלאביביפו": "תלאביב"}
+    return aliases.get(key, key)
 
 
 def scan(raw, feed_url, areas, today, previous=None):
@@ -32,6 +38,13 @@ def scan(raw, feed_url, areas, today, previous=None):
     rows = {}
     duplicate_ids = set()
     area_keys = {_city(a): a for a in areas}
+    # Source-region group only when the owner configured that explicit region.
+    regions = {"שומרון": "אריאל|בית אריה|כפר תפוח|תפוח|יקיר|לשם|עלי זהב|עץ אפרים|צופים|רבבה|שערי תקווה|פדואל|נופים|רחלים|קרני שומרון|אלפי מנשה|קדומים|אבני חפץ|אלון מורה|הר ברכה|חיננית|טל מנשה|מבוא דותן",
+               "השרון": "כפר סבא|רעננה|הרצליה|נתניה|כוכב יאיר|צור יגאל",
+               "גוש דן": "תל אביב|בני ברק|גבעתיים|רמת גן|פתח תקווה|אור יהודה|בת ים|ראשון לציון"}
+    for region, cities in regions.items():
+        if _city(region) in area_keys:
+            area_keys.update({_city(c): c for c in cities.split("|")})
     for row in reader:
         counts["rows_read"] += 1
         ident = (row.get("id") or "").strip()
@@ -52,7 +65,7 @@ def scan(raw, feed_url, areas, today, previous=None):
     for ident, row in rows.items():
         if ident in duplicate_ids:
             continue
-        city = area_keys.get(_city(row["city"]))
+        city = row["city"] if _city(row["city"]) in area_keys else None
         if not city or "אלומיניום וחלונות" not in [x.strip() for x in row["needs"].split(";")]:
             continue
         counts["matched_need_area"] += 1

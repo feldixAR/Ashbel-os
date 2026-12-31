@@ -325,3 +325,107 @@ def record_opportunity_decision(event_id, ident, action):
     if opportunity_decision(ident) != desired:
         raise RuntimeError("opportunity_decision_not_verified")
     return {"opportunity_id": ident, "decision": desired, "outreach_authorized": False}
+
+
+def phase1_commercial_evidence(candidate, context):
+    """Read the existing canonical work item, not a newly minted assessment.
+    Stage 1 economics are a documented scenario, never a sale or profit.
+    The source note must bind the particular opportunity and record commercial,
+    legal and execution evidence. No inference from generic portfolio history.
+    """
+    import hashlib
+    from services.business_events.departments import parse_owner_cashflow, cashflow_scenario
+    name, url = candidate.get("project_name"), candidate.get("source_url")
+    if context.get("capacity_state") != "confirmed" or context.get("marketing_paused"):
+        return None
+    matches = [a for a in context.get("actions", []) if a.get("subject") in (
+        name, f"בדיקת הזדמנות — {name}", f"בדיקת היתכנות — {name}")
+        and a.get("status") in {"מאומת", "בדיקת היתכנות הושלמה", "מוכן לבדיקת מנכ״ל"}
+        and (a.get("evidence") or {}).get("snapshot_sha256") == context.get("snapshot_sha256")
+        and re.fullmatch(r"'תור עבודה'!A[1-9]\d*:H[1-9]\d*", (a.get("evidence") or {}).get("range", ""))
+        and (a.get("evidence") or {}).get("source_reference") == url]
+    if len(matches) != 1:
+        return None
+    item = matches[0]
+    note = item.get("history") or ""
+    if len(note) > 4000 or (item["evidence"].get("note_sha256") != hashlib.sha256(note.encode()).hexdigest()):
+        return None
+    # Current, source-specific commercial facts; require the actual recorded
+    # figures and unambiguous basis. These labels are not a new database.
+    scenario_note = "\n".join(line for line in note.splitlines() if not line.startswith("בדוק תרחיש תזרים:"))
+    fields = {}
+    for label in ("מחיר מכירה", "עלות ייצור", "התקנה", "הובלה", "יתר עלויות", "רזרבה"):
+        found = re.findall(r"(?:^|[;\n])\s*" + re.escape(label) + r"\s*[:=]\s*([0-9,]+)\s*₪?(?=\s*(?:[;\n]|$))", scenario_note)
+        if len(found) != 1:
+            return None
+        fields[label] = int(found[0].replace(",", ""))
+    if not re.search(r"לפני מע[״\"]מ", note) or fields["מחיר מכירה"] <= sum(v for k,v in fields.items() if k != "מחיר מכירה"):
+        return None
+    for label in ("תכולה", "קיבולת", "תנאי סף", "תנאי תשלום", "מסלול משפטי"):
+        fact = re.search(r"(?:^|[;\n])\s*" + label + r"\s*:\s*([^;\n]+)", note)
+        if not fact or len(fact.group(1).strip()) < 3 or re.search(r"לא אומת|לא ידוע|חסר|לא כשיר|לא נבדק|אסור|לא מתאים|ממתין", fact.group(1)):
+            return None
+    # Use the already implemented scenario gate for explicit payment order.
+    flow = next((line for line in note.splitlines() if line.startswith("בדוק תרחיש תזרים:")), "")
+    cash = cashflow_scenario(parse_owner_cashflow(flow))
+    if cash.get("status") != "covered_in_scenario":
+        return None
+    return {"ref": item["evidence"]["range"], "snapshot_sha256": context["snapshot_sha256"],
+            "note_sha256": item["evidence"]["note_sha256"], "source_url": url,
+            "recorded_note": _public_text(note, 4000),
+            "scenario_margin_ils_ex_vat": fields["מחיר מכירה"] - sum(v for k,v in fields.items() if k != "מחיר מכירה"),
+            "cashflow_scenario_status": cash["status"], "verified_actual_profit": False}
+
+
+def phase1_approval_packet(research, context):
+    """The same evidence packet accompanies the existing bounded model QA.
+    Only source-current, unique-route and commercially screened cases qualify."""
+    import hashlib
+    import json
+    eligible = []
+    for row in research.get("candidates", []):
+        if (row.get("phase1_decision") != "QUALIFIED" or not row.get("commercial_evidence")
+                or not row.get("approval_draft") or not row.get("contact_route", {}).get("permission_verified")):
+            continue
+        eligible.append({k:row.get(k) for k in ("opportunity_id", "project_name", "city", "revenue_axis", "source_url",
+            "source_sha256", "source_checked_at", "scope_evidence", "contact_route", "commercial_evidence", "approval_draft")})
+    if not eligible:
+        return None
+    # Do not squeeze or omit required proof to fit the existing QA budget.
+    packet = {"source_fingerprint":context.get("snapshot_sha256"),"spec_revision":context.get("governing_spec",{}).get("revision"),
+              "candidates":eligible}
+    packed=json.dumps(packet, ensure_ascii=False, sort_keys=True, separators=(",",":"))
+    if len(packed)>9000:
+        return None
+    return {"packet":packet,"sha256":hashlib.sha256(packed.encode()).hexdigest()}
+
+
+def apply_phase1_qa(research, context, ai, event_id):
+    """Promotion only on actual, persisted OpenAI QA of this exact packet.
+    No additional paid invocation, transmission, or CRM lead creation."""
+    packet = phase1_approval_packet(research,context)
+    if not packet or ai.get("status") != "qa_verified_advice_only":
+        return []
+    qa=ai.get("qa") or {}
+    if (qa.get("passed") is not True or qa.get("phase1_packet_sha256") != packet["sha256"]
+            or not qa.get("provider_response_id") or qa.get("provider")!="openai" or ai.get("source_fingerprint")!=context.get("snapshot_sha256")):
+        return []
+    from services.storage.db import get_session
+    from services.storage.models.task import TaskModel
+    with get_session() as session:
+        task=session.get(TaskModel,qa.get("task_id"))
+        if (not task or task.type!="business_event_ai_qa" or task.status!="done"
+                or task.input_data.get("event_id")!=event_id
+                or task.input_data.get("phase1_packet_sha256")!=packet["sha256"]
+                or task.output_data!=qa):
+            return []
+    identities={r["opportunity_id"] for r in packet["packet"]["candidates"]}
+    ready=[]
+    for candidate in research["candidates"]:
+        if candidate.get("opportunity_id") not in identities:
+            continue
+        candidate.update(phase1_decision="READY_FOR_APPROVAL",ready_for_approval=True,
+                         approval_required=True, phase1_qa_task_id=qa["task_id"],
+                         phase1_missing_gates=[], outreach_authorized=False)
+        ready.append(candidate["opportunity_id"])
+    return ready

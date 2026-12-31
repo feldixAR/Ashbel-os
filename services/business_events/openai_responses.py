@@ -545,6 +545,16 @@ def _verify_public_sources(signals, consulted, domains, deadline, *, reader=None
                 evidence = norm(signal.get("contact_evidence"))
                 if contact_page and evidence and evidence in contact_page and name in contact_page:
                     checks[digest].update(contact_route_verified=True, contact_page_url=contact_url)
+                    # Public invitation must explicitly allow the kind of inquiry;
+                    # a public contact page alone is never permission.
+                    invitation = re.search(
+                        r"מוזמנים (?:להגיש הצעות|לפנות לשיתוף פעולה|לפנות בנושא האלומיניום)|"
+                        r"ניתן (?:להגיש הצעות|לפנות לשיתוף פעולה|לפנות בנושא האלומיניום)|"
+                        r"suppliers (?:are invited|may submit)|invited to (?:submit bids|contact us for partnership)",
+                        evidence, re.I)
+                    if invitation and not re.search(r"אין לפנות|לא ניתן|אינו מיועד|לא מוזמנים|do not contact|not permitted", contact_page, re.I):
+                        checks[digest]["public_invitation_evidence"] = invitation.group(0)
+
 
         except (ValueError, TypeError, KeyError, OSError, requests.RequestException):
             continue

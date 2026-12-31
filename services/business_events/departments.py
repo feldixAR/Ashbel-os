@@ -511,7 +511,7 @@ def phase1_finding(role, result, context, previous):
                 f.get("task_id") and f.get("evidence", {}).get("context_fingerprint") == context.get("snapshot_sha256")
                 and {v.get("opportunity_id") for v in f.get("phase1_findings", [])} == expected
                 for f in first.values()) and all(
-                r.get("ready_for_approval") is False and r.get("phase1_decision") == "HOLD" for r in rows))
+                r.get("ready_for_approval") is False and r.get("phase1_decision") in {"HOLD", "QUALIFIED"} for r in rows))
             result.update(status="action" if passed else "missing_data", passed=passed,
                           summary="נבדקו אסמכתאות וסייגי המחלקות; אין אישור פנייה." if passed else "תיאום ההזדמנויות לא אומת.",
                           phase1_round=2)
@@ -528,7 +528,8 @@ def phase1_finding(role, result, context, previous):
             # pursuing; otherwise follow the direct source, without an outreach task.
             next_action = (row["next_action"] if row.get("internal_review_ready")
                            else "לאמת זהות, צורך נוכחי והרשאה במקור מורשה; אין טיוטה לשליחה.")
-            findings.append({"opportunity_id": ident, "decision": "HOLD",
+            qualified = bool(row.get("commercial_evidence") and all(not gaps for gaps in concerns.values()))
+            findings.append({"opportunity_id": ident, "decision": "QUALIFIED" if qualified else "HOLD",
                              "alternatives": ["בירור פנימי ממוקד", "המתנה לשינוי מאומת במקור"],
                              "chosen_action": next_action, "department_questions": concerns,
                              "ready_for_approval": False, "outreach_authorized": False})
@@ -565,6 +566,19 @@ def phase1_finding(role, result, context, previous):
             basis = row.get("first_building_fit")
         else:
             raise ValueError("invalid_phase1_role")
+        commercial = row.get("commercial_evidence")
+        # Canonical, source-specific assessment removes only the gates it
+        # actually documents. Legal invitation, unique route and current
+        # demand remain independently required in the sales/marketing checks.
+        if commercial:
+            if role in {"engineering", "procurement", "operations", "finance", "strategy"}:
+                missing = []
+            elif role == "marketing" and row.get("contact_identity_status") == "verified_unique_business_route":
+                missing = []
+            elif role == "sales" and row.get("demand_status") == "active" and row.get("contact_route", {}).get("permission_verified"):
+                missing = []
+            basis = {"source_ref": commercial["ref"], "recorded_note": commercial["recorded_note"],
+                     "scenario_margin_ils_ex_vat": commercial["scenario_margin_ils_ex_vat"]}
         findings.append({"opportunity_id": row["opportunity_id"], "source_sha256": row["source_sha256"],
                          "axis": axis, "basis": basis, "open_questions": missing})
     result.update(status="missing_data" if any(f["open_questions"] for f in findings) else "action",

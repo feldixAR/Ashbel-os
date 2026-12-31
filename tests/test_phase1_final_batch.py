@@ -218,3 +218,92 @@ def test_live_direct_discovers_more_than_legacy_three_pages(monkeypatch):
                                           source_checks=result["source_checks"],consulted_urls=set(result["consulted_urls"]))
     assert len(screened["candidates"])==15
     assert all(r["internal_review_ready"] and not r["ready_for_approval"] for r in screened["candidates"])
+
+
+@pytest.mark.parametrize("axis,name,scope,phrase", [
+    ("private_homes","פרויקט בית קבלה","בית פרטי בשלב שלד","דרושים חלונות אלומיניום. מוזמנים לפנות בנושא האלומיניום"),
+    ("residential_buildings","פרויקט בניין קבלה","מגורים 22 דירות בשלב שלד","בקשת הצעות חלונות אלומיניום. מוזמנים להגיש הצעות"),
+    ("referral_partners","משרד קבלה","ניהול פרויקטים פיקוח בנייה","מוזמנים לפנות לשיתוף פעולה"),
+])
+def test_positive_complete_phase1_qa_exact_packet_no_send(monkeypatch,axis,name,scope,phrase):
+    import hashlib
+    import uuid
+    from zoneinfo import ZoneInfo
+    from services.business_events.owner_decisions import (opportunity_identity, phase1_commercial_evidence, phase1_approval_packet, apply_phase1_qa)
+    from services.business_events.department_coordination import coordinate_phase1
+    from services.business_events.departments import register_department_experts
+    from services.business_events.runtime import _run_role
+    from services.business_events import ai_specialists
+    today=dt.datetime.now(ZoneInfo("Asia/Jerusalem")).date()
+    create_all_tables()
+    register_department_experts()
+    page={"headings":[name],"text":f"{name} {AREA[0]} {scope} {phrase}. פורסם {today} פנייה עסקית","links":[]}
+    signal=_extract_direct_signal(page,URL,AREA,today,axis)
+    assert signal
+    checks=_verify_public_sources([signal],{URL},["example.test"],time.monotonic()+5,reader=lambda _:page)
+    ctx=context()
+    ctx["capacity_state"]="confirmed"
+    ctx["marketing_paused"]=False
+    result=review_public_opportunities(ctx,[signal],AREA,today=today,axis=axis,consulted_urls={URL},source_checks=checks)
+    row=result["candidates"][0]
+    assert row["contact_route"]["permission_verified"] is True
+    assert not row["ready_for_approval"]
+    row["opportunity_id"]=opportunity_identity(row)
+    note=("לפני מע״מ:\nמחיר מכירה: 100000\nעלות ייצור: 45000\nהתקנה: 15000\nהובלה: 1000\nיתר עלויות: 3000\nרזרבה: 5000\n"
+          "תכולה: חלונות ותריסים לפי היקף המקור\nקיבולת: צוות התקנה וספק בכשירות מתועדת\nתנאי סף: בדיקת סף תועדה בהפניה למסמך\n"
+          "תנאי תשלום: מקדמה לפני רכש ויתרה במסירה\nמסלול משפטי: הזמנה מפורשת בערוץ עסקי מאומת\n"
+          f"בדוק תרחיש תזרים: סכומים כולל מע״מ; התחלה: {today}; יתרת פתיחה: 10000; רזרבה: 5000; תקבול {today}: 50000; תשלום {today+dt.timedelta(days=1)}: 30000")
+    ctx["actions"]=[{"subject":name,"status":"בדיקת היתכנות הושלמה","history":note,
+                     "evidence":{"range":"'תור עבודה'!A9:H9","source_reference":URL,"snapshot_sha256":ctx["snapshot_sha256"],
+                                 "note_sha256":hashlib.sha256(note.encode()).hexdigest()}}]
+    commercial=phase1_commercial_evidence(row,ctx)
+    assert commercial and commercial["scenario_margin_ils_ex_vat"]==31000
+    assert phase1_commercial_evidence(row,{**ctx,"capacity_state":"unknown"}) is None
+    row["commercial_evidence"]=commercial
+    eid=str(uuid.uuid4())
+    event={"id":eid,"fingerprint":"b"*64,"source_ref":"fixture","occurred_at":"2030-01-01","event_type":"source.snapshot","facts":{}}
+    council=coordinate_phase1([row],lambda role,packet:_run_role(role,event,ctx,eid,packet))
+    assert council["status"]=="native_phase1_review_audited"
+    assert council["decisions"][0]["decision"]=="QUALIFIED"
+    row["phase1_decision"]="QUALIFIED"
+    packet=phase1_approval_packet(result,ctx)
+    assert packet
+    # Exact isolated provider response and actual traced QA task; never live.
+    class Answer(str):
+        provider="openai"
+        provider_response_id="offline-qa-"+eid
+        measured_usage={"input_tokens":1,"output_tokens":1}
+        actual_model="fixture"
+        stop_reason="completed"
+    monkeypatch.setattr(ai_specialists,"_invoke_model",lambda *a,**k: Answer('{"passed":true,"reason":"fixture verified"}'))
+    qa=ai_specialists._traced_qa(event,eid,{"phase1_approval_packet":packet,"source_fingerprint":ctx["snapshot_sha256"]},
+                                {"sales":{"assessment":"fixture"}})
+    assert qa["phase1_packet_sha256"]==packet["sha256"]
+    ai={"status":"qa_verified_advice_only","qa":qa,"source_fingerprint":ctx["snapshot_sha256"]}
+    assert apply_phase1_qa(result,ctx,{**ai,"qa":{**qa,"phase1_packet_sha256":"x"}},eid)==[]
+    assert apply_phase1_qa(result,ctx,ai,eid)==[row["opportunity_id"]]
+    assert row["ready_for_approval"] and row["phase1_decision"]=="READY_FOR_APPROVAL"
+    assert not row["contact_route"]["can_send"] and not result["sent_outreach"] and not result["crm_written"]
+
+
+def test_source_focus_owner_chat_routes_directly_without_planner(monkeypatch):
+    from api.routes import owner_chat
+    monkeypatch.setenv("ASHBEL_OPPORTUNITY_ALLOWED_DOMAINS","bonim-beisrael.com")
+    received=[]
+    def execute(plan,source,ctx,items,item,state,message,**kwargs):
+        received.append((plan,message))
+        return "source-receipt",200
+    monkeypatch.setattr(owner_chat,"_execute_plan",execute)
+    monkeypatch.setattr(owner_chat,"_model_answer",Mock(side_effect=AssertionError("no planner for focus")))
+    answer=owner_chat._respond_context("אתר הזדמנויות חדשות בתים פרטיים במקור www.bonim-beisrael.com",{},"fixture",context(),"ashbelos:owner-console")
+    assert answer == ("source-receipt",200)
+    assert received[0][0]["intent"]=="prospecting"
+
+
+def test_bonim_approved_area_alias_and_shomron_group():
+    day=dt.date(2030,1,1)
+    data=fixture_csv(day,count=1).replace("פתח תקוה","שערי תקוה")
+    exact=scan(data,FEED,["שערי תקווה"],day)
+    regional=scan(data,FEED,["שומרון"],day)
+    assert len(exact["candidates"])==len(regional["candidates"])==1
+    assert not scan(data,FEED,["פתח תקווה"],day)["candidates"]

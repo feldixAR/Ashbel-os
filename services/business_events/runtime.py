@@ -494,6 +494,7 @@ def process_event(event_id, context=None, clock=None):
         # owner prospecting path. Source-screened candidates are NOT verified
         # leads; persist the exact read-only result alongside the same event.
         public_research = None
+        focused_public_scan = False
         facts = event.get("facts") or {}
         scheduled_discovery = (event["source"] == "scheduled_management"
                                and not facts.get("project_request_id")
@@ -532,6 +533,7 @@ def process_event(event_id, context=None, clock=None):
                         # Explicit source-domain focus is direct and cannot
                         # pass free-form text or private facts to a provider.
                         kwargs = {"source_focus": focus[0]} if len(focus) == 1 else {}
+                        focused_public_scan = bool(kwargs)
                         public_research = screen_live_opportunities(
                             context, areas, timeout=bounded_timeout(45, context.get("owner_model_deadline"), reserve=38), axis=axis, **kwargs)
             except Exception as exc:
@@ -560,8 +562,19 @@ def process_event(event_id, context=None, clock=None):
                 if rows and proof["passed"]:
                     try:
                         from services.business_events.department_coordination import coordinate_phase1
+                        from services.business_events.owner_decisions import phase1_commercial_evidence
+                        for row in rows:
+                            if row.get("internal_review_ready") and row.get("contact_route",{}).get("permission_verified"):
+                                evidence = phase1_commercial_evidence(row, context)
+                                if evidence:
+                                    row["commercial_evidence"] = evidence
                         council = coordinate_phase1(rows, lambda role, packet: _run_role(role, event, context, trace_id, packet))
                         public_research["phase1_council"] = council
+                        qualified = {d["opportunity_id"] for d in council["decisions"] if d["decision"] == "QUALIFIED"}
+                        for row in rows:
+                            if row["opportunity_id"] in qualified:
+                                row["phase1_decision"] = "QUALIFIED"
+                                row["phase1_missing_gates"] = ["independent_professional_and_legal_qa"]
                         decision["phase1_council"] = {"status": council["status"], "decisions": council["decisions"]}
                     except Exception as exc:
                         public_research["phase1_council"] = {"status": "blocked", "reason": type(exc).__name__}
@@ -625,10 +638,27 @@ def process_event(event_id, context=None, clock=None):
                     # Bind the exact audited shortlist, not unrelated portfolio
                     # work, to specialist and independent QA input.
                     ai_context = {**ai_context, "verified_prospecting_selection": decision.get("prospecting", {})}
-                ai_specialists = run_for_owner_review(event, ai_context, selected_roles, trace_id)
+                phase1_qualified = any(row.get("phase1_decision") == "QUALIFIED" for row in
+                                       ((public_research or {}).get("candidates") or []))
+                ai_roles = list(dict.fromkeys([*selected_roles, "sales", "finance"])) if phase1_qualified else selected_roles
+                if focused_public_scan and not phase1_qualified:
+                    ai_specialists = {"status": "not_applicable", "reason": "direct_source_focus_no_professional_decision", "specialists": {}}
+                else:
+                    ai_specialists = run_for_owner_review(event, ai_context, ai_roles, trace_id)
             except Exception as exc:
                 ai_specialists = {'status': 'unverified', 'error_code': type(exc).__name__,
                                   'specialists': {}, 'external_execution': False}
+        if public_research and public_research.get("status") == "screened_read_only":
+            from services.business_events.owner_decisions import apply_phase1_qa
+            ready = apply_phase1_qa(public_research, context, ai_specialists, event_id)
+            public_research["candidates"].sort(key=lambda r: (
+                r.get("phase1_decision") != "READY_FOR_APPROVAL", r.get("phase1_decision") != "QUALIFIED",
+                -(r.get("commercial_evidence") or {}).get("scenario_margin_ils_ex_vat", 0),
+                not r.get("internal_review_ready"), -r.get("score", 0)))
+            if ready:
+                decision["phase1_ready_for_approval"] = ready
+                if decision.get("review_message"):
+                    decision["review_message"] += "\nהוכנו טיוטות שעברו בדיקה מקצועית וממתינות לאישור ממוקד; לא נשלחו."
         deliberation = ai_specialists.get('deliberation')
         if deliberation:
             # Carry the verified handoff into the existing CEO result. The

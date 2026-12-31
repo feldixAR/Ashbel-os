@@ -172,8 +172,8 @@ def coordinate_phase1(candidates, invoke):
     decisions = decision.get("phase1_findings", [])
     passed = (audit.get("passed") is True and audit.get("task_id") and decision.get("task_id")
               and {r.get("opportunity_id") for r in decisions} == expected
-              and all(r.get("decision") == "HOLD" and r.get("outreach_authorized") is False for r in decisions))
-    return {"status": "native_hold_review_audited" if passed else "blocked",
+              and all(r.get("decision") in {"HOLD", "QUALIFIED"} and r.get("outreach_authorized") is False for r in decisions))
+    return {"status": ("native_phase1_review_audited" if any(d["decision"] == "QUALIFIED" for d in decisions) else "native_hold_review_audited") if passed else "blocked",
             "round_one": first, "round_two": {"strategy": decision, "auditor": audit},
             "decisions": decisions if passed else [], "independent_professional_qa": False,
             "outreach_authorized": False}

@@ -459,6 +459,11 @@ const Shell = (() => {
             const row=add(results,'li');
             row.dataset.search=[candidate.project_name,candidate.city,candidate.revenue_axis,candidate.source_url].join(' ').toLowerCase();
             add(row,'span',candidate.project_name+' · '+candidate.city+' · '+(candidate.phase1_decision || 'HOLD')+' · '+candidate.next_action);
+            if (candidate.ready_for_approval && candidate.approval_draft) {
+              const draft=add(row,'details');
+              add(draft,'summary','טיוטה מוכנה לאישור — לא נשלחה');
+              add(draft,'p',candidate.approval_draft);
+            }
             const source=add(row,'a',' מקור ');
             source.href=candidate.source_url; source.target='_blank'; source.rel='noopener noreferrer';
             const focus=add(row,'button','חפש עוד במקור');
@@ -466,8 +471,9 @@ const Shell = (() => {
             focus.onclick=()=> {
               const axes={private_homes:'בתים פרטיים',residential_buildings:'בנייני מגורים',referral_partners:'שותפי הפניה'};
               // Existing chat and its authorization/receipt path, no new search endpoint.
+              if (pending || send.disabled || !conversation) return;
               input.value='אתר הזדמנויות חדשות '+(axes[candidate.revenue_axis] || '')+' במקור '+new URL(candidate.source_url).hostname;
-              input.focus();
+              composer.requestSubmit();
             };
             const reject=add(row,'button','דחה');
             reject.type='button';

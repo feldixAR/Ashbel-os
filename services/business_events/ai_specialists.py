@@ -334,7 +334,10 @@ def _payload(event, context):
                                "outreach_authorized": False}
     rules = context.get("governing_spec") or {}
     research = context.get("public_opportunity_research")
+    from services.business_events.owner_decisions import phase1_approval_packet
+    phase1_packet = phase1_approval_packet(research, context) if research else None
     return {
+        **({"phase1_approval_packet": phase1_packet} if phase1_packet else {}),
         "source_ref": event.get("source_ref"),
         "source_fingerprint": context.get("snapshot_sha256"),
         "spec_revision": rules.get("revision"),
@@ -977,6 +980,12 @@ def _independent_qa(source, answers, *, timeout=6, structured=False):
                         "Use exact CRM shortlist records and recorded histories; missing history is a gap, not evidence "
                         "of lead quality or an entitlement to contact. An internal verification HOLD with a concrete "
                         "next step may be correct; reject any unsupported claim of ranked demand or profitability.")
+    if source.get("phase1_approval_packet"):
+        instruction += (" Review every exact phase1_approval_packet candidate, its source-bound invitation, lawful scope, "
+                        "recipient route, identity, tender eligibility, engineering/capacity, full-cost margin scenario, "
+                        "payment order and exact draft. Reject any missing, contradictory or unsupported commercial/legal fact "
+                        "or implied permission to send. Passing approves only the internal draft for specific owner approval. "
+                        "No contact, commitment, profit recognition or legal guarantee.")
     if source.get("crm_prospecting") is not None:
         instruction += (" Require the draft to cover each selected CRM index and its actual source exactly once. "
                         "Check each candidate history, stage, verified vs missing facts, fit, unknown economics, "
@@ -1047,6 +1056,8 @@ def _independent_qa(source, answers, *, timeout=6, structured=False):
                 raise ValueError("invalid_ceo_qa_result")
             checked = {"ceo_passed": result["ceo_passed"], "ceo_reason": result["ceo_reason"],
                        "ceo_draft_sha256": source["ceo_draft_sha256"]}
+        if result["passed"] and source.get("phase1_approval_packet"):
+            checked["phase1_packet_sha256"] = source["phase1_approval_packet"]["sha256"]
         return {"passed": result["passed"], "reason": result["reason"],
                 **checked, **trace, "status": "provider_checked"}
     except Exception as exc:
@@ -1066,7 +1077,8 @@ def _traced_qa(event, trace_id, source, accepted, *, deadline=None):
             status="running", agent_id="asif_llm_qa",
             trace_id=trace_id, started_at=dt.datetime.now(dt.timezone.utc).isoformat(),
             input_data={"event_id": event["id"], "source_ref": event["source_ref"],
-                        "source_fingerprint": source.get("source_fingerprint")},
+                        "source_fingerprint": source.get("source_fingerprint"),
+                        **({"phase1_packet_sha256": source["phase1_approval_packet"]["sha256"]} if source.get("phase1_approval_packet") else {})},
         ))
     started = time.monotonic()
     try:
@@ -1136,7 +1148,10 @@ def select_model_roles(event, context, roles):
         required = ("engineering", "procurement", "pricing", "operations", "finance", "sales")
         return list(required) if set(required).issubset(eligible) else []
     preferred = []
-    if event.get("source") == "scheduled_management":
+    if any(row.get("phase1_decision") == "QUALIFIED" for row in
+           ((context.get("public_opportunity_research") or {}).get("candidates") or [])):
+        preferred = ["sales", "finance"]
+    elif event.get("source") == "scheduled_management":
         from services.integrations.business_source import context_plan
         items = context_plan(context, limit=1)["priority_items"]
         kind = items[0].get("kind") if items else None
