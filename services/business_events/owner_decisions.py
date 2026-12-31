@@ -508,6 +508,105 @@ def phase1_collect_evidence(candidate, context, pricing):
             "verified_actual_profit": False, "binding_quote": False,
             "next_action": next_action}
 
+def phase1_material_digest(candidate, spec_revision):
+    """Material input only; daily re-read/version timestamps are not changes.
+    A fresh current source and qualified council are still required to reuse QA.
+    """
+    import hashlib
+    import json
+    keys = ("opportunity_id", "project_name", "city", "revenue_axis", "source_url", "scope_evidence",
+            "project_stage", "recorded_units", "deadline", "contact_route", "approval_draft", "owner_decision")
+    commercial = dict(candidate.get("commercial_evidence") or {})
+    for key in ("snapshot_sha256", "pricing_snapshot_sha256", "reconciled_quotes"):
+        commercial.pop(key, None)
+    packet = {**{k: candidate.get(k) for k in keys}, "commercial": commercial, "spec_revision": spec_revision}
+    return hashlib.sha256(json.dumps(packet, ensure_ascii=False, sort_keys=True,
+                                     separators=(",", ":")).encode()).hexdigest()
+
+
+def phase1_reuse_and_prioritize(research, context, event_id):
+    """Continue the same audited event/task queue across days.
+    No parallel state, permission, or calls. An earlier QA receipt may be
+    reused only if its material input is identical and current live evidence
+    and native gates pass again. Old unsupported rows are not approval.
+    """
+    import datetime as dt
+    from zoneinfo import ZoneInfo
+    from services.business_events.runtime import tenant
+    from services.storage.db import get_session
+    from services.storage.models.business_event import BusinessEventModel
+    from services.storage.models.task import TaskModel
+    spec = (context.get("governing_spec") or {}).get("revision")
+    day = context.get("as_of_date_il") or dt.datetime.now(ZoneInfo("Asia/Jerusalem")).date().isoformat()
+    candidates = [r for r in research.get("candidates", []) if r.get("phase1_decision") == "QUALIFIED"]
+    wanted = {(r["opportunity_id"], phase1_material_digest(r,spec)):r for r in candidates}
+    if not wanted:
+        return []
+    for (ident,digest), candidate in wanted.items():
+        candidate.update(phase1_pending_since=day, phase1_qa_material_sha256=digest)
+    receipts = {}
+    with get_session() as session:
+        history = (session.query(BusinessEventModel).filter(BusinessEventModel.business_id == tenant(),
+                     BusinessEventModel.id != event_id, BusinessEventModel.event_type == "source.snapshot",
+                     BusinessEventModel.status.in_(("analyzed", "review_required")))
+                     .order_by(BusinessEventModel.created_at.desc()).limit(100).all())
+        for event in history:
+            out=event.output or {}
+            prior=out.get("public_opportunity_research") or {}
+            if (not (out.get("independent_auditor") or {}).get("passed")
+                    or not (prior.get("projection_audit") or {}).get("passed")
+                    or prior.get("canonical_snapshot_sha256") != out.get("source_fingerprint")
+                    or prior.get("source_revision") != spec):
+                continue
+            for row in prior.get("candidates", []):
+                ident=row.get("opportunity_id")
+                key=(ident, phase1_material_digest(row,spec))
+                current=wanted.get(key)
+                if current is None:
+                    continue
+                seen=row.get("phase1_pending_since") or str(event.occurred_at)[:10]
+                try:
+                    seen=dt.date.fromisoformat(seen).isoformat()
+                except (TypeError, ValueError):
+                    continue
+                if seen <= day:
+                    current["phase1_pending_since"]=min(current["phase1_pending_since"],seen)
+                outcome=row.get("phase1_qa_outcome")
+                if (key in receipts or row.get("phase1_qa_material_sha256") != key[1]
+                        or outcome not in {"approved","rejected"}):
+                    continue
+                tid=row.get("phase1_qa_task_id")
+                original=row.get("phase1_qa_source_event_id")
+                digest=row.get("phase1_qa_packet_sha256")
+                if not tid or not original or not digest:
+                    continue
+                task=session.get(TaskModel,tid)
+                qa=(task.output_data or {}) if task else {}
+                if (not task or task.type!="business_event_ai_qa" or task.status!="done"
+                        or task.input_data.get("event_id")!=original or task.input_data.get("phase1_packet_sha256")!=digest
+                        or (task.input_data.get("phase1_material_digests") or {}).get(ident)!=key[1]
+                        or qa.get("phase1_packet_sha256")!=digest or qa.get("status")!="provider_checked"
+                        or qa.get("provider")!="openai" or not qa.get("provider_response_id")
+                        or qa.get("passed") is not (outcome=="approved")):
+                    continue
+                receipts[key]={"phase1_qa_task_id":tid,"phase1_qa_source_event_id":original,
+                               "phase1_qa_packet_sha256":digest,"phase1_qa_outcome":outcome,"phase1_qa_reused":True}
+    ready=[]
+    for key, candidate in wanted.items():
+        previous=receipts.get(key)
+        if not previous:
+            continue
+        candidate.update(previous)
+        if previous["phase1_qa_outcome"]=="approved":
+            candidate.update(phase1_decision="READY_FOR_APPROVAL",ready_for_approval=True,
+                             approval_required=True,phase1_missing_gates=[],outreach_authorized=False)
+            ready.append(candidate["opportunity_id"])
+        else:
+            candidate.update(phase1_decision="HOLD",ready_for_approval=False,
+                             phase1_missing_gates=["professional_qa_rejected_requires_material_change"])
+    return ready
+
+
 def phase1_approval_packet(research, context):
     """The same evidence packet accompanies the existing bounded model QA.
     Only source-current, unique-route and commercially screened cases qualify."""
@@ -518,8 +617,9 @@ def phase1_approval_packet(research, context):
         if (row.get("phase1_decision") != "QUALIFIED" or not row.get("commercial_evidence")
                 or not row.get("approval_draft") or not row.get("contact_route", {}).get("permission_verified")):
             continue
-        eligible.append({k:row.get(k) for k in ("opportunity_id", "project_name", "city", "revenue_axis", "source_url",
-            "source_sha256", "source_checked_at", "scope_evidence", "contact_route", "commercial_evidence", "approval_draft")})
+        eligible.append({**{k:row.get(k) for k in ("opportunity_id", "project_name", "city", "revenue_axis", "source_url",
+            "source_sha256", "source_checked_at", "scope_evidence", "contact_route", "commercial_evidence", "approval_draft",
+            "phase1_pending_since")}, "phase1_qa_material_sha256":phase1_material_digest(row,(context.get("governing_spec") or {}).get("revision"))})
     if not eligible:
         return None
     # One existing QA budget. Rotate channel priority by the business date,
@@ -534,7 +634,9 @@ def phase1_approval_packet(research, context):
         day = dt.datetime.now(ZoneInfo("Asia/Jerusalem")).date()
     offset = day.toordinal() % len(order)
     order = order[offset:] + order[:offset]
-    groups = {axis:[r for r in eligible if r["revenue_axis"] == axis] for axis in order}
+    groups = {axis:sorted((r for r in eligible if r["revenue_axis"] == axis),
+                          key=lambda r: (r.get("phase1_pending_since") or day.isoformat(), r["opportunity_id"]))
+              for axis in order}
     ordered = [groups[axis][i] for i in range(max(map(len,groups.values()),default=0))
                for axis in order if i < len(groups[axis])]
     packet = {"source_fingerprint":context.get("snapshot_sha256"),"spec_revision":context.get("governing_spec",{}).get("revision"),
@@ -553,10 +655,12 @@ def apply_phase1_qa(research, context, ai, event_id):
     """Promotion only on actual, persisted OpenAI QA of this exact packet.
     No additional paid invocation, transmission, or CRM lead creation."""
     packet = phase1_approval_packet(research,context)
-    if not packet or ai.get("status") != "qa_verified_advice_only":
+    if not packet:
         return []
     qa=ai.get("qa") or {}
-    if (qa.get("passed") is not True or qa.get("phase1_packet_sha256") != packet["sha256"]
+    if (type(qa.get("passed")) is not bool or qa.get("status") != "provider_checked"
+            or (qa.get("passed") and ai.get("status") != "qa_verified_advice_only")
+            or qa.get("phase1_packet_sha256") != packet["sha256"]
             or not qa.get("provider_response_id") or qa.get("provider")!="openai" or ai.get("source_fingerprint")!=context.get("snapshot_sha256")):
         return []
     from services.storage.db import get_session
@@ -566,6 +670,8 @@ def apply_phase1_qa(research, context, ai, event_id):
         if (not task or task.type!="business_event_ai_qa" or task.status!="done"
                 or task.input_data.get("event_id")!=event_id
                 or task.input_data.get("phase1_packet_sha256")!=packet["sha256"]
+                or task.input_data.get("phase1_material_digests")!={
+                    row["opportunity_id"]:row["phase1_qa_material_sha256"] for row in packet["packet"]["candidates"]}
                 or task.output_data!=qa):
             return []
     identities={r["opportunity_id"] for r in packet["packet"]["candidates"]}
@@ -575,8 +681,15 @@ def apply_phase1_qa(research, context, ai, event_id):
             if candidate.get("phase1_decision") == "QUALIFIED":
                 candidate["phase1_missing_gates"] = ["qa_batch_capacity_pending"]
             continue
-        candidate.update(phase1_decision="READY_FOR_APPROVAL",ready_for_approval=True,
-                         approval_required=True, phase1_qa_task_id=qa["task_id"],
-                         phase1_missing_gates=[], outreach_authorized=False)
-        ready.append(candidate["opportunity_id"])
+        candidate.update(phase1_qa_material_sha256=phase1_material_digest(candidate,(context.get("governing_spec") or {}).get("revision")),
+                         phase1_qa_source_event_id=event_id, phase1_qa_packet_sha256=packet["sha256"],
+                         phase1_qa_outcome="approved" if qa["passed"] else "rejected", phase1_qa_task_id=qa["task_id"],
+                         phase1_qa_reused=False)
+        if qa["passed"]:
+            candidate.update(phase1_decision="READY_FOR_APPROVAL",ready_for_approval=True,
+                             approval_required=True,phase1_missing_gates=[],outreach_authorized=False)
+            ready.append(candidate["opportunity_id"])
+        else:
+            candidate.update(phase1_decision="HOLD",ready_for_approval=False,
+                             phase1_missing_gates=["professional_qa_rejected_requires_material_change"],outreach_authorized=False)
     return ready

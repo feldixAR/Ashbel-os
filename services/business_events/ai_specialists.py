@@ -1062,7 +1062,7 @@ def _independent_qa(source, answers, *, timeout=6, structured=False):
                 raise ValueError("invalid_ceo_qa_result")
             checked = {"ceo_passed": result["ceo_passed"], "ceo_reason": result["ceo_reason"],
                        "ceo_draft_sha256": source["ceo_draft_sha256"]}
-        if result["passed"] and source.get("phase1_approval_packet"):
+        if source.get("phase1_approval_packet"):
             checked["phase1_packet_sha256"] = source["phase1_approval_packet"]["sha256"]
         return {"passed": result["passed"], "reason": result["reason"],
                 **checked, **trace, "status": "provider_checked"}
@@ -1084,7 +1084,10 @@ def _traced_qa(event, trace_id, source, accepted, *, deadline=None):
             trace_id=trace_id, started_at=dt.datetime.now(dt.timezone.utc).isoformat(),
             input_data={"event_id": event["id"], "source_ref": event["source_ref"],
                         "source_fingerprint": source.get("source_fingerprint"),
-                        **({"phase1_packet_sha256": source["phase1_approval_packet"]["sha256"]} if source.get("phase1_approval_packet") else {})},
+                        **({"phase1_packet_sha256": source["phase1_approval_packet"]["sha256"],
+                            "phase1_material_digests": {r["opportunity_id"]:r["phase1_qa_material_sha256"]
+                                for r in source["phase1_approval_packet"]["packet"]["candidates"]}}
+                           if source.get("phase1_approval_packet") else {})},
         ))
     started = time.monotonic()
     try:

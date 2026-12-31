@@ -451,3 +451,117 @@ def test_qa_budget_keeps_whole_candidates_and_fair_axes():
     assert {r["revenue_axis"] for r in packet["packet"]["candidates"]}=={"private_homes","residential_buildings","referral_partners"}
     assert all(len(r["commercial_evidence"]["source_detail"])==2100 for r in packet["packet"]["candidates"])
     assert phase1_approval_packet({"candidates":rows},source)==packet
+
+
+def test_five_workdays_pending_qa_continuation_reuse_rejection_and_material_change(monkeypatch):
+    """Exercise the durable event/task receipts under a one-QA-per-day cap."""
+    import copy
+    import hashlib
+    import json
+    from services.business_events import runtime, ai_specialists
+    from services.business_events.owner_decisions import (opportunity_identity, opportunity_decision,
+        record_opportunity_decision, phase1_material_digest, phase1_reuse_and_prioritize, phase1_approval_packet, apply_phase1_qa)
+    create_all_tables()
+    monkeypatch.setenv("ASHBEL_BUSINESS_EVENTS_ENABLED","true")
+    monkeypatch.setenv("BUSINESS_ID","phase1-five-days-test")
+    with get_session() as session:
+        session.query(BusinessEventModel).filter_by(business_id="phase1-five-days-test").delete()
+    start=dt.date(2027,1,3)
+    rows=[]
+    axes=("private_homes","residential_buildings","referral_partners")
+    for axis in axes:
+        for i in range(3):
+            candidate={"project_name":f"פרויקט {axis} {i}", "city":AREA[0],"revenue_axis":axis,
+                       "source_url":f"https://example.test/{axis}/{i}", "scope_evidence":"מקור פומבי מאומת "+("מפרט ראשוני ומסמכים "*30),
+                       "approval_draft":"בירור מפרט ותנאים בלבד", "project_stage":"שלב שלד", "phase1_decision":"QUALIFIED",
+                       "ready_for_approval":False,"internal_review_ready":True,
+                       "contact_route":{"permission_verified":True,"can_send":False},
+                       "commercial_evidence":{"kind":"preliminary_source_screen","scope_of_decision":"request_information_only",
+                           "source_details":"אסמכתת מחירון וקיבולת ספק "*65,"estimated_profit_ils":None,"verified_actual_profit":False}}
+            candidate["opportunity_id"]=opportunity_identity(candidate)
+            rows.append(candidate)
+    calls=[]; seen=set(); updated=None; rejected=None; rejected_keys=set()
+    first_event=None
+    for i in range(5):
+        day=(start+dt.timedelta(days=i)).isoformat()
+        assert (start+dt.timedelta(days=i)).weekday() not in (4,5)
+        ctx={**context(),"as_of_date_il":day,"snapshot_sha256":hashlib.sha256(day.encode()).hexdigest()}
+        if i==1:
+            assert record_opportunity_decision(first_event,rejected,"reject")["decision"]=="REJECT"
+        current=[copy.deepcopy(r) for r in rows if opportunity_decision(r["opportunity_id"])!="REJECT"]
+        for r in current:
+            r["source_checked_at"]=day+"T08:00:00+02:00"
+            r["source_sha256"]=hashlib.sha256((day+r["opportunity_id"]).encode()).hexdigest()
+            r["commercial_evidence"].update(snapshot_sha256=ctx["snapshot_sha256"],pricing_snapshot_sha256="whole-"+day)
+            if i>=3 and r["opportunity_id"]==updated:
+                r["scope_evidence"]+="; שינוי ממשי בתכולת עבודות החלונות"
+        research={"status":"screened_read_only","candidates":current,"canonical_snapshot_sha256":ctx["snapshot_sha256"],
+                  "source_revision":"fixture","projection_audit":{"passed":True}}
+        event=runtime.ingest_event({"source":"scheduled_management","source_event_id":"daily-plan:"+day,
+            "event_type":"source.snapshot","source_ref":"fixture","occurred_at":day+"T07:30:00+02:00","facts":{}})
+        eid=event["id"]
+        reused=phase1_reuse_and_prioritize(research,ctx,eid)
+        packet=phase1_approval_packet(research,ctx)
+        if packet:
+            selections=packet["packet"]["candidates"]
+            keys={(r["opportunity_id"],r["phase1_qa_material_sha256"]) for r in selections}
+            assert not keys & seen, "unchanged evidence received QA twice"
+            assert len(keys)<=4 and len(keys)<len(rows)
+            calls.append(keys); seen.update(keys)
+            class Answer(str):
+                provider="openai"
+                provider_response_id="offline-"+day
+                measured_usage={"input_tokens":1,"output_tokens":1}
+                actual_model="fixture"
+                stop_reason="completed"
+            passed=i!=2
+            monkeypatch.setattr(ai_specialists,"_invoke_model",lambda *a,**k:Answer(json.dumps({"passed":passed,"reason":"fixture"})))
+            qa=ai_specialists._traced_qa({"id":eid,"source_ref":"fixture"},eid,
+                 {"phase1_approval_packet":packet,"source_fingerprint":ctx["snapshot_sha256"]},{"sales":{"assessment":"fixture"}})
+            ai={"status":"qa_verified_advice_only" if passed else "unverified","qa":qa,"source_fingerprint":ctx["snapshot_sha256"]}
+            promoted=apply_phase1_qa(research,ctx,ai,eid)
+            if not passed:
+                assert not promoted
+                rejected_keys.update(keys)
+        else:
+            assert i==4
+        with get_session() as session:
+            stored=session.get(BusinessEventModel,eid)
+            stored.status="analyzed"
+            stored.output={"source_fingerprint":ctx["snapshot_sha256"],"independent_auditor":{"passed":True},
+                           "public_opportunity_research":research}
+        if i==0:
+            first_event=eid
+            updated=next(r["opportunity_id"] for r in current if r["phase1_decision"]=="READY_FOR_APPROVAL")
+            rejected=next(r["opportunity_id"] for r in current if r["phase1_decision"]=="QUALIFIED")
+        if i>=1:
+            assert len(reused)>0 and all(r["opportunity_id"]!=rejected for r in current)
+        if i==4:
+            assert all(r["phase1_decision"] in {"READY_FOR_APPROVAL","HOLD"} for r in current), ([len(c) for c in calls], [(r["revenue_axis"],r["phase1_decision"],r.get("phase1_qa_outcome"),r.get("phase1_missing_gates")) for r in current],len(seen))
+            assert sum(bool(r.get("phase1_qa_reused")) for r in current)==len(current)-1
+            assert len({r["opportunity_id"] for r in current if r["phase1_decision"]=="HOLD"})==len(rejected_keys)
+    assert len(calls)==5 and len(seen)==len(rows)  # one owner rejection and one material update cancel out
+    assert {r[0] for r in seen}=={r["opportunity_id"] for r in rows}-{rejected}
+    assert sum(1 for k in seen if k[0]==updated)==2
+    # No phase-1 QA packet remains on another identical readback. All prior
+    # approvals/rejections are independently bound to persisted tasks.
+    replay = copy.deepcopy(research)
+    for row in replay["candidates"]:
+        row["phase1_decision"]="QUALIFIED"
+        row["ready_for_approval"]=False
+    phase1_reuse_and_prioritize(replay,ctx,"new-read-only-event")
+    assert phase1_approval_packet(replay,ctx) is None
+    from services.storage.models.task import TaskModel
+    victim=next(r for r in replay["candidates"] if r["phase1_decision"]=="READY_FOR_APPROVAL")
+    with get_session() as session:
+        task=session.get(TaskModel,victim["phase1_qa_task_id"])
+        altered=dict(task.input_data)
+        members=dict(altered["phase1_material_digests"])
+        members[victim["opportunity_id"]]="wrong-material"
+        task.input_data={**altered,"phase1_material_digests":members}
+    invalid=copy.deepcopy(replay)
+    for row in invalid["candidates"]:
+        row["phase1_decision"]="QUALIFIED"
+        row["ready_for_approval"]=False
+    assert victim["opportunity_id"] not in phase1_reuse_and_prioritize(invalid,ctx,"invalid-receipt-event")
+    assert any(r["opportunity_id"]==victim["opportunity_id"] and r["phase1_decision"]=="QUALIFIED" for r in invalid["candidates"])

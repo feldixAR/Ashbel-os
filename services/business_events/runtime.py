@@ -662,6 +662,10 @@ def process_event(event_id, context=None, clock=None):
         # permission/cost QA or mutate the source of truth. Each completed
         # provider invocation (including separate QA) has a durable task trace.
         ai_specialists = {'status': 'blocked_native_qa', 'specialists': {}}
+        reused_ready = []
+        if public_research and public_research.get("status") == "screened_read_only":
+            from services.business_events.owner_decisions import phase1_reuse_and_prioritize
+            reused_ready = phase1_reuse_and_prioritize(public_research, context, event_id)
         if auditor.get('passed'):
             try:
                 from services.business_events.ai_specialists import run_for_owner_review
@@ -682,7 +686,7 @@ def process_event(event_id, context=None, clock=None):
                                   'specialists': {}, 'external_execution': False}
         if public_research and public_research.get("status") == "screened_read_only":
             from services.business_events.owner_decisions import apply_phase1_qa
-            ready = apply_phase1_qa(public_research, context, ai_specialists, event_id)
+            ready = reused_ready + apply_phase1_qa(public_research, context, ai_specialists, event_id)
             public_research["candidates"].sort(key=lambda r: (
                 r.get("phase1_decision") != "READY_FOR_APPROVAL", r.get("phase1_decision") != "QUALIFIED",
                 -(r.get("commercial_evidence") or {}).get("scenario_margin_ils_ex_vat", 0),

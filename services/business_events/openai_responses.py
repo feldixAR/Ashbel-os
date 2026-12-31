@@ -685,9 +685,11 @@ def screen_live_opportunities(context, areas, *, timeout=45, axis="all", source_
         for candidate in result.get("candidates", []):
             ident = opportunity_identity(candidate)
             candidate["opportunity_id"] = ident
-            if opportunity_decision(ident) == "REJECT":
+            owner_decision = opportunity_decision(ident)
+            if owner_decision == "REJECT":
                 suppressed.append(ident)
             else:
+                candidate["owner_decision"] = owner_decision
                 retained.append(candidate)
         result["candidates"] = retained
         result["owner_rejected_count"] = len(suppressed)
