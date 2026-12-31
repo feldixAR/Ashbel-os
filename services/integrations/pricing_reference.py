@@ -682,11 +682,22 @@ def phase1_reference_evidence(*, tables=None):
     by_id = {qid: _quote_control(qid, quotes, controls)
              for qid in {r[1] for _, r in quotes if r[1]}}
     historical = []
+    portfolio = {}
     from itertools import combinations
     groups = {}
     for n, r in quotes:
         if r[15] == "1" and by_id.get(r[1], {}).get("arithmetic") == "source_total_reconciled":
             groups.setdefault((r[2], r[4], tuple(r[i] for i in _COMPARISON_FIELDS)), []).append((n, r))
+            # Recorded conventional opening examples establish product history
+            # even before a new prospect supplies dimensions/series. No net
+            # price-gaps or candidate estimates can be inferred from these.
+            if r[9] and re.search(r"הזזה|קיפ|ציר|קבוע|חלונ|ויטרינ|דלת", r[10]):
+                kind = _comparison_price_basis([(n, r)])
+                if kind == "bundle_or_scope_unverified" and r[16] not in {"הצעת ספק כוללת", "הצעת קבלן כוללת"}:
+                    continue
+                portfolio.setdefault((kind, r[16]), {"price_type": r[16], "product_basis": "historical_conventional_opening",
+                    "series": r[9], "opening": r[10], "ref": f"מחירי מקור!A{n}:T{n}",
+                    "control_ref": by_id[r[1]]["control_ref"], "candidate_price": None})
     for (project, part, fields), rows in groups.items():
         if not project or not part or not all(fields):
             continue
@@ -710,4 +721,4 @@ def phase1_reference_evidence(*, tables=None):
             "snapshot_sha256": hashlib.sha256(json.dumps(tables, ensure_ascii=False, sort_keys=True,
                                                         separators=(",", ":")).encode()).hexdigest(),
             "reconciled_quotes": sum(v["arithmetic"] == "source_total_reconciled" for v in by_id.values()),
-            "historical_references": historical, "net_profit_verified": False}
+            "historical_references": historical, "portfolio_references": list(portfolio.values()), "net_profit_verified": False}

@@ -164,8 +164,8 @@ def test_phase1_two_actual_native_rounds():
          "phase1_decision":"HOLD","ready_for_approval":False,"internal_review_ready":True,"next_action":"בדיקת התאמה"}
     report=coordinate_phase1([row], lambda role,packet:_run_role(role,event,ctx,event["id"],packet))
     assert report["status"]=="native_hold_review_audited"
-    assert len(report["round_one"])==7 and len(report["round_two"])==2
-    assert len({r["task_id"] for r in [*report["round_one"].values(),*report["round_two"].values()]})==9
+    assert len(report["round_one"])==7 and len(report["round_two"])==5
+    assert len({r["task_id"] for r in [*report["round_one"].values(),*report["round_two"].values()]})==12
     assert not report["independent_professional_qa"] and not report["outreach_authorized"]
 
 
@@ -342,9 +342,10 @@ def test_scheduled_discovery_collects_existing_source_evidence_without_candidate
     # Exact, separate public pages. No manually assessed prospect or CRM write.
     suffix = "חסר" if missing_prices else "תקין"
     names = ["פרויקט בית " + suffix, "פרויקט בניין " + suffix, "משרד פיקוח " + suffix]
-    texts = ["בית פרטי בשלב שלד דרושים חלונות אלומיניום סדרה 7000. מוזמנים לפנות בנושא האלומיניום",
-             "מגורים 22 דירות בשלב שלד דרושים חלונות אלומיניום סדרה 7000. מוזמנים לפנות בנושא האלומיניום",
-             "ניהול פרויקטים פיקוח בנייה. מעוניינים בשיתוף פעולה עם ספקי אלומיניום; מוזמנים לפנות לשיתוף פעולה. ללא תשלום מראש"]
+    deadline = day + dt.timedelta(days=14)
+    texts = ["בית פרטי בשלב שלד דרושים חלונות אלומיניום. מוזמנים לפנות בנושא האלומיניום",
+             f"מגורים 22 דירות בשלב שלד. מכרז פתוח: בקשת הצעות מחיר לחלונות אלומיניום; הגשת הצעות עד {deadline}. מוזמנים לפנות בנושא האלומיניום לקבלת מסמכי מכרז. תנאי סף במסמכים",
+             "ניהול פרויקטים פיקוח בנייה. מעוניינים בשיתוף פעולה עם ספקי אלומיניום; מוזמנים לפנות לשיתוף פעולה"]
     pages = {f"https://{d}/": {"headings": [n], "text": f"{n} {AREA[0]} {t}. פורסם {day} פנייה עסקית", "links": []}
              for d,n,t in zip(domains,names,texts)}
     # Different receipt key in each parameter; no stale candidate reused.
@@ -410,6 +411,43 @@ def test_scheduled_discovery_collects_existing_source_evidence_without_candidate
             assert "comparable_historical_price_reference" in row["commercial_evidence"]["open_questions"]["finance"]
         else:
             assert row["phase1_decision"]=="READY_FOR_APPROVAL", (row["commercial_evidence"],output["ai_specialists"],research["phase1_council"]["decisions"])
+            if axis=="residential_buildings":
+                assert row["commercial_evidence"]["tender_eligibility_verified"] is False
+                assert "תנאי סף" in row["approval_draft"] and "לא הגשת הצעה" in row["approval_draft"]
+            if axis=="referral_partners":
+                assert "תנאי שיתוף הפעולה" in row["approval_draft"]
+            if axis!="referral_partners":
+                assert row["commercial_evidence"]["portfolio_references"] and not row["commercial_evidence"]["historical_references"]
+    assert set(research["phase1_council"]["round_two"])=={"sales","finance","operations","strategy","auditor"}
+    assert all(f["responded_to"] for r in ("sales","finance","operations") for f in research["phase1_council"]["round_two"][r]["phase1_findings"])
     assert not research["sent_outreach"] and not research["crm_written"] and output["external_execution"] is False
     assert len(output["ceo_decision"]["public_opportunity_tasks"])==3
     assert runtime.process_event(event["id"],context=ctx,clock=clock)["status"]=="not_claimed"
+
+
+@pytest.mark.parametrize("axis,scope,rfq,gap", [
+    ("residential_buildings","חלונות אלומיניום, הגשת הצעות בלבד",True,"tender_inquiry_restricted"),
+    ("referral_partners","משרד אדריכלים שיתוף פעולה, חובה לשלם דמי הצטרפות",False,"referral_upfront_commitment"),
+])
+def test_phase1_inquiry_does_not_bypass_explicit_tender_or_partner_restrictions(axis,scope,rfq,gap):
+    from services.business_events.owner_decisions import phase1_collect_evidence
+    candidate={"revenue_axis":axis,"scope_evidence":scope,"verified_public_rfq":rfq,
+               "contact_route":{"permission_verified":True},"internal_review_ready":True,"source_url":URL}
+    evidence=phase1_collect_evidence(candidate,{**context(),"capacity_state":"unknown"},None)
+    assert gap in evidence["open_questions"]["sales"]
+    assert evidence["open_questions"]["procurement"]
+    assert evidence["estimated_profit_ils"] is None and evidence["binding_quote"] is False
+
+
+def test_qa_budget_keeps_whole_candidates_and_fair_axes():
+    from services.business_events.owner_decisions import phase1_approval_packet
+    rows = [{"opportunity_id":f"{axis}-{i}","revenue_axis":axis,"phase1_decision":"QUALIFIED",
+             "commercial_evidence":{"source_detail":"x"*2100},"approval_draft":"fixture",
+             "contact_route":{"permission_verified":True}}
+            for axis in ("private_homes","residential_buildings","referral_partners") for i in range(4)]
+    source={**context(),"as_of_date_il":"2026-12-31"}
+    packet=phase1_approval_packet({"candidates":rows},source)
+    assert packet and len(packet["packet"]["candidates"])<len(rows)
+    assert {r["revenue_axis"] for r in packet["packet"]["candidates"]}=={"private_homes","residential_buildings","referral_partners"}
+    assert all(len(r["commercial_evidence"]["source_detail"])==2100 for r in packet["packet"]["candidates"])
+    assert phase1_approval_packet({"candidates":rows},source)==packet

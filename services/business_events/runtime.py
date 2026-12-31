@@ -578,10 +578,12 @@ def process_event(event_id, context=None, clock=None):
                                 row["commercial_evidence"] = evidence
                         council = coordinate_phase1(rows, lambda role, packet: _run_role(role, event, context, trace_id, packet))
                         public_research["phase1_council"] = council
-                        qualified = {d["opportunity_id"] for d in council["decisions"] if d["decision"] == "QUALIFIED"}
+                        qualified = {d["opportunity_id"]:d for d in council["decisions"] if d["decision"] == "QUALIFIED"}
                         for row in rows:
                             if row["opportunity_id"] in qualified:
+                                selected = qualified[row["opportunity_id"]]
                                 row["phase1_decision"] = "QUALIFIED"
+                                row["approval_draft"] = selected["approval_draft"]
                                 row["phase1_missing_gates"] = ["independent_professional_and_legal_qa"]
                         decision["phase1_council"] = {"status": council["status"], "decisions": council["decisions"]}
                         for row in rows:

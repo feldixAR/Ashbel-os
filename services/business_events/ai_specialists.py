@@ -984,8 +984,11 @@ def _independent_qa(source, answers, *, timeout=6, structured=False):
         instruction += (" Review every exact phase1_approval_packet candidate, its source-bound invitation, lawful scope, "
                         "recipient route, identity, tender eligibility, engineering/capacity, recorded commercial evidence, "
                         "payment order and exact draft. For a preliminary_source_screen, judge only whether an initial "
-                        "specification/terms inquiry is economically justified; historical comparable price spread is not "
-                        "net margin and actual quote, cost and profit remain unknown. Never approve a bid or commitment. "
+                        "specification/terms inquiry is economically justified. Historical price spread is not net margin; "
+                        "portfolio references are evidence of general product experience only, not comparables to this candidate. "
+                        "Deferred specification, tender eligibility, referral terms, cost and cashflow must be disclosed and "
+                        "resolved before commitment, not necessarily before an explicitly invited information inquiry. "
+                        "Never approve a bid or commitment, or infer a partner agreement. "
                         "Reject any missing, contradictory or unsupported material screen or commercial/legal fact "
                         "or implied permission to send. Passing approves only the internal draft for specific owner approval. "
                         "No contact, commitment, profit recognition or legal guarantee.")

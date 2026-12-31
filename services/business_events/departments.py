@@ -503,17 +503,82 @@ def phase1_finding(role, result, context, previous):
     rows = previous.get("phase1_candidates") or []
     round_number = previous["phase1_round"]
     if round_number == 2:
+        from services.business_events.department_coordination import phase1_roles
         first = previous.get("phase1_first_round") or {}
-        if role == "auditor":
-            required = {"marketing", "sales", "engineering", "procurement", "operations", "finance", "strategy"}
-            expected = {r["opportunity_id"] for r in rows}
-            passed = (required == set(first) and all(
+        responses = previous.get("phase1_responses") or {}
+        def finding(packet, ident):
+            return next((v for v in packet.get("phase1_findings", []) if v.get("opportunity_id") == ident), {})
+        expected = {r["opportunity_id"] for r in rows}
+        def receipts_valid(packets, roles):
+            return set(packets) == set(roles) and all(
                 f.get("task_id") and f.get("evidence", {}).get("context_fingerprint") == context.get("snapshot_sha256")
                 and {v.get("opportunity_id") for v in f.get("phase1_findings", [])} == expected
-                for f in first.values()) and all(
-                r.get("ready_for_approval") is False and r.get("phase1_decision") in {"HOLD", "QUALIFIED"} for r in rows))
+                for f in packets.values())
+        if previous.get("phase1_response_role") == role:
+            peers = {"sales": ("marketing", "engineering", "finance"),
+                     "finance": ("procurement", "operations"),
+                     "operations": ("engineering", "procurement")}[role]
+            findings = []
+            for row in rows:
+                ident = row["opportunity_id"]
+                own = finding(first.get(role, {}), ident)
+                relevant = [p for p in peers if p in first]
+                peer_gaps = {p: finding(first[p], ident).get("open_questions", ["missing_peer_finding"]) for p in relevant}
+                own_gaps = list(own.get("open_questions", ["missing_role_finding"]))
+                commercial = row.get("commercial_evidence") or {}
+                deferred = commercial.get("deferred_before_commitment", [])
+                body = None
+                if role == "sales":
+                    # Receiving engineering/finance/marketing input changes
+                    # the request itself, not the permissions of the sender.
+                    if not own_gaps and not any(peer_gaps.values()) and row.get("contact_route", {}).get("permission_verified") and row.get("project_name") and row.get("city"):
+                        from skills.outreach_intelligence import draft_project_interest, draft_referral_interest
+                        if row["revenue_axis"] == "referral_partners":
+                            body = draft_referral_interest(row["project_name"], row["city"],
+                                clarification="נשמח להבין את סוגי הפרויקטים, דרך ההפניה ותנאי שיתוף הפעולה, ללא התחייבות.").body
+                        elif row.get("verified_public_rfq"):
+                            body = draft_project_interest(row["project_name"], row["city"],
+                                clarification="נשמח לקבל מסמכי מכרז, תנאי סף, מפרט ומועד הגשה; זו בקשת מידע בלבד, לא הגשת הצעה.").body
+                        else:
+                            clarification = "נשמח לקבל מפרט פתחים, תכולה, לוח זמנים ותנאי התקשרות."
+                            if row["revenue_axis"] == "residential_buildings":
+                                clarification += " וכן מספר דירות ושלבי ביצוע."
+                            body = draft_project_interest(row["project_name"], row["city"], clarification=clarification).body
+                    assessment = "טיוטת בירור מותאמת בלבד; אין הגשת מכרז, התחייבות, הסכמה או פנייה." if body else "השהה טיוטה כשחסר שער מסחרי, זהות או הרשאה."
+                elif role == "finance":
+                    assessment = ("פרטי רכש והתקנה חסרים; אין בסיס להתחייבות" if any(peer_gaps.values()) else
+                                  "ניתן לברר תנאים ומפרט בלבד; אסמכתאות עבר אינן רווח או תזרים צפוי.")
+                else:
+                    assessment = ("נדרשת השלמת מידע מספק/הנדסה לפני קידום" if any(peer_gaps.values()) else
+                                  "כושר הביצוע הכללי מאפשר בירור, לא שריון קיבולת לפני מפרט ותזמון.")
+                findings.append({"opportunity_id": ident, "source_sha256": row["source_sha256"],
+                                 "open_questions": own_gaps, "peer_questions": peer_gaps,
+                                 "responded_to": {p: first[p]["task_id"] for p in relevant},
+                                 "assessment": assessment, "draft": body,
+                                 "deferred_before_commitment": deferred, "commitment_authorized": False})
+            result.update(status="action", summary="תגובה לממצאי המחלקות ובחירת צעד מוגבל לראיות.",
+                          phase1_round=2, phase1_findings=findings)
+            return result
+        if role == "auditor":
+            strategy = previous.get("phase1_strategy") or {}
+            passed = (receipts_valid(first, phase1_roles(rows)) and receipts_valid(responses, ("sales", "finance", "operations"))
+                      and receipts_valid({"strategy": strategy}, ("strategy",)))
+            for row in rows:
+                ident = row["opportunity_id"]
+                verdict = finding(strategy, ident)
+                sales = finding(responses.get("sales", {}), ident)
+                if (row.get("ready_for_approval") is not False or row.get("phase1_decision") not in {"HOLD", "QUALIFIED"}
+                    or verdict.get("outreach_authorized") is not False
+                    or any(v.get("commitment_authorized") is not False or not v.get("responded_to") or
+                           any(first.get(p, {}).get("task_id") != tid for p,tid in v.get("responded_to", {}).items())
+                           for v in (finding(r, ident) for r in responses.values()))
+                    or (verdict.get("decision") == "QUALIFIED" and
+                        (not sales.get("draft") or verdict.get("approval_draft") != sales.get("draft")
+                         or not row.get("contact_route", {}).get("permission_verified")
+                         or any(verdict.get("department_questions", {}).values())))):
+                    passed = False
             result.update(status="action" if passed else "missing_data", passed=passed,
-                          summary="נבדקו אסמכתאות וסייגי המחלקות; אין אישור פנייה." if passed else "תיאום ההזדמנויות לא אומת.",
+                          summary="נבדקו ראיות, תגובות מומחים, מגבלות משפטיות וטיוטת בירור; אין אישור פנייה." if passed else "תיאום ההזדמנויות לא אומת.",
                           phase1_round=2)
             return result
         if role != "strategy":
@@ -521,19 +586,30 @@ def phase1_finding(role, result, context, previous):
         findings = []
         for row in rows:
             ident = row["opportunity_id"]
-            concerns = {r: next((v["open_questions"] for v in f.get("phase1_findings", [])
-                                 if v.get("opportunity_id") == ident), ["missing_role_finding"])
-                        for r, f in first.items()}
-            # Prefer an internal clarification when there is evidence worth
-            # pursuing; otherwise follow the direct source, without an outreach task.
-            next_action = (row["next_action"] if row.get("internal_review_ready")
-                           else "לאמת זהות, צורך נוכחי והרשאה במקור מורשה; אין טיוטה לשליחה.")
-            qualified = bool(row.get("commercial_evidence") and all(not gaps for gaps in concerns.values()))
+            concerns = {r: finding(f, ident).get("open_questions", ["missing_role_finding"]) for r,f in first.items()}
+            for r, f in responses.items():
+                concerns[r] = list(dict.fromkeys(concerns.get(r, []) + finding(f, ident).get("open_questions", ["missing_response"])))
+            commercial = row.get("commercial_evidence") or {}
+            sales = finding(responses.get("sales", {}), ident)
+            qualified = bool(commercial and all(not gaps for gaps in concerns.values()) and sales.get("draft"))
+            if qualified:
+                alternatives = ["בירור תנאי שיתוף ללא התחייבות" if row["revenue_axis"] == "referral_partners"
+                                else "בקשת מסמכי מכרז ותנאי סף בלבד" if row.get("verified_public_rfq")
+                                else "בירור מפרט, תכולה, לוח זמנים ותנאים",
+                                "המתנה לקבלת מפרט/תנאים ממקור ישיר"]
+                next_action = alternatives[0] + " — טיוטה לאישור בלבד."
+                reason = "העדפת בירור מוגבל על פני השהיה: צורך ונתיב מאומתים, בסיס מקצועי/מסחרי ראשוני; לא אישור התקשרות."
+            else:
+                alternatives = ["בירור פנימי ממוקד של חסרי המקור", "המתנה לשינוי מאומת במקור"]
+                next_action = commercial.get("next_action") or row["next_action"] if row.get("internal_review_ready") else "לאמת זהות, צורך והרשאה במקור."
+                reason = "אי אפשר לקדם טיוטה לאישור לפני השלמת שערי הראיות החוסמים."
             findings.append({"opportunity_id": ident, "decision": "QUALIFIED" if qualified else "HOLD",
-                             "alternatives": ["בירור פנימי ממוקד", "המתנה לשינוי מאומת במקור"],
-                             "chosen_action": next_action, "department_questions": concerns,
+                             "alternatives": alternatives, "chosen_action": next_action, "reason": reason,
+                             "department_questions": concerns, "approval_draft": sales.get("draft") if qualified else None,
+                             "deferred_before_commitment": commercial.get("deferred_before_commitment", []),
+                             "tender_eligibility_verified": commercial.get("tender_eligibility_verified"),
                              "ready_for_approval": False, "outreach_authorized": False})
-        result.update(status="action", summary="הכרעה עסקית פנימית לאחר ממצאי המחלקות, ללא אישור פנייה.",
+        result.update(status="action", summary="הכרעה עסקית פנימית לאחר ממצאי המחלקות ותגובות, ללא אישור פנייה.",
                       phase1_round=2, phase1_findings=findings)
         return result
     findings = []

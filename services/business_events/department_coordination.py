@@ -160,20 +160,31 @@ def coordinate_native(roles, event, context, invoke, *, max_workers=1, resumed=N
 
 
 
+def phase1_roles(candidates):
+    roles = ["marketing", "sales", "procurement", "operations", "finance", "strategy"]
+    if any(r.get("revenue_axis") != "referral_partners" for r in candidates):
+        roles.insert(2, "engineering")
+    return tuple(roles)
+
+
 def coordinate_phase1(candidates, invoke):
-    """Two bounded rounds through the same native dispatcher. One batched
-    call per relevant role, no per-row model call and no new scheduler."""
-    roles = ("marketing", "sales", "engineering", "procurement", "operations", "finance", "strategy")
+    """Existing native dispatcher; two rounds, bounded peer response and QA."""
+    roles = phase1_roles(candidates)
     first = {role: invoke(role, {"phase1_round": 1, "phase1_candidates": candidates}) for role in roles}
     packet = {"phase1_round": 2, "phase1_candidates": candidates, "phase1_first_round": first}
+    # Respond only where another department's evidence changes the choice:
+    # sales/legal drafting, finance, delivery. No model invocation per role.
+    responses = {role: invoke(role, {**packet, "phase1_response_role": role})
+                 for role in ("sales", "finance", "operations")}
+    packet["phase1_responses"] = responses
     decision = invoke("strategy", packet)
-    audit = invoke("auditor", packet)
+    audit = invoke("auditor", {**packet, "phase1_strategy": decision})
     expected = {row["opportunity_id"] for row in candidates}
     decisions = decision.get("phase1_findings", [])
     passed = (audit.get("passed") is True and audit.get("task_id") and decision.get("task_id")
               and {r.get("opportunity_id") for r in decisions} == expected
               and all(r.get("decision") in {"HOLD", "QUALIFIED"} and r.get("outreach_authorized") is False for r in decisions))
     return {"status": ("native_phase1_review_audited" if any(d["decision"] == "QUALIFIED" for d in decisions) else "native_hold_review_audited") if passed else "blocked",
-            "round_one": first, "round_two": {"strategy": decision, "auditor": audit},
-            "decisions": decisions if passed else [], "independent_professional_qa": False,
-            "outreach_authorized": False}
+            "round_one": first, "round_two": {**responses, "strategy": decision, "auditor": audit},
+            "decisions": decisions if passed else [], "termination": "evidence_and_peer_responses_complete_no_additional_material_evidence",
+            "independent_professional_qa": False, "outreach_authorized": False}

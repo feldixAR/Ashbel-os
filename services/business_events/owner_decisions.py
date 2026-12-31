@@ -389,6 +389,7 @@ def phase1_collect_evidence(candidate, context, pricing):
     axis = candidate["revenue_axis"]
     scope = candidate.get("scope_evidence") or ""
     questions = {}
+    deferred = []
     def gap(role, code):
         questions.setdefault(role, []).append(code)
     # A source-invited inquiry is not a tender bid or consent for transmission.
@@ -399,9 +400,17 @@ def phase1_collect_evidence(candidate, context, pricing):
     if axis == "referral_partners":
         scope_ok = bool(re.search(r"אדריכ|פיקוח בנייה|ניהול פרויקטים|קבלנ", scope))
     if not scope_ok:
-        gap("engineering", "documented_product_or_partner_scope")
-    if candidate.get("verified_public_rfq") and not re.search(r"ללא תנאי סף|אין תנאי סף", scope):
-        gap("sales", "tender_document_and_eligibility")
+        gap("sales" if axis == "referral_partners" else "engineering", "documented_product_or_partner_scope")
+    tender = bool(candidate.get("verified_public_rfq"))
+    if tender:
+        if (re.search(r"אין לפנות|אין לקבל מסמכים|הגשת הצעות בלבד|ללא אפשרות בירור", scope)
+                or not re.search(r"מוזמנים לפנות|לבירורים|לקבלת מסמכים|לקבלת מסמכי|בקשת מסמכים", scope)):
+            gap("sales", "tender_inquiry_restricted")
+        else:
+            # A document inquiry is not a bid. Do not assert eligibility.
+            deferred.append("tender_documents_and_eligibility_before_bid")
+    if axis != "referral_partners":
+        deferred += ["exact_specification_full_cost_and_cashflow_before_commitment"]
     # Capacity must be the relevant *existing*, version-bound qualified
     # supplier record, not a generic global boolean or a new customer note.
     records = []
@@ -426,9 +435,13 @@ def phase1_collect_evidence(candidate, context, pricing):
             units = candidate.get("recorded_units")
             limits = re.findall(r"(?:עד|קיבולת)\s*(\d{1,4})\s*דירות", note)
             ranges = re.findall(r"(\d{1,4})\s*[-–־]\s*(\d{1,4})\s*דירות", note)
-            if not units or not (any(units <= int(v) for v in limits)
+            if not limits and not ranges:
+                continue
+            if units is not None and not (any(units <= int(v) for v in limits)
                                 or any(int(a) <= units <= int(b) for a,b in ranges)):
                 continue
+            if units is None:
+                deferred.append("building_unit_count_and_capacity_before_bid")
         records.append({"ref": evidence["range"], "note_sha256": evidence["note_sha256"],
                         "source_reference": _public_text(evidence["source_reference"], 180),
                         "scope_and_terms": _public_text(note, 600)})
@@ -445,11 +458,19 @@ def phase1_collect_evidence(candidate, context, pricing):
                 or ref["customer_reference_agorot"] <= ref["supplier_reference_agorot"]):
             continue
         refs.append(ref)
+    portfolio = pricing.get("portfolio_references") or []
+    customer = [r for r in portfolio if r.get("price_type") == "הצעת מתחרה ללקוח"]
+    supply = [r for r in portfolio if r.get("price_type") in {"הצעת ספק כוללת", "הצעת קבלן כוללת", "אור זיו — ייצור בלבד לפי הבעלים"}]
+    baseline = bool(customer and supply and scope_ok)
     if axis == "referral_partners":
-        if not re.search(r"(?:ללא דמי|ללא תשלום|ללא עמלה)\s*(?:הצטרפות|מראש|קבועים)|(?:תגמול|עמלה)\s*(?:רק|אך ורק)\s*(?:לאחר|עם)\s*(?:סגירה|גבייה)", scope):
-            gap("sales", "documented_referral_terms")
-    elif not refs:
+        if re.search(r"(?:חובה|נדרש|יש לשלם).{0,30}(?:דמי הצטרפות|תשלום מראש|עמלה מראש)", scope):
+            gap("sales", "referral_upfront_commitment")
+        else:
+            deferred.append("referral_terms_before_any_agreement")
+    elif not refs and not baseline:
         gap("finance", "comparable_historical_price_reference")
+    elif not refs:
+        deferred.append("historical_product_portfolio_only_no_candidate_price")
     # No initial capital/commitment: verify a source-recorded payment policy.
     feasible = [r for r in records if re.search(r"מקדמה.{0,35}לפני.{0,15}(?:רכש|ייצור)", r["scope_and_terms"])
                 and re.search(r"יתרה.{0,25}(?:מסירה|התקנה)", r["scope_and_terms"])]
@@ -458,15 +479,15 @@ def phase1_collect_evidence(candidate, context, pricing):
     # All-in cost remains a gap unless current proof exists. For an initial
     # inquiry only, a compatible historical spread and verified capacity/terms
     # justify gathering the exact specification, not pre-approving the job.
-    if axis != "referral_partners" and not refs:
+    if axis != "referral_partners" and not refs and not baseline:
         gap("strategy", "evidence_for_economic_screening")
     actions = {
         "current_public_invitation": "לאמת הזמנה עדכנית וערוץ עסקי במקור",
         "documented_product_or_partner_scope": "לאתר תכולת מוצר/פעילות מקצועית במקור",
-        "tender_document_and_eligibility": "לקרוא מסמכי תנאי סף והגשה פומביים",
+        "tender_inquiry_restricted": "לאתר מסלול חוקי לבירור מסמכי מכרז ללא הגשה",
         "verified_relevant_supplier_capacity": "לאתר בתור העבודה כשירות ספק המתאימה לציר",
         "installation_scope_and_capacity": "לאמת קיבולת ותכולת התקנה ברשומת הספק הקיימת",
-        "documented_referral_terms": "לאתר תנאי שיתוף פעולה ותגמול במקור הציבורי",
+        "referral_upfront_commitment": "לאמת תנאי הצטרפות ללא התחייבות/תשלום מראש",
         "comparable_historical_price_reference": "להשוות מפרט ותכולה מול מחירוני המקור המאומתים",
         "verified_payment_policy_and_cashflow_constraints": "לאמת תנאי רכש ותזרים בתור העבודה",
         "evidence_for_economic_screening": "להשלים ראיות כדאיות, ללא הנחת רווח",
@@ -478,7 +499,11 @@ def phase1_collect_evidence(candidate, context, pricing):
             "source_url": candidate.get("source_url"), "pricing_source": pricing.get("source"),
             "pricing_snapshot_sha256": pricing.get("snapshot_sha256"), "pricing_status": pricing["status"],
             "reconciled_quotes": pricing.get("reconciled_quotes", 0),
-            "historical_references": refs[:2], "supplier_evidence": feasible[:2] or records[:2],
+            "historical_references": refs[:2],
+            "portfolio_references": (customer[:1] + supply[:1]) if axis != "referral_partners" else [],
+            "scope_of_decision": "request_information_only", "tender_eligibility_verified": False if tender else None,
+            "deferred_before_commitment": list(dict.fromkeys(deferred)),
+            "supplier_evidence": feasible[:2] or records[:2],
             "open_questions": questions, "estimated_profit_ils": None,
             "verified_actual_profit": False, "binding_quote": False,
             "next_action": next_action}
@@ -497,12 +522,30 @@ def phase1_approval_packet(research, context):
             "source_sha256", "source_checked_at", "scope_evidence", "contact_route", "commercial_evidence", "approval_draft")})
     if not eligible:
         return None
-    # Do not squeeze or omit required proof to fit the existing QA budget.
+    # One existing QA budget. Rotate channel priority by the business date,
+    # include only whole evidence packets, and defer excess rather than
+    # letting one large batch starve every channel or omit legal proof.
+    import datetime as dt
+    from zoneinfo import ZoneInfo
+    order = ["private_homes", "residential_buildings", "referral_partners"]
+    try:
+        day = dt.date.fromisoformat(context.get("as_of_date_il") or "")
+    except ValueError:
+        day = dt.datetime.now(ZoneInfo("Asia/Jerusalem")).date()
+    offset = day.toordinal() % len(order)
+    order = order[offset:] + order[:offset]
+    groups = {axis:[r for r in eligible if r["revenue_axis"] == axis] for axis in order}
+    ordered = [groups[axis][i] for i in range(max(map(len,groups.values()),default=0))
+               for axis in order if i < len(groups[axis])]
     packet = {"source_fingerprint":context.get("snapshot_sha256"),"spec_revision":context.get("governing_spec",{}).get("revision"),
-              "candidates":eligible}
-    packed=json.dumps(packet, ensure_ascii=False, sort_keys=True, separators=(",",":"))
-    if len(packed)>9000:
+              "candidates":[]}
+    for candidate in ordered:
+        trial = {**packet, "candidates": [*packet["candidates"], candidate]}
+        if len(json.dumps(trial, ensure_ascii=False, sort_keys=True, separators=(",",":"))) <= 9000:
+            packet = trial
+    if not packet["candidates"]:
         return None
+    packed=json.dumps(packet, ensure_ascii=False, sort_keys=True, separators=(",",":"))
     return {"packet":packet,"sha256":hashlib.sha256(packed.encode()).hexdigest()}
 
 
@@ -529,6 +572,8 @@ def apply_phase1_qa(research, context, ai, event_id):
     ready=[]
     for candidate in research["candidates"]:
         if candidate.get("opportunity_id") not in identities:
+            if candidate.get("phase1_decision") == "QUALIFIED":
+                candidate["phase1_missing_gates"] = ["qa_batch_capacity_pending"]
             continue
         candidate.update(phase1_decision="READY_FOR_APPROVAL",ready_for_approval=True,
                          approval_required=True, phase1_qa_task_id=qa["task_id"],

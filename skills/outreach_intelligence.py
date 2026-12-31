@@ -234,26 +234,26 @@ def recommend_public_contact_route(signal, *, consulted_urls=None):
             "permission_verified": False, "can_send": False}
 
 
-def draft_project_interest(project_name: str, city: str) -> MessageDraft:
+def draft_project_interest(project_name: str, city: str, *, clarification: str = "") -> MessageDraft:
     """Plain approval-only inquiry: never infer a tender, recipient or commitment."""
     return MessageDraft(
         subject=f"בירור עבודות אלומיניום — {project_name}",
         body=(f"שלום,\nאשבל אלומיניום מתעניינת בפרויקט {project_name} ב{city}. "
               "נשמח לברר האם עבודות האלומיניום בפרויקט עדיין פתוחות לספקים, "
-              "ולמי נכון לפנות לקבלת פרטים. תודה, אשבל אלומיניום."),
+              "ולמי נכון לפנות לקבלת פרטים. " + (clarification + " " if clarification else "") + "תודה, אשבל אלומיניום."),
         language="he", channel="manual", action_type="project_interest",
         tone="professional", requires_approval=True,
         notes=["טיוטה בלבד. יש לאמת ערוץ פנייה, זהות והרשאה לפני שליחה."],
     )
 
 
-def draft_referral_interest(company_name: str, city: str) -> MessageDraft:
+def draft_referral_interest(company_name: str, city: str, *, clarification: str = "") -> MessageDraft:
     """Partner inquiry only; never claim a need or existing relationship."""
     return MessageDraft(
         subject=f"היכרות מקצועית — {company_name}",
         body=(f"שלום,\nאשבל מערכות אלומיניום מבצעת עבודות לבתים פרטיים ולבנייני מגורים. "
-              f"נשמח לבדוק אפשרות לשיתוף פעולה בפרויקטים באזור {city} ולברר למי נכון לפנות. "
-              "תודה, אשבל מערכות אלומיניום."),
+              f"נשמח לבדוק אפשרות לשיתוף פעולה בפרויקטים באזור {city} ולברר למי נכון לפנות. " +
+              (clarification + " " if clarification else "") + "תודה, אשבל מערכות אלומיניום."),
         language="he", channel="manual", action_type="referral_interest",
         tone="professional", requires_approval=True,
         notes=["טיוטה בלבד. יש לאמת ערוץ פנייה עסקי והרשאה לפני שליחה."],
