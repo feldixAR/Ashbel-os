@@ -570,7 +570,16 @@ def phase1_finding(role, result, context, previous):
         # Canonical, source-specific assessment removes only the gates it
         # actually documents. Legal invitation, unique route and current
         # demand remain independently required in the sales/marketing checks.
-        if commercial:
+        if commercial and commercial.get("kind") == "preliminary_source_screen":
+            if role == "marketing" and row.get("contact_identity_status") == "verified_unique_business_route":
+                missing = []
+            elif role != "marketing":
+                # Each department retains the constraints from its own source proof.
+                missing = list(commercial["open_questions"].get(role, []))
+            basis = {"pricing_snapshot_sha256": commercial.get("pricing_snapshot_sha256"),
+                     "supplier_refs": [r["ref"] for r in commercial.get("supplier_evidence", [])],
+                     "reference_only": True, "actual_profit": None}
+        elif commercial:
             if role in {"engineering", "procurement", "operations", "finance", "strategy"}:
                 missing = []
             elif role == "marketing" and row.get("contact_identity_status") == "verified_unique_business_route":
@@ -617,6 +626,14 @@ def audit_public_task_projection(context, research, tasks, previous_dates):
             original = candidate["internal_task"]
             due = min(original["internal_due"], previous_dates.get(task["id"], original["internal_due"]))
             checked = dt.datetime.fromisoformat(candidate["source_checked_at"])
+            commercial = task.get("commercial_evidence")
+            if commercial is not None and (commercial != candidate.get("commercial_evidence")
+                    or commercial.get("snapshot_sha256") != context.get("snapshot_sha256")
+                    or commercial.get("source_url") != candidate["source_url"]
+                    or commercial.get("binding_quote") is not False
+                    or commercial.get("verified_actual_profit") is not False
+                    or commercial.get("estimated_profit_ils") is not None):
+                valid = False
             if (checked.tzinfo is None or candidate.get("evidence_status") != "source_verified_candidate"
                     or task != {**original, "internal_due": due}
                     or public_opportunity_url(task["source_url"]) != candidate["source_url"]

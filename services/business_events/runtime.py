@@ -562,12 +562,20 @@ def process_event(event_id, context=None, clock=None):
                 if rows and proof["passed"]:
                     try:
                         from services.business_events.department_coordination import coordinate_phase1
-                        from services.business_events.owner_decisions import phase1_commercial_evidence
+                        from services.business_events.owner_decisions import phase1_commercial_evidence, phase1_collect_evidence
+                        pricing = None
                         for row in rows:
                             if row.get("internal_review_ready") and row.get("contact_route",{}).get("permission_verified"):
                                 evidence = phase1_commercial_evidence(row, context)
-                                if evidence:
-                                    row["commercial_evidence"] = evidence
+                                if not evidence:
+                                    if pricing is None:
+                                        try:
+                                            from services.integrations.pricing_reference import phase1_reference_evidence
+                                            pricing = phase1_reference_evidence()
+                                        except Exception as exc:
+                                            pricing = {"status": "unavailable", "reason": type(exc).__name__}
+                                    evidence = phase1_collect_evidence(row, context, pricing)
+                                row["commercial_evidence"] = evidence
                         council = coordinate_phase1(rows, lambda role, packet: _run_role(role, event, context, trace_id, packet))
                         public_research["phase1_council"] = council
                         qualified = {d["opportunity_id"] for d in council["decisions"] if d["decision"] == "QUALIFIED"}
@@ -576,6 +584,28 @@ def process_event(event_id, context=None, clock=None):
                                 row["phase1_decision"] = "QUALIFIED"
                                 row["phase1_missing_gates"] = ["independent_professional_and_legal_qa"]
                         decision["phase1_council"] = {"status": council["status"], "decisions": council["decisions"]}
+                        for row in rows:
+                            evidence = row.get("commercial_evidence") or {}
+                            if evidence.get("kind") != "preliminary_source_screen":
+                                continue
+                            task_id = (row.get("internal_task") or {}).get("id")
+                            if task_id in tasks:
+                                tasks[task_id]["commercial_evidence"] = evidence
+                                findings = next((d for d in council["decisions"] if d["opportunity_id"] == row["opportunity_id"]), {})
+                                missing = [q for gaps in findings.get("department_questions", evidence["open_questions"]).values() for q in gaps]
+                                tasks[task_id]["missing_gates"] = missing or ["independent_professional_and_legal_qa"]
+                                row["phase1_missing_gates"] = tasks[task_id]["missing_gates"]
+                                row["next_action"] = evidence["next_action"]
+                                tasks[task_id]["commercial_status"] = "preliminary_evidence_collected"
+                                tasks[task_id]["next_action"] = evidence["next_action"]
+                                # Preserve the original due-date provenance, with
+                                # a single source-bound task and a fresh audit.
+                                row["internal_task"] = {**tasks[task_id], "internal_due": row["internal_task"]["internal_due"]}
+                        proof = audit_public_task_projection(context, public_research, list(tasks.values()), previous_dates)
+                        public_research["projection_audit"] = proof
+                        if not proof["passed"]:
+                            public_research.update(status="blocked", reason="enriched_task_projection_unverified")
+                            tasks = {}
                     except Exception as exc:
                         public_research["phase1_council"] = {"status": "blocked", "reason": type(exc).__name__}
                         decision["phase1_council"] = {"status": "blocked"}
@@ -633,7 +663,7 @@ def process_event(event_id, context=None, clock=None):
         if auditor.get('passed'):
             try:
                 from services.business_events.ai_specialists import run_for_owner_review
-                ai_context = {**context, "public_opportunity_research": public_research} if public_research is not None else context
+                ai_context = {**context, "public_opportunity_research": public_research} if public_research is not None and public_research.get("status") == "screened_read_only" else context
                 if event_scope == "prospecting":
                     # Bind the exact audited shortlist, not unrelated portfolio
                     # work, to specialist and independent QA input.

@@ -377,6 +377,112 @@ def phase1_commercial_evidence(candidate, context):
             "cashflow_scenario_status": cash["status"], "verified_actual_profit": False}
 
 
+
+def phase1_collect_evidence(candidate, context, pricing):
+    """Build a preliminary commercial screen from existing live sources.
+
+    No finished per-opportunity work note is needed. A reference price is
+    usable only for the documented product scope, never as an actual quote.
+    This screen authorizes an inquiry draft, not procurement or submission.
+    """
+    import hashlib
+    axis = candidate["revenue_axis"]
+    scope = candidate.get("scope_evidence") or ""
+    questions = {}
+    def gap(role, code):
+        questions.setdefault(role, []).append(code)
+    # A source-invited inquiry is not a tender bid or consent for transmission.
+    route = candidate.get("contact_route") or {}
+    if not route.get("permission_verified") or not candidate.get("internal_review_ready"):
+        gap("sales", "current_public_invitation")
+    scope_ok = bool(re.search(r"חלונ|תריס|ויטרינ|דלת", scope))
+    if axis == "referral_partners":
+        scope_ok = bool(re.search(r"אדריכ|פיקוח בנייה|ניהול פרויקטים|קבלנ", scope))
+    if not scope_ok:
+        gap("engineering", "documented_product_or_partner_scope")
+    if candidate.get("verified_public_rfq") and not re.search(r"ללא תנאי סף|אין תנאי סף", scope):
+        gap("sales", "tender_document_and_eligibility")
+    # Capacity must be the relevant *existing*, version-bound qualified
+    # supplier record, not a generic global boolean or a new customer note.
+    records = []
+    for item in context.get("actions", []):
+        evidence = item.get("evidence") or {}
+        note = item.get("history") or ""
+        if (item.get("kind") != "supplier" or item.get("status") not in
+            {"ספק כשיר", "קיבולת מאומתת", "קיבולת ספק מאומתת"}
+            or item.get("disposition") in {"completed", "needs_review", "waiting"}
+            or evidence.get("snapshot_sha256") != context.get("snapshot_sha256")
+            or not re.fullmatch(r"'תור עבודה'!A[1-9]\d*:H[1-9]\d*", evidence.get("range", ""))
+            or not evidence.get("source_reference")
+            or evidence.get("note_sha256") != hashlib.sha256(note.encode()).hexdigest()
+            or re.search(r"לא אומת|לא זמין|לא כשיר|חסר|ממתין|לא כולל התקנה|התקנה אינה כלולה|ללא התקנה|ייצור בלבד", note)):
+            continue
+        relevant = (re.search(r"בתים פרטיים|בית פרטי", note) if axis == "private_homes"
+                    else re.search(r"בנייני מגורים|דירות", note) if axis == "residential_buildings"
+                    else re.search(r"שותפי הפניה|אדריכלים|פיקוח בנייה", note))
+        if not relevant or not re.search(r"ייצור\s*(?:ו|כולל\s+)התקנה", note):
+            continue
+        if axis == "residential_buildings":
+            units = candidate.get("recorded_units")
+            limits = re.findall(r"(?:עד|קיבולת)\s*(\d{1,4})\s*דירות", note)
+            ranges = re.findall(r"(\d{1,4})\s*[-–־]\s*(\d{1,4})\s*דירות", note)
+            if not units or not (any(units <= int(v) for v in limits)
+                                or any(int(a) <= units <= int(b) for a,b in ranges)):
+                continue
+        records.append({"ref": evidence["range"], "note_sha256": evidence["note_sha256"],
+                        "source_reference": _public_text(evidence["source_reference"], 180),
+                        "scope_and_terms": _public_text(note, 600)})
+    if context.get("capacity_state") != "confirmed" or context.get("marketing_paused") or not records:
+        gap("procurement", "verified_relevant_supplier_capacity")
+        gap("operations", "installation_scope_and_capacity")
+    # References can establish a reason to investigate, not net profitability.
+    # A price gap between source quotes is explicitly *not* an estimated margin.
+    refs = []
+    pricing = pricing or {"status": "unavailable"}
+    for ref in pricing.get("historical_references", []):
+        series = ref["series"]
+        if (not series or not re.search(r"(?<!\d)" + re.escape(series) + r"(?!\d)", scope)
+                or ref["customer_reference_agorot"] <= ref["supplier_reference_agorot"]):
+            continue
+        refs.append(ref)
+    if axis == "referral_partners":
+        if not re.search(r"(?:ללא דמי|ללא תשלום|ללא עמלה)\s*(?:הצטרפות|מראש|קבועים)|(?:תגמול|עמלה)\s*(?:רק|אך ורק)\s*(?:לאחר|עם)\s*(?:סגירה|גבייה)", scope):
+            gap("sales", "documented_referral_terms")
+    elif not refs:
+        gap("finance", "comparable_historical_price_reference")
+    # No initial capital/commitment: verify a source-recorded payment policy.
+    feasible = [r for r in records if re.search(r"מקדמה.{0,35}לפני.{0,15}(?:רכש|ייצור)", r["scope_and_terms"])
+                and re.search(r"יתרה.{0,25}(?:מסירה|התקנה)", r["scope_and_terms"])]
+    if not feasible:
+        gap("finance", "verified_payment_policy_and_cashflow_constraints")
+    # All-in cost remains a gap unless current proof exists. For an initial
+    # inquiry only, a compatible historical spread and verified capacity/terms
+    # justify gathering the exact specification, not pre-approving the job.
+    if axis != "referral_partners" and not refs:
+        gap("strategy", "evidence_for_economic_screening")
+    actions = {
+        "current_public_invitation": "לאמת הזמנה עדכנית וערוץ עסקי במקור",
+        "documented_product_or_partner_scope": "לאתר תכולת מוצר/פעילות מקצועית במקור",
+        "tender_document_and_eligibility": "לקרוא מסמכי תנאי סף והגשה פומביים",
+        "verified_relevant_supplier_capacity": "לאתר בתור העבודה כשירות ספק המתאימה לציר",
+        "installation_scope_and_capacity": "לאמת קיבולת ותכולת התקנה ברשומת הספק הקיימת",
+        "documented_referral_terms": "לאתר תנאי שיתוף פעולה ותגמול במקור הציבורי",
+        "comparable_historical_price_reference": "להשוות מפרט ותכולה מול מחירוני המקור המאומתים",
+        "verified_payment_policy_and_cashflow_constraints": "לאמת תנאי רכש ותזרים בתור העבודה",
+        "evidence_for_economic_screening": "להשלים ראיות כדאיות, ללא הנחת רווח",
+    }
+    next_steps = list(dict.fromkeys(actions[q] for gaps in questions.values() for q in gaps))
+    next_action = ("; ".join(next_steps) + "; אין לפנות." if next_steps else
+                   "להכין בירור מפרט ותנאים לאישור בלבד; לא התחייבות או הצעה מחייבת.")
+    return {"kind": "preliminary_source_screen", "snapshot_sha256": context.get("snapshot_sha256"),
+            "source_url": candidate.get("source_url"), "pricing_source": pricing.get("source"),
+            "pricing_snapshot_sha256": pricing.get("snapshot_sha256"), "pricing_status": pricing["status"],
+            "reconciled_quotes": pricing.get("reconciled_quotes", 0),
+            "historical_references": refs[:2], "supplier_evidence": feasible[:2] or records[:2],
+            "open_questions": questions, "estimated_profit_ils": None,
+            "verified_actual_profit": False, "binding_quote": False,
+            "next_action": next_action}
+
 def phase1_approval_packet(research, context):
     """The same evidence packet accompanies the existing bounded model QA.
     Only source-current, unique-route and commercially screened cases qualify."""

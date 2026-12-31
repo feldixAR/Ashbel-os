@@ -665,3 +665,49 @@ def audit_project_spec(project, *, tables=None):
     except Exception as exc:
         log.warning("Project pricing source audit unavailable: %s", type(exc).__name__)
         return _error("pricing_source_audit_unavailable")
+
+
+def phase1_reference_evidence(*, tables=None):
+    """One existing workbook read per discovery batch.
+
+    Reconciled historical prices are directional references, not a quotation,
+    cost, or margin for a new opportunity.  Compare only the same documented
+    project/opening/quantity/series; never infer net profit from a price gap.
+    """
+    import hashlib
+    if tables is None:
+        tables = _load_audit_tables()
+    quotes = _audit_rows(tables, "quotes")
+    controls = _audit_rows(tables, "controls")
+    by_id = {qid: _quote_control(qid, quotes, controls)
+             for qid in {r[1] for _, r in quotes if r[1]}}
+    historical = []
+    from itertools import combinations
+    groups = {}
+    for n, r in quotes:
+        if r[15] == "1" and by_id.get(r[1], {}).get("arithmetic") == "source_total_reconciled":
+            groups.setdefault((r[2], r[4], tuple(r[i] for i in _COMPARISON_FIELDS)), []).append((n, r))
+    for (project, part, fields), rows in groups.items():
+        if not project or not part or not all(fields):
+            continue
+        for (an, ar), (bn, br) in combinations(rows, 2):
+            if ar[1] == br[1]:
+                continue
+            if br[16] == "הצעת מתחרה ללקוח":
+                an, ar, bn, br = bn, br, an, ar
+            if ar[16] != "הצעת מתחרה ללקוח" or br[16] not in {
+                "הצעת ספק כוללת", "הצעת קבלן כוללת", "אור זיו — ייצור בלבד לפי הבעלים"}:
+                continue
+            sell, supply = _agorot(ar[13]), _agorot(br[13])
+            if not sell or not supply:
+                continue
+            historical.append({"series": ar[9], "opening": ar[10],
+                "customer_reference_agorot": sell, "supplier_reference_agorot": supply,
+                "supplier_price_type": br[16], "unit_reference_only": True,
+                "refs": [f"מחירי מקור!A{an}:T{an}", f"מחירי מקור!A{bn}:T{bn}",
+                         by_id[ar[1]]["control_ref"], by_id[br[1]]["control_ref"]]})
+    return {"status": "read_ok", "source": WORKBOOK_URL,
+            "snapshot_sha256": hashlib.sha256(json.dumps(tables, ensure_ascii=False, sort_keys=True,
+                                                        separators=(",", ":")).encode()).hexdigest(),
+            "reconciled_quotes": sum(v["arithmetic"] == "source_total_reconciled" for v in by_id.values()),
+            "historical_references": historical, "net_profit_verified": False}

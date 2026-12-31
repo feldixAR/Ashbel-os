@@ -307,3 +307,109 @@ def test_bonim_approved_area_alias_and_shomron_group():
     regional=scan(data,FEED,["שומרון"],day)
     assert len(exact["candidates"])==len(regional["candidates"])==1
     assert not scan(data,FEED,["פתח תקווה"],day)["candidates"]
+
+
+@pytest.mark.parametrize("missing_prices", [False, True])
+def test_scheduled_discovery_collects_existing_source_evidence_without_candidate_note(monkeypatch, missing_prices):
+    """Real event/receipt/extractor/council/QA; only external transports are fixtures."""
+    import hashlib
+    import json
+    from zoneinfo import ZoneInfo
+    from services.business_events import runtime, openai_responses, ai_specialists
+    from services.integrations import pricing_reference as prices
+    from tests.test_business_events import context as base_context
+    from services.storage.models.task import TaskModel
+    create_all_tables()
+    day = dt.datetime.now(ZoneInfo("Asia/Jerusalem")).date()
+    clock = dt.datetime.combine(day, dt.time(10), tzinfo=ZoneInfo("Asia/Jerusalem"))
+    # The scheduler accepts an explicit clock; public source dates stay current.
+    if clock.weekday() in (4, 5):
+        clock -= dt.timedelta(days=clock.weekday() - 3)
+    date = clock.date().isoformat()
+    domains = ["private.example.test", "building.example.test", "partner.example.test"]
+    monkeypatch.setenv("ASHBEL_OPPORTUNITY_ALLOWED_DOMAINS", ",".join(domains))
+    monkeypatch.setenv("ASHBEL_OPPORTUNITY_AREAS", AREA[0])
+    monkeypatch.setenv("ASHBEL_OPENAI_PILOT_RESEARCH_ENABLED", "true")
+    monkeypatch.setenv("ASHBEL_OPENAI_PILOT_ENABLED", "true")
+    monkeypatch.setenv("ASHBEL_OPENAI_SPECIALIST_MODEL", "gpt-6-luna")
+    monkeypatch.setenv("ASHBEL_AI_SPECIALISTS_ENABLED", "true")
+    monkeypatch.setenv("ASHBEL_MANAGEMENT_AI_ENABLED", "true")
+    monkeypatch.setenv("ASHBEL_BUSINESS_EVENTS_ENABLED", "true")
+    monkeypatch.setenv("ASHBEL_MANAGEMENT_WRITEBACK_ENABLED", "false")
+    from services.business_events import openai_pilot
+    monkeypatch.setattr(openai_pilot, "authorize", lambda *a: None)
+    monkeypatch.setattr(openai_pilot, "budget_snapshot", lambda: {"status": "verified_guard_ledger"})
+    # Exact, separate public pages. No manually assessed prospect or CRM write.
+    suffix = "חסר" if missing_prices else "תקין"
+    names = ["פרויקט בית " + suffix, "פרויקט בניין " + suffix, "משרד פיקוח " + suffix]
+    texts = ["בית פרטי בשלב שלד דרושים חלונות אלומיניום סדרה 7000. מוזמנים לפנות בנושא האלומיניום",
+             "מגורים 22 דירות בשלב שלד דרושים חלונות אלומיניום סדרה 7000. מוזמנים לפנות בנושא האלומיניום",
+             "ניהול פרויקטים פיקוח בנייה. מעוניינים בשיתוף פעולה עם ספקי אלומיניום; מוזמנים לפנות לשיתוף פעולה. ללא תשלום מראש"]
+    pages = {f"https://{d}/": {"headings": [n], "text": f"{n} {AREA[0]} {t}. פורסם {day} פנייה עסקית", "links": []}
+             for d,n,t in zip(domains,names,texts)}
+    # Different receipt key in each parameter; no stale candidate reused.
+    domains = [d.replace(".example", f"{'x' if missing_prices else 'y'}.example") for d in domains]
+    pages = {f"https://{d}/": p for d,p in zip(domains,pages.values())}
+    monkeypatch.setenv("ASHBEL_OPPORTUNITY_ALLOWED_DOMAINS", ",".join(domains))
+    monkeypatch.setattr(openai_responses, "_public_page_reader", lambda *a: pages.get)
+    monkeypatch.setattr(openai_responses, "research_public_opportunities",
+                        Mock(side_effect=AssertionError("direct evidence needs no paid discovery")))
+    tables = {k: [[], [], [], list(header)] for k, (_,header) in prices._AUDIT_SHEETS.items()}
+    for qid, typ, amount in (("AA1","הצעת מתחרה ללקוח","1000"), ("BB2","הצעת ספק כוללת","650")):
+        tables["quotes"].append([qid+"-1", qid,"פרויקט עבר", "2026-11-01","1","1000","1000","ללא","1","7000","הזזה","טריפלקס","ללא",amount,amount,"1",typ,"1","תיעוד","מקור"])
+        tables["controls"].append([qid,"פרויקט עבר","1","1",amount,amount,"0","","","","מקור"])
+    load = Mock(side_effect=OSError("unavailable") if missing_prices else None,
+                return_value=tables)
+    monkeypatch.setattr(prices, "_load_audit_tables", load)
+    ctx = {**base_context(), **context()}
+    ctx.update(as_of_date_il=date, spreadsheet_id="fixture", source_version="1",
+               source_coverage={"לידים":{"rows":10,"sha256":"f"}}, capacity_state="confirmed",
+               marketing_paused=False, work_count=1, decisions=[])
+    note = ("ייצור והתקנה לבתים פרטיים ובנייני מגורים עד 30 דירות; עבודה עם שותפי הפניה; "
+            "מקדמה לפני רכש; יתרה במסירה; ללא התחייבות לפרויקט לפני מפרט")
+    ctx["actions"] = [{"subject":"ספק כללי", "kind":"supplier", "status":"ספק כשיר",
+                       "action":"בדיקת קיבולת", "disposition":"actionable", "owner":"תפעול", "due_date":None,
+                       "history":note, "evidence":{"range":"'תור עבודה'!A2:H2", "source_reference":"מסמך כשירות ספק",
+                          "note_sha256":hashlib.sha256(note.encode()).hexdigest(),"snapshot_sha256":ctx["snapshot_sha256"]}}]
+    # Schedule exact source version, using real deterministic and QA task traces.
+    class Answer(str):
+        provider="openai"
+        provider_response_id="offline-qa-"+suffix
+        measured_usage={"input_tokens":1,"output_tokens":1}
+        actual_model="fixture"
+        stop_reason="completed"
+    def invoke(model, system, payload, **kw):
+        if "independent QA" in system:
+            assert "phase1_approval_packet" in payload
+            return Answer(json.dumps({"passed":True,"reason":"בדיקת תרחיש מבודד"}))
+        role = "sales" if "specialist for sales." in system else "finance"
+        return Answer(json.dumps({"role":role,"assessment":"בירור ראשוני בלבד","next_action":"אמת מפרט ותנאי תשלום",
+                                  "missing":[],"evidence_refs":["'תור עבודה'!A2:H2"]},ensure_ascii=False))
+    monkeypatch.setattr(ai_specialists,"_invoke_model",invoke)
+    # Keep the actual runtime and known isolated provider seam.
+    with get_session() as session:
+        session.query(BusinessEventModel).filter_by(source="scheduled_management",source_event_id="daily-plan:"+date).delete()
+    event=runtime.ingest_event({"source":"scheduled_management","source_event_id":"daily-plan:"+date,
+        "event_type":"source.snapshot","source_ref":"fixture","occurred_at":clock.isoformat(),
+        "facts":{"review_scope":"portfolio","snapshot_sha256":ctx["snapshot_sha256"],"source_version":"1",
+                 "spec_revision":ctx["governing_spec"]["revision"],"tab_digests":{"לידים":"f"}}})
+    assert runtime.process_event(event["id"],context=ctx,clock=clock)["status"] == "analyzed"
+    output=runtime.get_event(event["id"])["output"]
+    research=output["public_opportunity_research"]
+    assert research["projection_audit"]["passed"],research
+    selected={r["revenue_axis"]:r for r in research["candidates"]}
+    assert set(selected)=={"private_homes","residential_buildings","referral_partners"},research
+    assert load.call_count==1
+    for axis,row in selected.items():
+        assert row["commercial_evidence"]["kind"]=="preliminary_source_screen"
+        assert row["commercial_evidence"]["verified_actual_profit"] is False
+        assert row["commercial_evidence"]["estimated_profit_ils"] is None
+        assert not row["contact_route"]["can_send"]
+        if missing_prices and axis != "referral_partners":
+            assert row["phase1_decision"]=="HOLD"
+            assert "comparable_historical_price_reference" in row["commercial_evidence"]["open_questions"]["finance"]
+        else:
+            assert row["phase1_decision"]=="READY_FOR_APPROVAL", (row["commercial_evidence"],output["ai_specialists"],research["phase1_council"]["decisions"])
+    assert not research["sent_outreach"] and not research["crm_written"] and output["external_execution"] is False
+    assert len(output["ceo_decision"]["public_opportunity_tasks"])==3
+    assert runtime.process_event(event["id"],context=ctx,clock=clock)["status"]=="not_claimed"

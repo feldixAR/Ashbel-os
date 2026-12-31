@@ -982,8 +982,11 @@ def _independent_qa(source, answers, *, timeout=6, structured=False):
                         "next step may be correct; reject any unsupported claim of ranked demand or profitability.")
     if source.get("phase1_approval_packet"):
         instruction += (" Review every exact phase1_approval_packet candidate, its source-bound invitation, lawful scope, "
-                        "recipient route, identity, tender eligibility, engineering/capacity, full-cost margin scenario, "
-                        "payment order and exact draft. Reject any missing, contradictory or unsupported commercial/legal fact "
+                        "recipient route, identity, tender eligibility, engineering/capacity, recorded commercial evidence, "
+                        "payment order and exact draft. For a preliminary_source_screen, judge only whether an initial "
+                        "specification/terms inquiry is economically justified; historical comparable price spread is not "
+                        "net margin and actual quote, cost and profit remain unknown. Never approve a bid or commitment. "
+                        "Reject any missing, contradictory or unsupported material screen or commercial/legal fact "
                         "or implied permission to send. Passing approves only the internal draft for specific owner approval. "
                         "No contact, commitment, profit recognition or legal guarantee.")
     if source.get("crm_prospecting") is not None:
