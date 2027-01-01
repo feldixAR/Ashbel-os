@@ -437,7 +437,11 @@ def authorize():
             nonce=secrets.token_urlsafe(24)
             response=make_response(render_template_string(_PAGE,csrf=auth[1]["csrf"] if auth else None,
                 submit=SUBMIT in request.args["scope"].split(),offline=OFFLINE in request.args["scope"].split(),nonce=nonce))
-            response.headers.update({"Cache-Control":"no-store","Referrer-Policy":"no-referrer",
+            # A no-referrer document makes a browser's form POST send Origin:
+            # null (Fetch: append a request Origin header). Keep the consent
+            # POST same-origin without disabling owner origin or CSRF checks.
+            # The redirect response below independently emits no-referrer.
+            response.headers.update({"Cache-Control":"no-store","Referrer-Policy":"same-origin",
                 "Content-Security-Policy":"default-src 'none'; script-src 'nonce-"+nonce+"'; connect-src 'self'; form-action 'self'; frame-ancestors 'none'",
                 "X-Frame-Options":"DENY"})
             return response

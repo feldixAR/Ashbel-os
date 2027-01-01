@@ -100,6 +100,29 @@ def test_real_authlib_oauth_pkce_owner_consent_and_mcp_only(app):
     assert client.post("/api/mcp",base_url=ORIGIN,headers=headers,json={"method":"tools/list"}).status_code==401
 
 
+
+def test_consent_form_post_browser_origin_and_callback_referrer(app):
+    client,_=app
+    csrf=login(client)
+    url="/oauth/authorize?"+urlencode(auth_args(ui_locales="en-US"))
+    page=client.get(url,base_url=ORIGIN)
+    assert page.status_code==200
+    assert page.headers["Referrer-Policy"]=="same-origin"
+    assert "form-action 'self'" in page.headers["Content-Security-Policy"]
+    data={"csrf":csrf,"decision":"approve"}
+    # Fetch Standard: when appending a navigation POST Origin header,
+    # no-referrer serializes null; same-origin keeps the real origin for
+    # a same-origin form. Model the browser headers rather than weakening
+    # the owner's existing _origin_allowed checks.
+    assert client.post(url,base_url=ORIGIN,data=data,headers={"Origin":"null","Sec-Fetch-Site":"same-origin"}).status_code==401
+    assert client.post(url,base_url=ORIGIN,data=data,headers={"Origin":"https://evil.invalid","Sec-Fetch-Site":"cross-site"}).status_code==401
+    assert client.post(url,base_url=ORIGIN,data={**data,"csrf":"bad"},headers={"Origin":ORIGIN,"Sec-Fetch-Site":"same-origin"}).status_code==401
+    result=client.post(url,base_url=ORIGIN,data=data,headers={"Origin":ORIGIN,"Sec-Fetch-Site":"same-origin"})
+    assert result.status_code==303
+    assert result.headers["Referrer-Policy"]=="no-referrer"
+    assert result.headers["Location"].startswith(mcp_oauth.CALLBACK+"?")
+
+
 @pytest.mark.parametrize("locales", ["en-US", "he-IL en-US"])
 def test_chatgpt_optional_ui_locales_do_not_change_oauth_scope(app,locales):
     client,flags=app
