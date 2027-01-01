@@ -202,3 +202,146 @@ def settle(ident, response):
     except Exception:
         # The already-committed reservation is still charged in the guard.
         return
+
+
+def _quota_explanation(reservations, research_receipts):
+    """Explain the existing ledger without inferring actual provider billing.
+
+    Provider IDs are used only locally for deduplication/reconciliation; they
+    never appear in the returned aggregate.
+    """
+    from collections import Counter
+    summary = _ledger_summary(reservations)
+    kinds = {}
+    settled_ids = set()
+    def natural(value):
+        return type(value) is int and value >= 0
+    for kind in ("research", "text"):
+        records = [r for r in reservations if r.action == kind]
+        settled = [r for r in records if (r.output_data or {}).get("settled") is True]
+        metered = [r for r in settled if natural(r.tokens_input) and natural(r.tokens_output)]
+        settled_ids.update(r.output_data["provider_response_id"] for r in settled
+                           if isinstance(r.output_data.get("provider_response_id"),str)
+                           and r.output_data["provider_response_id"])
+        kinds[kind] = {
+            "reservation_count": len(records), "settled_count":len(settled),
+            "unsettled_count":len(records)-len(settled),
+            "unsettled_hold_micro_usd":sum(_amount(r) for r in records if r not in settled),
+            "settled_guard_estimate_micro_usd":sum(_amount(r) for r in settled),
+            "settled_metered_count":len(metered),
+            "settled_input_tokens":sum(r.tokens_input for r in metered),
+            "settled_output_tokens":sum(r.tokens_output for r in metered),
+        }
+    if sum(k["reservation_count"] for k in kinds.values()) != len(reservations):
+        raise ProviderAccessBlocked("openai_pilot_budget_ledger_unverified")
+    statuses, reasons, responses, tools = Counter(), Counter(), Counter(), Counter()
+    allowed_reasons = {
+        "openai_pilot_lifetime_limit", "public_research_direct_evidence_preferred",
+        "public_research_source_focus_direct_only", "public_research_time_budget_exhausted",
+        "openai_plan_access_pending", "openai_pilot_durable_budget_unavailable",
+        "openai_pilot_budget_ledger_unverified", "openai_pilot_model_not_allowed",
+        "openai_research_not_enabled", "openai_provider_not_configured",
+        "openai_research_response_incomplete", "openai_research_tool_missing_or_excess",
+        "openai_research_tool_incomplete", "openai_research_payload_unverified",
+    }
+    no_provider_reasons = allowed_reasons - {r for r in allowed_reasons if r.startswith("openai_research_") and r != "openai_research_not_enabled"}
+    # Treat only explicit admission failures as no-provider. Empty or unknown
+    # traces (e.g. interrupted before receipt) are not free/zero-cost calls.
+    traces, duplicate_count, unknown_count, denied_count = {}, 0, 0, 0
+    conflicting = set()
+    for row in research_receipts:
+        data = row.output_data or {}
+        status = row.status if row.status in {"done","failed","running"} else "other"
+        statuses[status] += 1
+        reason = data.get("reason")
+        reasons[reason if isinstance(reason,str) and reason in allowed_reasons else "other_or_missing"] += 1
+        trace = data.get("provider_trace")
+        ident = trace.get("provider_response_id") if isinstance(trace,dict) and trace.get("provider")=="openai" else None
+        if not isinstance(ident,str) or not ident:
+            if isinstance(reason,str) and reason in no_provider_reasons and not trace:
+                denied_count += 1
+            else:
+                unknown_count += 1
+            continue
+        usage = trace.get("measured_usage") or {}
+        tool = trace.get("research_tool_receipt") or {}
+        if not isinstance(usage,dict) or not isinstance(tool,dict):
+            usage,tool = {},{}
+        response_status = tool.get("response_status")
+        if not isinstance(response_status,str) or response_status not in {"completed","failed","incomplete","in_progress","queued","cancelled"}:
+            response_status = "unknown"
+        count_status = tool.get("count_status")
+        if not isinstance(count_status,str) or count_status not in {"within_limit","excess","missing"}:
+            count_status = "unknown"
+        inp,out,total = (usage.get(k) for k in ("input_tokens","output_tokens","total_tokens"))
+        used = (inp,out) if all(natural(v) for v in (inp,out,total)) and inp+out==total else None
+        count = tool.get("search_calls")
+        measurement = (response_status,count_status,used,count if natural(count) and count_status in {"within_limit","excess"} else None)
+        if ident in traces:
+            duplicate_count += 1
+            if traces[ident]!=measurement:
+                conflicting.add(ident)
+        else:
+            traces[ident]=measurement
+    metered_count = input_tokens = output_tokens = measured_tools = tool_count = matched = 0
+    for ident,(status,count_status,used,count) in traces.items():
+        if ident in conflicting:
+            continue
+        responses[status] += 1
+        tools[count_status] += 1
+        if used is not None:
+            metered_count += 1
+            input_tokens += used[0]
+            output_tokens += used[1]
+        if count is not None:
+            measured_tools += 1
+            tool_count += count
+        matched += ident in settled_ids
+    return {
+        "status":"verified_durable_ledger", "actual_billing_verified":False,
+        "guard":public_guard_diagnostic(summary), "reservation_kinds":kinds,
+        "historical_research_receipts":{
+            "scope_receipt_count":len(research_receipts), "scope_status_counts":dict(statuses),
+            "scope_reason_counts":dict(reasons), "explicit_no_provider_count":denied_count,
+            "unknown_provider_outcome_count":unknown_count, "unique_provider_trace_count":len(traces),
+            "duplicate_provider_trace_count":duplicate_count, "conflicting_provider_trace_count":len(conflicting),
+            "response_status_counts":dict(responses), "tool_count_status_counts":dict(tools),
+            "metered_trace_count":metered_count, "observed_input_tokens":input_tokens,
+            "observed_output_tokens":output_tokens, "measured_tool_trace_count":measured_tools,
+            "observed_tool_calls":tool_count, "matched_settled_reservation_count":matched,
+            "unmatched_nonconflicting_trace_count":len(traces)-len(conflicting)-matched,
+            "usage_not_additive_to_guard_estimates":True,
+        }
+    }
+
+
+def quota_explanation_snapshot():
+    """Single SELECT snapshot of exact durable ledgers; no locks, writes or model calls."""
+    from types import SimpleNamespace
+    from services.storage.db import get_session
+    from services.storage.models.task import TaskModel
+    from services.business_events.research_receipt import TYPE
+    try:
+        with get_session() as session:
+            if session.bind.dialect.name != "postgresql":
+                raise ProviderAccessBlocked("openai_pilot_durable_budget_unavailable")
+            # Select only financial/trace metadata, not source URLs, signals,
+            # prompts or customer input. One statement gives a coherent view.
+            output = TaskModel.output_data
+            rows = session.query(TaskModel.type,TaskModel.action,TaskModel.status,
+                TaskModel.tokens_input,TaskModel.tokens_output,
+                output["guard_micro_usd"],output["settled"],output["provider_response_id"],
+                output["provider_trace"],output["reason"]).filter(
+                TaskModel.type.in_((LEDGER_TYPE,TYPE))).all()
+            reservations,receipts=[],[]
+            for row in rows:
+                kind,action,status,inp,out,amount,settled,ident,trace,reason=row
+                target = reservations if kind==LEDGER_TYPE else receipts
+                target.append(SimpleNamespace(action=action,status=status,tokens_input=inp,tokens_output=out,
+                    output_data={"guard_micro_usd":amount,"settled":settled,"provider_response_id":ident}
+                    if kind==LEDGER_TYPE else {"provider_trace":trace,"reason":reason}))
+            return _quota_explanation(reservations,receipts)
+    except ProviderAccessBlocked as exc:
+        return {"status":"blocked","reason":str(exc),"actual_billing_verified":False}
+    except Exception:
+        return {"status":"blocked","reason":"openai_pilot_durable_budget_unavailable","actual_billing_verified":False}

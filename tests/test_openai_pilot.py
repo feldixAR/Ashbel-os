@@ -132,3 +132,59 @@ def test_intervening_guard_exhaustion_captures_after_receipt_without_second_atte
     assert snapshot.call_count==2
     claim.assert_called_once()
     external.assert_not_called()
+
+
+def test_quota_explanation_accounts_for_held_and_metered_without_leaking_trace():
+    import json
+    held=NS(action="research",tokens_input=None,tokens_output=None,
+            output_data={"guard_micro_usd":850_000,"settled":False})
+    settled=NS(action="research",tokens_input=100,tokens_output=20,
+               output_data={"guard_micro_usd":20_040,"settled":True,"provider_response_id":"PRIVATE_ID"})
+    text=NS(action="text",tokens_input=200,tokens_output=30,
+            output_data={"guard_micro_usd":73,"settled":True,"provider_response_id":"PRIVATE_TEXT"})
+    trace={"provider":"openai","provider_response_id":"PRIVATE_ID",
+           "measured_usage":{"input_tokens":100,"output_tokens":20,"total_tokens":120},
+           "research_tool_receipt":{"response_status":"completed","count_status":"within_limit","search_calls":2},
+           "private":"secret"}
+    success=NS(status="done",output_data={"provider_trace":trace})
+    duplicate=NS(status="failed",output_data={"provider_trace":trace,"reason":"private-person"})
+    denied=NS(status="failed",output_data={"reason":"openai_pilot_lifetime_limit"})
+    unknown=NS(status="running",output_data={})
+    report=openai_pilot._quota_explanation([held,settled,text],[success,duplicate,denied,unknown])
+    assert report["status"]=="verified_durable_ledger"
+    assert report["actual_billing_verified"] is False
+    assert report["reservation_kinds"]["research"]["unsettled_hold_micro_usd"]==850_000
+    assert report["reservation_kinds"]["research"]["settled_input_tokens"]==100
+    research=report["historical_research_receipts"]
+    assert research["unique_provider_trace_count"]==1 and research["duplicate_provider_trace_count"]==1
+    assert research["matched_settled_reservation_count"]==1 and research["observed_tool_calls"]==2
+    assert research["explicit_no_provider_count"]==1 and research["unknown_provider_outcome_count"]==1
+    assert research["observed_input_tokens"]==100 and research["usage_not_additive_to_guard_estimates"]
+    assert all(v not in json.dumps(report) for v in ["PRIVATE_ID","PRIVATE_TEXT","private-person","secret"])
+
+
+def test_quota_snapshot_rejects_nonpostgres_and_ledger_corruption(monkeypatch):
+    from contextlib import contextmanager
+    from services.storage import db
+    session=MagicMock()
+    session.bind.dialect.name="sqlite"
+    @contextmanager
+    def readonly():
+        yield session
+    monkeypatch.setattr(db,"get_session",readonly)
+    result=openai_pilot.quota_explanation_snapshot()
+    assert result=={"status":"blocked","reason":"openai_pilot_durable_budget_unavailable","actual_billing_verified":False}
+    session.query.assert_not_called()
+    session.bind.dialect.name="postgresql"
+    session.query.return_value.filter.return_value.all.return_value=[
+        (openai_pilot.LEDGER_TYPE,"research","done",None,None,"private-corrupt",False,None,None,None)]
+    result=openai_pilot.quota_explanation_snapshot()
+    assert result=={"status":"blocked","reason":"openai_pilot_budget_ledger_unverified","actual_billing_verified":False}
+    session.add.assert_not_called()
+    session.execute.assert_not_called()
+    session.query.return_value.filter.return_value.all.return_value=[
+        (openai_pilot.LEDGER_TYPE,"research","done",None,None,850_000,False,None,None,None)]
+    result=openai_pilot.quota_explanation_snapshot()
+    assert result["guard"]["guarded_micro_usd"]==850_000
+    assert result["reservation_kinds"]["research"]["unsettled_count"]==1
+    session.add.assert_not_called()

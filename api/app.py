@@ -143,6 +143,17 @@ def create_app() -> Flask:
         except Exception:
             log.warning("[App] source_readiness unavailable")
 
+    # Startup quota diagnosis reads only the already-persisted task ledger;
+    # no external research, reservation, settlement or customer data.
+    if os.getenv("ENV", "").lower() not in {"test","testing"}:
+        try:
+            import json
+            from services.business_events.openai_pilot import quota_explanation_snapshot
+            log.warning("[App] openai_pilot_quota_canary %s",
+                        json.dumps(quota_explanation_snapshot(),sort_keys=True))
+        except Exception:
+            log.warning("[App] openai_pilot_quota_canary unavailable")
+
     # The existing owner chatbot already has its own private reply route;
     # scheduled/customer Telegram sends remain independently disabled.
     # Reconcile Telegram's real webhook in an asynchronous, fail-closed boot
