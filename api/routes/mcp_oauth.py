@@ -441,8 +441,13 @@ def authorize():
             # null (Fetch: append a request Origin header). Keep the consent
             # POST same-origin without disabling owner origin or CSRF checks.
             # The redirect response below independently emits no-referrer.
+            # Chromium enforces the initiating document's form-action on
+            # HTTP redirects too. Only the authenticated consent form may
+            # return to the fixed registered ChatGPT callback; the owner-key
+            # login document remains restricted to self.
+            form_sources="'self'"+(" "+CALLBACK if auth else "")
             response.headers.update({"Cache-Control":"no-store","Referrer-Policy":"same-origin",
-                "Content-Security-Policy":"default-src 'none'; script-src 'nonce-"+nonce+"'; connect-src 'self'; form-action 'self'; frame-ancestors 'none'",
+                "Content-Security-Policy":"default-src 'none'; script-src 'nonce-"+nonce+"'; connect-src 'self'; form-action "+form_sources+"; frame-ancestors 'none'",
                 "X-Frame-Options":"DENY"})
             return response
         if (not auth or set(request.form)!={"csrf","decision"} or any(len(request.form.getlist(k))!=1 for k in request.form)

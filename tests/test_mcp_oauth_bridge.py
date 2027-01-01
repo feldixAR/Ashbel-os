@@ -103,12 +103,20 @@ def test_real_authlib_oauth_pkce_owner_consent_and_mcp_only(app):
 
 def test_consent_form_post_browser_origin_and_callback_referrer(app):
     client,_=app
-    csrf=login(client)
     url="/oauth/authorize?"+urlencode(auth_args(ui_locales="en-US"))
+    login_page=client.get(url,base_url=ORIGIN)
+    assert login_page.status_code==200
+    assert "form-action 'self';" in login_page.headers["Content-Security-Policy"]
+    assert mcp_oauth.CALLBACK not in login_page.headers["Content-Security-Policy"]
+    csrf=login(client)
     page=client.get(url,base_url=ORIGIN)
     assert page.status_code==200
     assert page.headers["Referrer-Policy"]=="same-origin"
-    assert "form-action 'self'" in page.headers["Content-Security-Policy"]
+    # Chromium also enforces form-action for the form's redirect, so allow
+    # only the fixed registered callback on the authenticated consent page.
+    assert "form-action 'self' "+mcp_oauth.CALLBACK+";" in page.headers["Content-Security-Policy"]
+    assert "connect-src 'self';" in page.headers["Content-Security-Policy"]
+    assert "frame-ancestors 'none'" in page.headers["Content-Security-Policy"]
     data={"csrf":csrf,"decision":"approve"}
     # Fetch Standard: when appending a navigation POST Origin header,
     # no-referrer serializes null; same-origin keeps the real origin for
