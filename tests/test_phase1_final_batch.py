@@ -17,7 +17,7 @@ from routing.provider_access import ProviderAccessBlocked
 
 AREA = ["פתח תקווה"]
 URL = "https://example.test/project"
-FEED = ROOT + "wp-content/uploads/2026/11/projects-map-test.csv"
+FEED = ROOT + "wp-content/uploads/2026/11/projects-map-test.csv?v=20261128b"
 
 @pytest.mark.parametrize("axis,phrase", [
     ("private_homes", "לא דרושים חלונות אלומיניום, העבודה כבר הוזמנה והקבלן מבצע אותה"),
@@ -194,6 +194,7 @@ def test_direct_public_reader_reads_only_advertised_same_origin_map(monkeypatch)
     reader=_public_page_reader(["bonim-beisrael.com"],time.monotonic()+10)
     assert reader(ROOT)["public_map_feed"] == FEED
     assert reader.bonim_feed("https://other.test/x.csv") is None
+    assert reader.bonim_feed(FEED+"&redirect=external") is None
     assert reader.bonim_feed(FEED)==data.decode()
     assert handle.get.call_count==2
 

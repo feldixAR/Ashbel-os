@@ -21,7 +21,7 @@ DOCUMENT_ID = "1jb3OHxdSBFy5iQWste3L9qfcPW3hODoC7QZbropkydo"
 DOCS_SCOPE = "https://www.googleapis.com/auth/documents.readonly"
 DRIVE_SCOPE = "https://www.googleapis.com/auth/drive.readonly"
 _MAX_RESPONSE_BYTES = 750_000
-_MAX_TEXT_CHARS = 48_000  # full policy including 10ג; never truncate
+_MAX_TEXT_CHARS = 96_000  # bounded entire canonical policy; never truncate
 _EXPECTED_TITLE = "אסיף אלומיניום"
 
 
@@ -154,7 +154,8 @@ def load_governing_spec():
             return _export_via_drive(info)
         doc = json.loads(b"".join(chunks))
         text = _text_from_document(doc)
-        if (not _EXPECTED_TITLE in doc.get("title", "")
+        if (doc.get("documentId", DOCUMENT_ID) != DOCUMENT_ID
+                or not _EXPECTED_TITLE in doc.get("title", "")
                 or not 3000 <= len(text) <= _MAX_TEXT_CHARS
                 or "9. הרשאות וסיכונים" not in text
                 or "11א. מבחן סיום מחייב" not in text):

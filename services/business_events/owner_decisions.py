@@ -28,7 +28,7 @@ def marketing_plan(context):
             "outreach_authorized": False, "spend_authorized": False}
 
 
-def owner_tasks(context):
+def owner_tasks(context, *, outstanding=()):
     """Separate internal task dates from real calendar appointments."""
     from datetime import date
     groups={"today":[],"overdue":[],"pending":[],"new":[]}
@@ -58,10 +58,70 @@ def owner_tasks(context):
             "status":_public_text(row.get("status") or "לא אומת",100),
             "owner":_public_text(row.get("owner") or "לא אומת",80),
             "due_date":deadline.isoformat() if deadline else None})
+    for item in outstanding:
+        ref=item.get("ref")
+        if not ref or ref in seen:
+            continue
+        seen.add(ref)
+        try:
+            deadline=date.fromisoformat(item.get("due_date"))
+        except (TypeError,ValueError):
+            deadline=None
+        group="overdue" if deadline and deadline<day else "today" if deadline==day else "pending"
+        groups[group].append(item)
     return groups
 
 
-def project_candidate(row):
+def outstanding_public_tasks(day):
+    """Read prior audited candidate tasks from existing event history; no shadow queue.
+    Prior-day missing input remains a stale internal verification task, not a new lead.
+    """
+    from datetime import date
+    from services.business_events.runtime import tenant
+    from services.storage.db import get_session
+    from services.storage.models.business_event import BusinessEventModel
+    if not day:
+        return []
+    date.fromisoformat(day)
+    found={}
+    with get_session() as session:
+        rows=(session.query(BusinessEventModel).filter(
+            BusinessEventModel.business_id==tenant(),
+            BusinessEventModel.source=="scheduled_management",
+            BusinessEventModel.source_event_id.like("daily-plan:%"),
+            BusinessEventModel.source_event_id<=f"daily-plan:{day}",
+            BusinessEventModel.status.in_(("analyzed","review_required")))
+            .order_by(BusinessEventModel.source_event_id.desc()).yield_per(50))
+        for event in rows:
+            output=event.output or {}
+            research=output.get("public_opportunity_research") or {}
+            if not ((output.get("independent_auditor") or {}).get("passed")
+                    and (research.get("projection_audit") or {}).get("passed")
+                    and research.get("canonical_snapshot_sha256")==output.get("source_fingerprint")):
+                continue
+            candidates={r.get("internal_task",{}).get("id"):r for r in research.get("candidates",[]) if r.get("internal_task")}
+            for task in (output.get("ceo_decision") or {}).get("public_opportunity_tasks",[]):
+                candidate=candidates.get(task.get("id"))
+                if not candidate:
+                    continue
+                ident=candidate.get("opportunity_id") or opportunity_identity(candidate)
+                try:
+                    due=date.fromisoformat(task["internal_due"]).isoformat()
+                except (ValueError,TypeError,KeyError):
+                    continue
+                old=found.get(ident)
+                if old:
+                    old["due_date"]=min(old["due_date"],due)
+                    continue
+                stale=event.source_event_id!=f"daily-plan:{day}"
+                found[ident]={"ref":task["id"],"opportunity_id":ident,"subject":_public_text(task.get("subject"),100),
+                  "next_action":("אמת מחדש את הצורך והראיות לפני קידום; " if stale else "")+_public_text(task.get("next_action"),200),
+                  "status":"HOLD — ראיה מיום קודם" if stale else candidate.get("phase1_decision","HOLD"),
+                  "owner":_public_text(task.get("owner"),80),"due_date":due,"event_id":event.id}
+    return [task for ident,task in found.items() if opportunity_decision(ident)!="REJECT"]
+
+
+def project_candidate(row, *, event_id=None, council=None):
     """One owner-visible decision projection shared by chat and scheduled overview."""
     fields=("opportunity_id","project_name","city","revenue_axis","source_url","phase1_decision","next_action",
             "evidence_status","ready_for_approval","phase1_qa_task_id","project_stage","published_date",
@@ -76,12 +136,40 @@ def project_candidate(row):
     projected["likelihood_reason"]=projected.get("likelihood_reason") or (
         "ראיה נוכחית ונבדקה טיוטה; סיכויי סגירה טרם נמדדו" if row.get("ready_for_approval")
         else "חסרות ראיות לקידום; סיכויי סגירה טרם נמדדו")
-    if row.get("ready_for_approval"):
+    ident=projected.get("opportunity_id")
+    current=opportunity_decision_record(ident) if isinstance(ident,str) and re.fullmatch(r"[0-9a-f]{64}",ident) else None
+    if current:
+        projected.update(owner_decision=current["decision"], rejection_reason=current.get("reason"),
+                         decision_at=current.get("decided_at"),decision_event_id=current.get("event_id"))
+    if current and current.get("decision")=="REJECT":
+        projected.update(phase1_decision="REJECT",ready_for_approval=False,
+                         next_action="נדחתה על ידי הבעלים; פתיחה מחדש מחייבת החלטה מפורשת")
+    elif current and current.get("decision")=="REOPENED" and row.get("owner_decision")!="REOPENED":
+        projected.update(phase1_decision="HOLD",ready_for_approval=False,
+                         next_action="נפתחה מחדש; נדרש אימות עדכני מחדש")
+    if projected.get("ready_for_approval"):
         projected["approval_draft"]=row.get("approval_draft")
+    projected["event_id"]=event_id
+    commercial=row.get("commercial_evidence") or {}
+    projected["commercial_evidence"]={k:commercial.get(k) for k in (
+        "kind","scope_of_decision","open_questions","deferred_before_commitment","tender_eligibility_verified",
+        "scenario_margin_ils_ex_vat","estimated_profit_ils","verified_actual_profit","binding_quote")}
+    projected["commercial_evidence"]["supplier_references"]=[
+        {k:r.get(k) for k in ("ref","source_reference","scope_and_terms")} for r in commercial.get("supplier_evidence",[])[:2]]
+    if council and council.get("status") in {"native_phase1_review_audited","native_hold_review_audited"}:
+        finding=next((x for x in council.get("decisions",[]) if x.get("opportunity_id")==ident),{})
+        projected["council_decision"]={k:finding.get(k) for k in ("decision","alternatives","chosen_action","reason","department_questions")}
+        projected["council_findings"]=[]
+        for phase in ("round_one","round_two"):
+            for role,packet in (council.get(phase) or {}).items():
+                record=next((x for x in packet.get("phase1_findings",[]) if x.get("opportunity_id")==ident),None)
+                if record:
+                    projected["council_findings"].append({"role":role,"round":phase,"assessment":record.get("assessment"),
+                        "open_questions":record.get("open_questions"),"peer_questions":record.get("peer_questions")})
     return projected
 
 
-def overview(context, spec):
+def overview(context, spec, *, outstanding=()):
     source = context.get("dashboard_metrics") or {}
     review = context.get("lead_review") or {}
     if (context.get("health") != "read_ok" or not context.get("snapshot_sha256")
@@ -149,7 +237,7 @@ def overview(context, spec):
                 experiment=experiment,
                 measure="לתעד מקור, פניות עם תוכנית, הצעות, סגירות ורווח אחרי עלות שיווק וזמן עבודה. אם אין פנייה מתאימה בשבוע, לעצור ולשנות מסר. אין נתוני המרה מאומתים להשוואת ערוצים.",
                 draft=draft,
-                date=context.get("as_of_date_il"), revision=spec["revision"], tasks=owner_tasks(context))
+                date=context.get("as_of_date_il"), revision=spec["revision"], tasks=owner_tasks(context,outstanding=outstanding))
 
 
 def goal_progress(context, spec, priorities):
@@ -333,17 +421,44 @@ def _opportunity_memory(ident):
     return ns, str(uuid.uuid5(uuid.NAMESPACE_URL, ns + ":" + ident))
 
 
-def opportunity_decision(ident):
+def opportunity_decision_record(ident):
     from memory.memory_store import MemoryStore
-    record = MemoryStore.strict_read(*_opportunity_memory(ident))
-    return record[0].get("decision") if record else None
+    record=MemoryStore.strict_read(*_opportunity_memory(ident))
+    return record[0] if record else None
 
 
-def record_opportunity_decision(event_id, ident, action):
+def opportunity_decision(ident):
+    value=opportunity_decision_record(ident)
+    return value.get("decision") if value else None
+
+
+def rejected_opportunities():
+    """Owner's existing durable decisions, even if later scans suppress them."""
+    from memory.memory_store import MemoryStore
+    from services.business_events.runtime import get_event
+    ns,_=_opportunity_memory("")
+    results=[]
+    for record in MemoryStore.strict_list(ns).values():
+        if record.get("decision")!="REJECT":
+            continue
+        ident=record.get("opportunity_id")
+        event_id=record.get("event_id")
+        event=get_event(event_id) or {}
+        research=(event.get("output") or {}).get("public_opportunity_research") or {}
+        row=next((x for x in research.get("candidates",[]) if opportunity_identity(x)==ident),None)
+        if row:
+            results.append(project_candidate({**row,"opportunity_id":ident},event_id=event_id))
+    return results
+
+
+
+def record_opportunity_decision(event_id, ident, action, reason=None):
     """Only an authenticated, explicit owner selection on a stored candidate.
     No outreach, no CRM write, no new work item. Persist through existing memory.
     """
     import re
+    from datetime import datetime
+    from zoneinfo import ZoneInfo
     from sqlalchemy.exc import IntegrityError
     from memory.memory_store import MemoryStore
     from services.business_events.runtime import get_event
@@ -357,6 +472,8 @@ def record_opportunity_decision(event_id, ident, action):
             or not (output.get("independent_auditor") or {}).get("passed")
             or not any(opportunity_identity(c) == ident for c in research.get("candidates", []))):
         raise ValueError("opportunity_not_verified_in_event")
+    if reason is not None and (not isinstance(reason,str) or not reason.strip() or len(reason)>300):
+        raise ValueError("invalid_decision_reason")
     ns, rid = _opportunity_memory(ident)
     desired = "REJECT" if action == "reject" else "REOPENED"
     for _ in range(2):
@@ -365,7 +482,10 @@ def record_opportunity_decision(event_id, ident, action):
             break
         if action == "reopen" and (not old or old[0].get("decision") != "REJECT"):
             raise ValueError("opportunity_not_rejected")
-        value = {"decision": desired, "opportunity_id": ident, "event_id": event_id}
+        value = {"decision": desired, "opportunity_id": ident, "event_id": event_id,
+                 "reason":reason.strip() if reason else "החלטת בעלים — סיבה לא נמסרה",
+                 "decided_at":datetime.now(ZoneInfo("Asia/Jerusalem")).isoformat(),
+                 **({"previous_rejection":{k:old[0].get(k) for k in ("reason","decided_at","event_id")}} if action=="reopen" and old else {})}
         if old:
             if MemoryStore.strict_cas(ns, rid, old[1], value):
                 break
@@ -377,7 +497,7 @@ def record_opportunity_decision(event_id, ident, action):
                 continue
     if opportunity_decision(ident) != desired:
         raise RuntimeError("opportunity_decision_not_verified")
-    return {"opportunity_id": ident, "decision": desired, "outreach_authorized": False}
+    return {**opportunity_decision_record(ident), "outreach_authorized": False}
 
 
 def phase1_commercial_evidence(candidate, context):
@@ -467,6 +587,8 @@ def phase1_collect_evidence(candidate, context, pricing):
     # Capacity must be the relevant *existing*, version-bound qualified
     # supplier record, not a generic global boolean or a new customer note.
     records = []
+    manufacturers=[]
+    installers=[]
     for item in context.get("actions", []):
         evidence = item.get("evidence") or {}
         note = item.get("history") or ""
@@ -477,12 +599,17 @@ def phase1_collect_evidence(candidate, context, pricing):
             or not re.fullmatch(r"'תור עבודה'!A[1-9]\d*:H[1-9]\d*", evidence.get("range", ""))
             or not evidence.get("source_reference")
             or evidence.get("note_sha256") != hashlib.sha256(note.encode()).hexdigest()
-            or re.search(r"לא אומת|לא זמין|לא כשיר|חסר|ממתין|לא כולל התקנה|התקנה אינה כלולה|ללא התקנה|ייצור בלבד|(?:כל )?הקיבולת תפוסה|אין קיבולת פנויה|אין צוות התקנה|אין אפשרות לקבל מקדמה|תשלום רק \d+ יום לאחר מסירה", note)):
+            or re.search(r"לא אומת|לא זמין|לא כשיר|חסר|ממתין|(?:כל )?הקיבולת תפוסה|אין קיבולת פנויה|אין צוות התקנה|אין אפשרות לקבל מקדמה|תשלום רק \d+ יום לאחר מסירה", note)):
             continue
         relevant = (re.search(r"בתים פרטיים|בית פרטי", note) if axis == "private_homes"
                     else re.search(r"בנייני מגורים|דירות", note) if axis == "residential_buildings"
-                    else re.search(r"שותפי הפניה|אדריכלים|פיקוח בנייה", note))
-        if not relevant or not re.search(r"ייצור\s*(?:ו|כולל\s+)התקנה", note):
+                    else re.search(r"שותפי הפניה|אדריכלים|פיקוח בנייה|בתים פרטיים|בית פרטי|בנייני מגורים", note))
+        if not relevant:
+            continue
+        production_only=bool(re.search(r"ייצור בלבד|ללא התקנה|לא כולל התקנה|התקנה אינה כלולה|מפעל ייצור",note))
+        installation_only=bool(re.search(r"התקנה בלבד|מתקין עצמאי|צוות התקנה נפרד|קבלן התקנות",note))
+        combined=bool(re.search(r"ייצור\s*(?:ו|כולל\s+)התקנה",note)) and not production_only
+        if not (combined or production_only or installation_only):
             continue
         if axis == "residential_buildings":
             units = candidate.get("recorded_units")
@@ -495,12 +622,25 @@ def phase1_collect_evidence(candidate, context, pricing):
                 continue
             if units is None:
                 deferred.append("building_unit_count_and_capacity_before_bid")
-        records.append({"ref": evidence["range"], "note_sha256": evidence["note_sha256"],
-                        "source_reference": _public_text(evidence["source_reference"], 180),
-                        "scope_and_terms": _public_text(note, 600)})
+        rec={"ref":evidence["range"],"note_sha256":evidence["note_sha256"],
+             "source_reference":_public_text(evidence["source_reference"],180),
+             "scope_and_terms":_public_text(note,600),"capability":"combined" if combined else "manufacturing" if production_only else "installation"}
+        if combined:
+            records.append(rec)
+        elif production_only and not installation_only:
+            manufacturers.append(rec)
+        elif installation_only and not production_only:
+            installers.append(rec)
+    modular=next(((m,i) for m in manufacturers for i in installers
+                  if m["ref"]!=i["ref"] and m["source_reference"]!=i["source_reference"]),None)
+    if not records and modular:
+        records.extend(modular)
+        deferred.append("match_factory_installation_schedule_and_scope_before_commitment")
     if context.get("capacity_state") != "confirmed" or not records:
         gap("procurement", "verified_relevant_supplier_capacity")
         gap("operations", "installation_scope_and_capacity")
+    if records:
+        deferred.append("aggregate_load_before_commitment")
     # References can establish a reason to investigate, not net profitability.
     # A price gap between source quotes is explicitly *not* an estimated margin.
     refs = []
@@ -520,19 +660,23 @@ def phase1_collect_evidence(candidate, context, pricing):
             gap("sales", "referral_upfront_commitment")
         else:
             deferred.append("referral_terms_before_any_agreement")
-    elif not refs and not baseline:
+    elif not refs and not baseline and not modular:
         gap("finance", "comparable_historical_price_reference")
+    elif not refs and not baseline and modular:
+        deferred.append("verify_scope_equivalent_factory_and_installer_prices_before_commitment")
     elif not refs:
         deferred.append("historical_product_portfolio_only_no_candidate_price")
     # No initial capital/commitment: verify a source-recorded payment policy.
     feasible = [r for r in records if re.search(r"מקדמה.{0,35}לפני.{0,15}(?:רכש|ייצור)", r["scope_and_terms"])
                 and re.search(r"יתרה.{0,25}(?:מסירה|התקנה)", r["scope_and_terms"])]
-    if not feasible:
+    if modular and not all(r in feasible for r in modular):
+        deferred.append("verify_combined_payment_order_and_cashflow_before_commitment")
+    elif not feasible:
         gap("finance", "verified_payment_policy_and_cashflow_constraints")
     # All-in cost remains a gap unless current proof exists. For an initial
     # inquiry only, a compatible historical spread and verified capacity/terms
     # justify gathering the exact specification, not pre-approving the job.
-    if axis != "referral_partners" and not refs and not baseline:
+    if axis != "referral_partners" and not refs and not baseline and not modular:
         gap("strategy", "evidence_for_economic_screening")
     actions = {
         "current_public_invitation": "לאמת הזמנה עדכנית וערוץ עסקי במקור",
@@ -556,7 +700,9 @@ def phase1_collect_evidence(candidate, context, pricing):
             "portfolio_references": (customer[:1] + supply[:1]) if axis != "referral_partners" else [],
             "scope_of_decision": "request_information_only", "tender_eligibility_verified": False if tender else None,
             "deferred_before_commitment": list(dict.fromkeys(deferred)),
-            "supplier_evidence": feasible[:2] or records[:2],
+            "supplier_evidence": records[:2] if modular else feasible[:2] or records[:2],
+            "capacity_scope":"general_fit_not_reserved", "aggregate_availability_verified":False,
+            "capacity_reserved":False,
             "open_questions": questions, "estimated_profit_ils": None,
             "verified_actual_profit": False, "binding_quote": False,
             "next_action": next_action}
@@ -667,13 +813,24 @@ def phase1_approval_packet(research, context):
     import hashlib
     import json
     eligible = []
+    def compact_commercial(value):
+        # The material digest still binds the full result. Avoid repeating
+        # invariant no-reservation policy in every candidate's model packet;
+        # deferred aggregate-load and modular evidence remain explicit.
+        out=dict(value)
+        for key,constant in (("capacity_scope","general_fit_not_reserved"),("aggregate_availability_verified",False),("capacity_reserved",False)):
+            if out.get(key)==constant:
+                out.pop(key,None)
+        if isinstance(out.get("supplier_evidence"),list):
+            out["supplier_evidence"]=[{k:v for k,v in r.items() if not (k=="capability" and v=="combined")} for r in out["supplier_evidence"]]
+        return out
     for row in research.get("candidates", []):
         if (row.get("phase1_decision") != "QUALIFIED" or not row.get("commercial_evidence")
                 or not row.get("approval_draft") or not row.get("contact_route", {}).get("permission_verified")):
             continue
         eligible.append({**{k:row.get(k) for k in ("opportunity_id", "project_name", "city", "revenue_axis", "source_url",
             "source_sha256", "source_checked_at", "scope_evidence", "contact_route", "commercial_evidence", "approval_draft",
-            "phase1_pending_since")}, "phase1_qa_material_sha256":phase1_material_digest(row,(context.get("governing_spec") or {}).get("revision"))})
+            "phase1_pending_since")}, "commercial_evidence":compact_commercial(row["commercial_evidence"]), "phase1_qa_material_sha256":phase1_material_digest(row,(context.get("governing_spec") or {}).get("revision"))})
     if not eligible:
         return None
     # One existing QA budget. Rotate channel priority by the business date,

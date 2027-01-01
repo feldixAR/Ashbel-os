@@ -13,6 +13,19 @@ COLUMNS = ("id", "city", "region", "type", "size_sqm", "stage", "needs", "update
 SAFE_FIELD = re.compile(r"[א-תA-Za-z .,'\u05f3\u05f4()/-]{1,80}")
 
 
+def advertised_feed_url(value):
+    """Only the exact public map path and optional single bounded cache version."""
+    from urllib.parse import urlsplit, urljoin, urlunsplit
+    if not isinstance(value,str) or len(value)>500 or any(c.isspace() for c in value):
+        raise ValueError("invalid_public_map_feed")
+    u=urlsplit(urljoin(ROOT,value))
+    if (u.scheme!="https" or u.netloc!="www.bonim-beisrael.com" or u.fragment
+            or not re.fullmatch(r"/wp-content/uploads/[0-9/]+/projects-map[A-Za-z0-9_-]*\.csv",u.path)
+            or (u.query and not re.fullmatch(r"v=[A-Za-z0-9_-]{1,40}",u.query))):
+        raise ValueError("invalid_public_map_feed")
+    return urlunsplit((u.scheme,u.netloc,u.path,u.query,""))
+
+
 def _hash(value):
     return hashlib.sha256(json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
 

@@ -1618,7 +1618,7 @@ def _web_evidence(response, status, source, context):
                 "research": public_research.get("research"),
                 "source_performance":public_research.get("source_performance"),
                 "screened_candidates": len(public_research.get("candidates", [])),
-                "candidates": [project_candidate(row)
+                "candidates": [project_candidate(row,event_id=eid,council=public_research.get("phase1_council"))
                     for row in public_research.get("candidates", []) if row.get("opportunity_id")],
                 "owner_rejected_count": public_research.get("owner_rejected_count", 0),
                 "revenue_axis_coverage": public_research.get("revenue_axis_coverage", {}),

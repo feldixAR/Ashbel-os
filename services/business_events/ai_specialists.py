@@ -177,7 +177,7 @@ def _invoke_model(name, system, prompt, max_tokens=360, timeout=7, *, structured
     return result if getattr(result, "provider", None) else result.strip()
 
 
-def _rules_excerpt(text, budget=4000):
+def _rules_excerpt(text, budget=4000, *, phase1=False):
     # Prefer permission and acceptance sections from the live policy, then
     # relevant management rules. Fixed cap avoids sending the entire document.
     sections = re.split(r"(?m)(?=^\s*\d+[א-ת]?\.\s+)", text)
@@ -187,6 +187,15 @@ def _rules_excerpt(text, budget=4000):
         return next((i for i, keyword in enumerate(priority) if keyword in heading),
                     len(priority))
     selected, remaining = [], budget
+    # Keep permission/acceptance excerpts in the identical overall budget;
+    # reserve room for the current phase-1 section when reviewing its packet.
+    if phase1:
+        active=next((x for x in sections if x.lstrip().startswith("6א.")), "")
+        if active:
+            excerpt=active.strip()[:budget//2]
+            selected.append(excerpt)
+            remaining-=len(excerpt)+1
+            sections=[x for x in sections if x is not active]
     for section in sorted(sections, key=rank):
         if remaining <= 0:
             break
@@ -350,7 +359,7 @@ def _payload(event, context):
         "spec_revision": rules.get("revision"),
         "rules_excerpt": _rules_excerpt(str(rules.get("text") or ""),
                                         budget=OWNER_RULES_CHARS if event.get("source_ref") ==
-                                        "ashbelos:owner-console" else 4000)
+                                        "ashbelos:owner-console" else 4000, phase1=bool(phase1_packet))
             if rules.get("health") == "read_ok" else "",
         "scope": (event.get("facts") or {}).get("review_scope"),
         "owner_question": str((event.get("facts") or {}).get("owner_question") or "")[:1800 if event.get("source_ref") == "ashbelos:owner-console" else 650],

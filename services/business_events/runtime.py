@@ -602,7 +602,7 @@ def process_event(event_id, context=None, clock=None):
                                 tasks[task_id]["next_action"] = evidence["next_action"]
                                 # Preserve the original due-date provenance, with
                                 # a single source-bound task and a fresh audit.
-                                row["internal_task"] = {**tasks[task_id], "internal_due": row["internal_task"]["internal_due"]}
+                                row["internal_task"] = dict(tasks[task_id])
                         proof = audit_public_task_projection(context, public_research, list(tasks.values()), previous_dates)
                         public_research["projection_audit"] = proof
                         if not proof["passed"]:

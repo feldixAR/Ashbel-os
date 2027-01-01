@@ -339,13 +339,14 @@ def owner_overview():
             return _failure("נדרשת התחברות.", 401)
         from api.routes.owner_chat import load_business_context
         from services.integrations.governing_spec import load_governing_spec
-        from services.business_events.owner_decisions import overview
+        from services.business_events.owner_decisions import overview, rejected_opportunities, outstanding_public_tasks
         from scheduler.management_review import read_daily_management_result
-        result = overview(load_business_context(), load_governing_spec())
+        context=load_business_context()
+        result = overview(context, load_governing_spec(),outstanding=outstanding_public_tasks(context.get("as_of_date_il")))
         # Reuse the persisted event; no model, source research, write or new scheduler.
         from services.business_events.openai_pilot import budget_snapshot
         from services.integrations.calendar import read_owner_day
-        return _response({**result, "calendar": read_owner_day(result["date"]), "daily_management_result": read_daily_management_result(),
+        return _response({**result, "rejected_opportunities":rejected_opportunities(), "calendar": read_owner_day(result["date"]), "daily_management_result": read_daily_management_result(),
                           "pilot_budget": budget_snapshot()})
     except Exception:
         return _failure("לא ניתן לאמת את נתוני ההנהלה או את סעיף 10ג. נסה לרענן.", 503)
@@ -467,10 +468,10 @@ def owner_opportunity_decision():
         if not _auth(mutate=True):
             return _failure("נדרשת התחברות מאומתת.", 401)
         data = request.get_json(silent=True) or {}
-        if not isinstance(data, dict) or set(data) != {"event_id", "opportunity_id", "action"}:
+        if not isinstance(data, dict) or not {"event_id","opportunity_id","action"}.issubset(data) or set(data)-{"event_id","opportunity_id","action","reason"}:
             return _failure("החלטה לא תקינה.", 400)
         from services.business_events.owner_decisions import record_opportunity_decision
-        result = record_opportunity_decision(data["event_id"], data["opportunity_id"], data["action"])
+        result = record_opportunity_decision(data["event_id"], data["opportunity_id"], data["action"], data.get("reason"))
         return _response(result)
     except ValueError:
         return _failure("המועמדות או ההחלטה לא אומתו.", 409)

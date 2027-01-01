@@ -84,6 +84,7 @@ def _existing_receipt(row, scope):
             error.receipt_reused = True
             error.direct_revalidation_status = (direct or {}).get("status") if isinstance(direct, dict) else None
             error.structured_source_failure = (direct or {}).get("structured_source_failure") if isinstance(direct, dict) else None
+            error.alum_tender_coverage=(direct or {}).get("alum_tender_coverage",[]) if isinstance(direct,dict) else []
             raise error
     raise ProviderAccessBlocked("public_research_already_attempted_current_scope")
 
@@ -172,6 +173,7 @@ def research_once(areas, today, fetch, *, axis="all", can_fetch=None, revalidate
                                    metadata["searched_at"], reused=False)
         exc.direct_revalidation_status = direct.get("status")
         exc.structured_source_failure = direct.get("structured_source_failure")
+        exc.alum_tender_coverage=direct.get("alum_tender_coverage",[])
         raise
     data = {**receipt, "signals": [s for s in receipt["signals"] if _public_signal(s)],
             "consulted_urls": sorted(receipt["consulted_urls"]),
@@ -234,7 +236,8 @@ def _restore_direct(data, reason, trace, searched_at, *, reused):
             "direct_source_lineage": data.get("source_lineage", {}),
             "direct_discovery_digests": data.get("new_source_digests", []),
             "direct_attempts": data.get("attempts", []),
-            "related_sources_for_permission_review":data.get("related_sources_for_permission_review",[])}
+            "related_sources_for_permission_review":data.get("related_sources_for_permission_review",[]),
+            "alum_tender_coverage":data.get("alum_tender_coverage",[])}
 
 
 def _signal_digest(signal):
@@ -341,7 +344,7 @@ def _extract_direct_signal(page, url, areas, today, axis):
         else:
             return None
     def labelled_date(pattern):
-        match = re.search(pattern + r"\s*[:：-]?\s*(\d{4}-\d{2}-\d{2}|\d{2}[./]\d{2}[./]\d{4})", excerpt, re.I)
+        match = re.search(pattern + r"\s*[:：-]?\s*(\d{4}-\d{2}-\d{2}|\d{1,2}[./]\d{1,2}[./]\d{4})", excerpt, re.I)
         if not match:
             return ""
         raw = match.group(1)
@@ -351,7 +354,7 @@ def _extract_direct_signal(page, url, areas, today, axis):
         except ValueError:
             return ""
     published = labelled_date(r"(?:פורסם(?: בתאריך)?|תאריך פרסום|published(?: on)?)")
-    due = labelled_date(r"(?:מועד אחרון(?: להגשה)?|מועד הגשה|הגשת הצעות עד|deadline)")
+    due = labelled_date(r"(?:מועד אחרון(?: להגשה)?|מועד הגשה|הגשת הצעות עד|הגשה עד|deadline)")
     if kind != "referral_partner" and not published:
         return None
     if published and (dt.date.fromisoformat(published) > today or (today - dt.date.fromisoformat(published)).days > 90):
@@ -571,6 +574,7 @@ def revalidate_previous_sources(areas, today, axis, *, deadline, verify=None, di
 
     direct_read = False
     related_sources = set()
+    alum_coverage=[]
     if direct_slot and deadline - time.monotonic() > 1:
         # Only roots from the exact approved allowlist and same-host URLs
         # observed on those pages previously; no broad scraping or new host.
@@ -598,7 +602,32 @@ def revalidate_previous_sources(areas, today, axis, *, deadline, verify=None, di
                 continue
             direct_read = True
             related_sources.update(d for d in page.get("related_source_domains",[]) if isinstance(d,str) and re.fullmatch(r"[a-z0-9.-]+",d))
+            alum_cards=page.get("alum_tender_cards")
+            if isinstance(alum_cards,list):
+                eligible_cards=set()
+                counts={"listed_cards":len(alum_cards),"outside_areas":0,"outside_scope":0,"deadline_expired_or_unverified":0,"eligible_detail_review":0}
+                for card in alum_cards:
+                    if _city(card.get("city","")) not in allowed_cities:
+                        counts["outside_areas"]+=1;continue
+                    match=re.fullmatch(r"הגשה עד\s+(\d{1,2}\.\d{1,2}\.\d{4})",card.get("deadline_text",""))
+                    try:
+                        due=dt.datetime.strptime(match.group(1),"%d.%m.%Y").date()
+                    except (AttributeError,ValueError):
+                        counts["deadline_expired_or_unverified"]+=1;continue
+                    if due<=today or not re.search(r"נותרו",card.get("remaining","")):
+                        counts["deadline_expired_or_unverified"]+=1;continue
+                    text=" ".join(card.get(k,"") for k in ("title","description","issuer_scope"))
+                    if axis!="residential_buildings" or not (re.search(r"מגורים|דירות",text) and re.search(r"אלומיניום",text) and re.search(r"חלונ|תריס|ויטרינ|דלת",text)):
+                        counts["outside_scope"]+=1;continue
+                    if permitted(card.get("url")):
+                        eligible_cards.add(card["url"]);counts["eligible_detail_review"]+=1
+                alum_coverage.append({"source":url,"counts":counts,"status":"listed_cards_screened_not_official_rfq",
+                                      "official_documents_verified":False})
+            else:
+                eligible_cards=None
             for link, label in page.get("links", []):
+                if eligible_cards is not None and re.search(r"/aluminum-tenders/tender-[a-f0-9]+$",link) and link not in eligible_cards:
+                    continue
                 if (permitted(link) and (not source_focus or urlsplit(link).hostname == urlsplit(url).hostname)
                         and re.search(r"מכרז|רכש|ספק|פרויקט|בניי|אדריכל|פיקוח|שותפ|tender|vendor|project|architect|construction" +
                                       (r"|אודות|שירותים|about|services" if axis == "referral_partners" else ""), label, re.I)):
@@ -622,14 +651,19 @@ def revalidate_previous_sources(areas, today, axis, *, deadline, verify=None, di
               else "previous_sources_not_currently_verified" if candidates
               else "direct_sources_no_qualified_evidence" if direct_read
               else "direct_sources_unavailable" if direct_slot else "no_previous_source_evidence")
-    if source_focus and not validated and not structured and direct_read:
-        status = ("focused_scan_partial" if remaining_urls or any(a["status"]=="unavailable" for a in attempts)
-                  else "focused_no_new_material_evidence")
+    if not validated and not structured and direct_read:
+        partial=bool(remaining_urls or any(a["status"]=="unavailable" for a in attempts))
+        if source_focus:
+            status="focused_scan_partial" if partial else "focused_no_new_material_evidence"
+        else:
+            status="direct_scan_partial_no_qualified" if partial else "direct_sources_checked_no_qualified"
     result = {"status": status}
     if remaining_urls:
         result["direct_scan_partial"] = True
     if related_sources:
         result["related_sources_for_permission_review"] = sorted(related_sources)
+    if alum_coverage:
+        result["alum_tender_coverage"]=alum_coverage
     if attempts or links:
         result.update(attempts=attempts, links=links)
     if structured_failure:

@@ -135,3 +135,117 @@ def test_focus_receipt_reused_is_not_new_discovery(monkeypatch):
     assert second["revenue_axis_coverage"]["private_homes"]["new_discovery_completed"] is False
     assert first["source_performance"]["actual_profit"] is None
     assert first["source_performance"]["current_source_funnel"]
+
+
+def test_reject_reload_history_and_reopen_no_stale_ready():
+    from services.storage.db import create_all_tables,get_session
+    from services.storage.models.business_event import BusinessEventModel
+    from services.business_events.runtime import tenant
+    from services.business_events.owner_decisions import (opportunity_identity,record_opportunity_decision,
+        rejected_opportunities,project_candidate)
+    create_all_tables()
+    eid=str(uuid.uuid4())
+    row={"project_name":"fixture-"+eid,"city":"פתח תקווה","revenue_axis":"private_homes",
+         "phase1_decision":"READY_FOR_APPROVAL","ready_for_approval":True,"approval_draft":"fixture"}
+    ident=opportunity_identity(row);row["opportunity_id"]=ident
+    with get_session() as session:
+        session.add(BusinessEventModel(id=eid,business_id=tenant(),source="test",source_event_id=eid,
+            event_type="source.snapshot",source_ref="fixture",occurred_at="2030-01-01",fingerprint="b"*64,
+            facts={},status="analyzed",output={"independent_auditor":{"passed":True},
+                "public_opportunity_research":{"status":"screened_read_only","projection_audit":{"passed":True},"candidates":[row]}}))
+    result=record_opportunity_decision(eid,ident,"reject","לא תואם תכולה")
+    assert result["reason"]=="לא תואם תכולה" and result["decided_at"]
+    projection=project_candidate(row,event_id=eid)
+    assert projection["phase1_decision"]=="REJECT" and not projection["ready_for_approval"] and "approval_draft" not in projection
+    history=next(x for x in rejected_opportunities() if x["opportunity_id"]==ident)
+    assert history["decision_event_id"]==eid and history["rejection_reason"]=="לא תואם תכולה"
+    record_opportunity_decision(eid,ident,"reopen")
+    reopened=project_candidate(row,event_id=eid)
+    assert reopened["phase1_decision"]=="HOLD" and not reopened["ready_for_approval"]
+    assert not any(x["opportunity_id"]==ident for x in rejected_opportunities())
+
+
+def test_prior_hold_remains_single_outstanding_task_when_day2_empty():
+    from services.storage.db import create_all_tables,get_session
+    from services.storage.models.business_event import BusinessEventModel
+    from services.business_events.runtime import tenant
+    from services.business_events.owner_decisions import opportunity_identity,outstanding_public_tasks
+    create_all_tables()
+    eid=str(uuid.uuid4());task_id="d"*64
+    row={"project_name":"fixture-hold-"+eid,"city":"פתח תקווה","revenue_axis":"private_homes","phase1_decision":"HOLD",
+         "internal_task":{"id":task_id}}
+    ident=opportunity_identity(row);row["opportunity_id"]=ident
+    def add(slot,rows,tasks):
+        eventid=str(uuid.uuid4())
+        with get_session() as session:
+            session.add(BusinessEventModel(id=eventid,business_id=tenant(),source="scheduled_management",
+                source_event_id="daily-plan:"+slot,event_type="source.snapshot",source_ref="fixture",
+                occurred_at=slot+"T07:30:00+02:00",fingerprint="a"*64,facts={},status="analyzed",
+                output={"source_fingerprint":"b"*64,"independent_auditor":{"passed":True},
+                        "public_opportunity_research":{"status":"screened_read_only","projection_audit":{"passed":True},
+                            "canonical_snapshot_sha256":"b"*64,"candidates":rows},
+                        "ceo_decision":{"public_opportunity_tasks":tasks}}))
+    add("2037-01-01",[row],[{"id":task_id,"internal_due":"2037-01-01","subject":row["project_name"],
+              "owner":"sales","next_action":"verify real aluminum need"}])
+    add("2037-01-02",[],[])
+    outstanding=outstanding_public_tasks("2037-01-02")
+    groups=owner_tasks({"as_of_date_il":"2037-01-02","snapshot_sha256":"fixture"},outstanding=outstanding)
+    matching=[r for r in groups["overdue"] if r.get("opportunity_id")==ident]
+    assert len(matching)==1 and matching[0]["due_date"]=="2037-01-01"
+    assert "HOLD" in matching[0]["status"]
+
+
+def test_actual_alum_card_schema_isolates_outside_scope(monkeypatch):
+    from pathlib import Path
+    import socket,sys
+    from types import SimpleNamespace
+    from unittest.mock import MagicMock
+    from services.business_events.openai_responses import _public_page_reader
+    from services.business_events.research_receipt import revalidate_previous_sources
+    from services.storage.db import create_all_tables
+    body=(Path(__file__).parent/"fixtures/alum_tender_cards_public_redacted.html").read_bytes()
+    root="https://www.alum-il.co.il/"
+    listing=root+"aluminum-tenders"
+    session=MagicMock()
+    handle=session.return_value.__enter__.return_value
+    response=handle.get.return_value.__enter__.return_value
+    response.status_code=200;response.encoding="utf-8";response.headers={"Content-Type":"text/html"}
+    def get(url,**kwargs):
+        if url==listing: data=body
+        elif url==root: data=b'<a href="/aluminum-tenders">tender</a>'
+        else: raise AssertionError("out of scope tender detail must not be read")
+        response.iter_content.return_value=[data]
+        return handle.get.return_value
+    handle.get.side_effect=get
+    monkeypatch.setitem(sys.modules,"requests",SimpleNamespace(Session=session,RequestException=RuntimeError))
+    monkeypatch.setattr(socket,"getaddrinfo",lambda *a,**k:[(2,1,6,"",("93.184.216.34",443))])
+    monkeypatch.setenv("ASHBEL_OPPORTUNITY_ALLOWED_DOMAINS","www.alum-il.co.il")
+    create_all_tables()
+    reader=_public_page_reader(["www.alum-il.co.il"],time.monotonic()+10)
+    cards=reader(listing)["alum_tender_cards"]
+    assert len(cards)==3 and cards[0]["deadline_text"]=="הגשה עד 5.1.2027"
+    result=revalidate_previous_sources(["פתח תקווה"],dt.date(2027,1,1),"residential_buildings",
+        deadline=time.monotonic()+10,discover=True,reader=reader)
+    assert result["alum_tender_coverage"][0]["counts"]["outside_areas"]==3
+    assert not result.get("signals") and result["alum_tender_coverage"][0]["official_documents_verified"] is False
+
+
+def test_modular_verified_factory_plus_installer_only_nonbinding():
+    from services.business_events.owner_decisions import phase1_collect_evidence
+    from tests.test_public_opportunities import context
+    import hashlib
+    def supplier(i,note):
+        return {"kind":"supplier","status":"ספק כשיר","disposition":"actionable","history":note,
+          "evidence":{"range":f"'תור עבודה'!A{i}:H{i}","source_reference":f"source-{i}",
+          "snapshot_sha256":"a"*64,"note_sha256":hashlib.sha256(note.encode()).hexdigest()}}
+    maker=supplier(2,"ייצור בלבד לבנייני מגורים עד 30 דירות")
+    installer=supplier(3,"צוות התקנה נפרד לבנייני מגורים עד 30 דירות")
+    candidate={"revenue_axis":"residential_buildings","scope_evidence":"חלונות אלומיניום","recorded_units":22,
+        "contact_route":{"permission_verified":True},"internal_review_ready":True,"source_url":"https://example.test/"}
+    ctx={**context(),"capacity_state":"confirmed","actions":[maker,installer]}
+    result=phase1_collect_evidence(candidate,ctx,None)
+    assert not result["open_questions"] and len(result["supplier_evidence"])==2
+    assert not result["capacity_reserved"] and not result["aggregate_availability_verified"]
+    assert result["estimated_profit_ils"] is None and not result["binding_quote"]
+    result=phase1_collect_evidence(candidate,{**ctx,"actions":[maker]},None)
+    assert result["open_questions"]["procurement"]

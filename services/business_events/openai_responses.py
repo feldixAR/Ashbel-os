@@ -404,11 +404,51 @@ def _public_page_reader(domains, deadline):
                 if self.anchor is not None:
                     self.anchor[1].append(data)
 
+    class AlumTenderCards(HTMLParser):
+        """Isolate only source's documented li > tender-link cards; no RFQ claims."""
+        def __init__(self):
+            super().__init__(convert_charrefs=True)
+            self.in_li=False
+            self.card=None
+            self.capture=None
+            self.cards=[]
+        def handle_starttag(self,tag,attrs):
+            attrs=dict(attrs)
+            if tag=="li":
+                self.in_li=True
+            if tag=="a" and self.in_li and re.fullmatch(r"/aluminum-tenders/tender-[a-f0-9]+",attrs.get("href","")):
+                self.card={"href":attrs["href"],"headings":[],"paragraphs":[],"spans":[]}
+            if self.card is not None and tag in {"h3","p","span"}:
+                if tag=="span" and self.capture and self.capture[0]=="p":
+                    # City/deadline paragraph includes span text; keep them separate.
+                    self.capture=("span",[])
+                else:
+                    self.capture=(tag,[])
+        def handle_data(self,data):
+            if self.capture:
+                self.capture[1].append(data)
+        def handle_endtag(self,tag):
+            if self.card is not None and self.capture and tag==self.capture[0]:
+                key={"h3":"headings","p":"paragraphs","span":"spans"}[tag]
+                self.card[key].append(norm(" ".join(self.capture[1])))
+                self.capture=None
+            if tag=="a" and self.card is not None:
+                card=self.card
+                if len(card["headings"])==1 and len(card["paragraphs"])>=2 and len(card["spans"])>=4:
+                    self.cards.append({"href":card["href"],"title":card["headings"][0],
+                        "kind":card["spans"][0],"remaining":card["spans"][1],
+                        "issuer_scope":card["paragraphs"][0],"description":card["paragraphs"][1],
+                        "deadline_text":card["spans"][-2],"city":card["spans"][-1]})
+                self.card=None;self.capture=None
+            if tag=="li":
+                self.in_li=False
+
     def norm(value):
         return " ".join(unicodedata.normalize("NFKC", str(value)).split())
 
     def fetch(raw, *, csv=False):
-        url = public_opportunity_url(raw)
+        from skills.bonim_public_map import advertised_feed_url
+        url = advertised_feed_url(raw) if csv else public_opportunity_url(raw)
         host = urlsplit(url).hostname
         if not host or not any(host == d or host.endswith("." + d) for d in domains):
             return None
@@ -465,15 +505,18 @@ def _public_page_reader(domains, deadline):
         pages[url] = {"text": norm(" ".join(parser.parts)),
                       "headings": [norm(h) for h in parser.headings],
                       "links": links, "related_source_domains": sorted(set(related_sources))}
+        if host in {"alum-il.co.il","www.alum-il.co.il"} and urlsplit(url).path.rstrip("/") == "/aluminum-tenders":
+            cards=AlumTenderCards();cards.feed(body)
+            pages[url]["alum_tender_cards"]=[{**c,"url":public_opportunity_url(urljoin(url,c["href"]))} for c in cards.cards]
         # Only the expressly loaded public map feed of this known source.
         # No script execution or generalized hidden endpoint probing.
         if url == "https://www.bonim-beisrael.com/":
             feeds = set(re.findall(r"var\s+CSV_URL\s*=\s*['\"]([^'\"]+)['\"]", body))
             if len(feeds) == 1:
                 try:
-                    feed = public_opportunity_url(urljoin(url, feeds.pop()))
-                    if (urlsplit(feed).hostname == host and
-                            re.fullmatch(r"/wp-content/uploads/[0-9/]+/projects-map[^/]*\.csv", urlsplit(feed).path)):
+                    from skills.bonim_public_map import advertised_feed_url
+                    feed = advertised_feed_url(feeds.pop())
+                    if urlsplit(feed).hostname == host:
                         pages[url]["public_map_feed"] = feed
                 except (ValueError, TypeError):
                     pass
@@ -642,6 +685,8 @@ def screen_live_opportunities(context, areas, *, timeout=45, axis="all", source_
                 failure_receipts[target]["provider_trace"] = exc.trace
             if getattr(exc, "direct_revalidation_status", None):
                 failure_receipts[target]["direct_revalidation_status"] = exc.direct_revalidation_status
+            if getattr(exc,"alum_tender_coverage",None):
+                failure_receipts[target]["alum_tender_coverage"]=exc.alum_tender_coverage
             if getattr(exc, "structured_source_failure", None):
                 failure_receipts[target]["structured_source_failure"] = exc.structured_source_failure
             continue
@@ -672,6 +717,7 @@ def screen_live_opportunities(context, areas, *, timeout=45, axis="all", source_
                             **({"direct_source_lineage": research["direct_source_lineage"],
                                 "direct_discovery_digests": research.get("direct_discovery_digests", []),
                                 "direct_attempts": research.get("direct_attempts", []),
+                                "alum_tender_coverage":research.get("alum_tender_coverage",[]),
                                 "related_sources_for_permission_review": research.get("related_sources_for_permission_review",[]),
                                 "structured_source_coverage": [{k: b[k] for k in ("source_url", "status", "counts", "area_coverage", "source_sha256", "material_changed", "observed_date")} for b in research.get("structured_sources", [])]}
                                if direct_only else {})}
@@ -726,12 +772,21 @@ def screen_live_opportunities(context, areas, *, timeout=45, axis="all", source_
             result["revenue_axis_coverage"][target].update(status="focused_receipt_reused_no_new_scan",
                                                           candidate_count=0,new_discovery_completed=False)
             continue
+        read_status=failure_receipts.get(target,{}).get("direct_revalidation_status")
+        if read_status in {"direct_scan_partial_no_qualified","direct_sources_checked_no_qualified"}:
+            result["revenue_axis_coverage"][target].update(status=read_status,reason=reason,
+                candidate_count=0 if read_status=="direct_sources_checked_no_qualified" else None,
+                new_discovery_completed=False)
+            continue
         method = (receipts.get(target) or {}).get("method")
         result["revenue_axis_coverage"][target].update(
             status=("structured_source_scanned" if method == "direct_structured_scan" else
                     "direct_sources_discovered" if method == "direct_discovery" else
                     "revalidated_sources_new_discovery_blocked" if method == "direct_revalidation" else "research_blocked"),
             reason=reason, new_discovery_completed=method == "direct_discovery")
+    for target,receipt in failure_receipts.items():
+        if receipt.get("alum_tender_coverage"):
+            result["revenue_axis_coverage"][target]["alum_tender_coverage"]=receipt["alum_tender_coverage"]
     for candidate in result.get("candidates", []):
         receipt = receipts.get(candidate.get("revenue_axis")) or {}
         if receipt.get("method") in {"direct_discovery", "direct_revalidation"}:
@@ -739,6 +794,8 @@ def screen_live_opportunities(context, areas, *, timeout=45, axis="all", source_
             candidate["research_method"] = "direct_discovery" if is_new else "direct_revalidation"
             candidate["new_discovery"] = is_new
     for target, receipt in receipts.items():
+        if receipt.get("alum_tender_coverage"):
+            result["revenue_axis_coverage"][target]["alum_tender_coverage"]=receipt["alum_tender_coverage"]
         if receipt.get("structured_source_coverage"):
             result["revenue_axis_coverage"][target]["structured_source_coverage"] = receipt["structured_source_coverage"]
         if receipt.get("direct_scan_partial"):

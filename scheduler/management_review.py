@@ -369,6 +369,7 @@ def read_daily_management_result(*, runtime=None, clock=None):
             "status": entry.get("status") or "not_verified",
             "reason": entry.get("reason"),
             "candidate_count": count if type(count) is int and count >= 0 else None,
+            "alum_tender_coverage":entry.get("alum_tender_coverage",[]),
         }
     for key in ("verified_new_leads", "verified_open_rfqs"):
         count = research.get(key)
@@ -377,7 +378,7 @@ def read_daily_management_result(*, runtime=None, clock=None):
     if result["qa_passed"] and research.get("status") == "screened_read_only":
         from services.business_events.owner_decisions import project_candidate
         result["candidates"] = [
-            project_candidate(row)
+            project_candidate(row,event_id=result["event_id"],council=research.get("phase1_council"))
             for row in (research.get("candidates") or []) if isinstance(row, dict)
         ]
     return result

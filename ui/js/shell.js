@@ -277,7 +277,7 @@ const Shell = (() => {
           for (const candidate of candidates) {
             const row=add(results,'li');
             row.dataset.search=[candidate.project_name,candidate.city,candidate.revenue_axis,candidate.source_url,candidate.phase1_decision].join(' ').toLowerCase();
-            add(row,'span',candidate.project_name+' · '+candidate.city+' · '+(candidate.phase1_decision || 'HOLD')+' · '+candidate.next_action);
+            const title=add(row,'span',candidate.project_name+' · '+candidate.city+' · '+(candidate.phase1_decision || 'HOLD')+' · '+candidate.next_action);
             const evidence=add(row,'details');
             add(evidence,'summary','פרטי החלטה וראיות');
             const route=candidate.contact_route || {};
@@ -297,8 +297,24 @@ const Shell = (() => {
               ['ראיה',candidate.scope_evidence],
               ['חסרים',(candidate.phase1_missing_gates || []).join(' · ')]
             ]) add(evidence,'p',label+': '+(value || 'לא אומת'));
-            if (candidate.ready_for_approval && candidate.approval_draft) {
-              const draft=add(row,'details');
+            const council=candidate.council_decision || {};
+            const commercial=candidate.commercial_evidence || {};
+            if (council.reason) add(evidence,'p','הכרעת מנכ״ל: '+council.reason);
+            for (const alt of council.alternatives || []) add(evidence,'p','חלופה: '+alt);
+            for (const finding of candidate.council_findings || []) {
+              add(evidence,'p',finding.role+' · '+(finding.assessment || 'לא אומת'));
+              if (finding.open_questions?.length) add(evidence,'small',finding.open_questions.join(' · '));
+            }
+            for (const [role,gaps] of Object.entries(commercial.open_questions || {})) {
+              if (gaps.length) add(evidence,'p',role+': '+gaps.join(' · '));
+            }
+            if (commercial.deferred_before_commitment?.length)
+              add(evidence,'p','לפני התחייבות: '+commercial.deferred_before_commitment.join(' · '));
+            if (commercial.tender_eligibility_verified===false) add(evidence,'p','כשירות להגשת מכרז טרם אומתה.');
+            add(evidence,'p','רווח בפועל: לא אומת · ללא התחייבות');
+            let draft=null;
+            if (candidate.ready_for_approval && candidate.approval_draft && candidate.phase1_decision!=='REJECT') {
+              draft=add(row,'details');
               add(draft,'summary','טיוטה מוכנה לאישור — לא נשלחה');
               add(draft,'p',candidate.approval_draft);
             }
@@ -314,16 +330,26 @@ const Shell = (() => {
               if (desk.open) desk.close();
               composer.requestSubmit();
             };
-            const reject=add(row,'button','דחה');
-            reject.type='button';
-            let action='reject';
+            let action=candidate.phase1_decision==='REJECT'?'reopen':'reject';
+            const reason=add(row,'input'); reason.placeholder='סיבה לדחייה'; reason.maxLength=300; reason.hidden=action==='reopen';
+            const rejection=add(row,'p',candidate.rejection_reason || '');
+            const reject=add(row,'button',action==='reopen'?'נדחה — פתח מחדש':'דחה');
+            reject.type='button'; focus.hidden=action==='reopen';
             reject.onclick=async()=> {
+              if(action==='reject' && !reason.value.trim()) { reason.focus();return; }
               reject.disabled=true;
-              const response=await API.ownerOpportunityDecision({event_id:eventId,opportunity_id:candidate.opportunity_id,action});
+              const response=await API.ownerOpportunityDecision({event_id:candidate.decision_event_id || candidate.event_id || eventId,
+                opportunity_id:candidate.opportunity_id,action,...(action==='reject'?{reason:reason.value.trim()}: {})});
               reject.disabled=false;
               if (response.success) {
-                action=action==='reject'?'reopen':'reject';
-                reject.textContent=action==='reject'?'דחה':'נדחה — פתח מחדש';
+                const rejected=action==='reject';
+                if(draft) {draft.remove();draft=null;}
+                title.textContent=candidate.project_name+' · '+candidate.city+' · '+(rejected?'REJECT':'HOLD — נדרש אימות מחדש');
+                rejection.textContent=response.data?.reason || (rejected?reason.value:'');
+                row.dataset.search += rejected?' reject':' hold';
+                action=rejected?'reopen':'reject';
+                reject.textContent=rejected?'נדחה — פתח מחדש':'דחה';
+                reason.hidden=rejected; reason.value='';focus.hidden=rejected;
               } else reject.textContent='לא אומת — נסה לבדוק';
             };
           }
@@ -368,7 +394,7 @@ const Shell = (() => {
       const labels={not_recorded:'לא נשמרה תוצאה',receipt_unavailable:'קריאת תוצאת הריצה חסומה',
         analyzed:'ניתוח נשמר',review_required:'דורש בדיקה',blocked:'חסום',retry:'ממתין להתאוששות',
         processing:'בתהליך',screened_read_only:'סינון פנימי בוצע',research_blocked:'המחקר נחסם', direct_sources_discovered:'נמצאה ראיה חדשה במקור ישיר; טעונה קידום', revalidated_sources_new_discovery_blocked:'מקורות קודמים אומתו מחדש; איתור חדש חסום',
-        focused_no_new_material_evidence:'לא נמצאה ראיה חדשה או משתנה בסריקה שבוצעה',focused_receipt_reused_no_new_scan:'תוצאה קודמת כבר נבדקה; לא נסרק שוב',focused_scan_partial:'סריקת מקור חלקית — אין מסקנה על כלל המקור',focused_source_unavailable:'המקור לא היה נגיש',not_searched_in_this_batch:'לא נסרק באצווה זו',not_verified:'לא אומת',not_applicable:'לא נדרש'};
+        direct_sources_checked_no_qualified:'נבדקה דגימת מקורות; אין ראיה כשירה בדגימה',direct_scan_partial_no_qualified:'סריקה חלקית — אין מסקנה על היעדר הזדמנויות',focused_no_new_material_evidence:'לא נמצאה ראיה חדשה או משתנה בסריקה שבוצעה',focused_receipt_reused_no_new_scan:'תוצאה קודמת כבר נבדקה; לא נסרק שוב',focused_scan_partial:'סריקת מקור חלקית — אין מסקנה על כלל המקור',focused_source_unavailable:'המקור לא היה נגיש',not_searched_in_this_batch:'לא נסרק באצווה זו',not_verified:'לא אומת',not_applicable:'לא נדרש'};
       const label=x=>labels[x] || x || 'לא אומת';
       add(body,'p',r.slot+' · '+label(r.status)+' · '+(r.qa_passed?'בקרת ניתוח אומתה':'בקרת ניתוח לא אומתה'),'deskNote');
       add(body,'small','מחקר: '+label(r.research_status)+(r.research_reason?' · '+label(r.research_reason):''));
@@ -376,6 +402,7 @@ const Shell = (() => {
         const item=r.axes?.[axis] || {};
         const count=Number.isInteger(item.candidate_count)?' · '+item.candidate_count+' מועמדויות':'';
         add(body,'p',name+': '+label(item.status)+count+(item.reason?' · '+item.reason:''));
+        for(const record of item.alum_tender_coverage || []) add(body,'small','ALUM: '+record.counts.listed_cards+' נבדקו · '+record.counts.outside_areas+' מחוץ לאזור · מסמכים רשמיים לא אומתו');
       }
       if (r.verified_open_rfqs!=null) add(body,'p','בקשות מחיר פתוחות שאומתו: '+r.verified_open_rfqs);
       if (r.verified_new_leads!=null) add(body,'p','לידים חדשים שאומתו: '+r.verified_new_leads);
@@ -408,6 +435,7 @@ const Shell = (() => {
         add(body,'p',data.action,'deskNote');
         dayAgenda(data);
         dailyManagement(data);
+        if (data.rejected_opportunities?.length) { const history=add(body,'details'); add(history,'summary','מועמדויות שנדחו — פתיחה מחדש'); candidateCards(history,data.rejected_opportunities,null); }
         add(body,'small','מדדי יעד, כספים וגבייה בלשונית כספים.');
       }
       if (section === 'מכירות' || section === 'הנהלה') {
