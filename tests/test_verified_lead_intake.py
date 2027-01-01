@@ -189,7 +189,9 @@ class TestFirstContactDraftApproval(unittest.TestCase):
         from services.integrations.verified_lead_intake import prepare_first_contact_preview
         engine = create_engine("sqlite://")
         self.addCleanup(engine.dispose)
+        from services.storage.models.message import MessageModel
         ApprovalModel.__table__.create(engine)
+        MessageModel.__table__.create(engine)
         Session = sessionmaker(bind=engine, expire_on_commit=False)
 
         @contextmanager
@@ -222,6 +224,15 @@ class TestFirstContactDraftApproval(unittest.TestCase):
                 existing_outbound=lambda *args: False)["approval_digest"]
             self.assertEqual(self.approve(revised, record=repo.record_canonical_first_contact_draft)["status"],
                              "blocked")
+            updated=self.approve(revised, record=lambda details: repo.record_canonical_first_contact_draft(
+                details, supersedes_approval_id=first["approval_id"]))
+            self.assertEqual(updated["status"], "first_contact_draft_approval_recorded")
+            self.assertNotEqual(updated["approval_id"],first["approval_id"])
+            self.assertEqual(self.approve(record=lambda details: repo.record_canonical_first_contact_draft(
+                details,supersedes_approval_id=updated["approval_id"]))["status"], "blocked")
             with isolated() as session:
-                self.assertEqual(session.query(ApprovalModel).count(), 1)
-                self.assertEqual(session.query(ApprovalModel).one().details["draft_body"], "Fixture only")
+                self.assertEqual(session.query(ApprovalModel).count(), 2)
+                old=session.get(ApprovalModel,first["approval_id"])
+                self.assertEqual(old.details["draft_body"], "Fixture only")
+                self.assertEqual(old.status,"superseded")
+                self.assertEqual(session.get(ApprovalModel,updated["approval_id"]).status,"approved")

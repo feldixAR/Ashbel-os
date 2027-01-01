@@ -75,7 +75,7 @@ def _existing_receipt(row, scope):
             direct = data.get("direct_revalidation")
             if isinstance(direct, dict) and direct.get("status") in {"verified_previous_sources", "verified_direct_sources", "structured_source_scanned"}:
                 return _restore_direct(direct, reason, data.get("provider_trace"),
-                                       data.get("searched_at"), reused=True)
+                                       data.get("continued_at") or data.get("searched_at"), reused=True)
             if isinstance(data.get("provider_trace"), dict) and reason.startswith("openai_research_"):
                 from services.business_events.openai_responses import ProviderResponseError
                 error = ProviderResponseError(data["provider_trace"], reason)
@@ -85,8 +85,90 @@ def _existing_receipt(row, scope):
             error.direct_revalidation_status = (direct or {}).get("status") if isinstance(direct, dict) else None
             error.structured_source_failure = (direct or {}).get("structured_source_failure") if isinstance(direct, dict) else None
             error.alum_tender_coverage=(direct or {}).get("alum_tender_coverage",[]) if isinstance(direct,dict) else []
+            error.remaining_url_count=(direct or {}).get("remaining_url_count") if isinstance(direct,dict) else None
+            error.direct_attempt_count=len((direct or {}).get("attempts",[])) if isinstance(direct,dict) and isinstance(direct.get("attempts",[]),list) else None
             raise error
     raise ProviderAccessBlocked("public_research_already_attempted_current_scope")
+
+
+# Only an explicit no-provider admission outcome is eligible. A provider
+# response error or an uncertain, running receipt is never retried here.
+_DIRECT_CONTINUATION_REASONS = {
+    "openai_pilot_lifetime_limit", "public_research_source_focus_direct_only",
+    "openai_plan_access_pending", "openai_pilot_durable_budget_unavailable",
+    "openai_pilot_budget_ledger_unverified", "openai_research_not_enabled",
+    "openai_provider_not_configured", "openai_pilot_model_not_allowed",
+    "public_research_time_budget_exhausted",
+}
+_DIRECT_PARTIAL_STATES = {"direct_scan_partial_no_qualified", "focused_scan_partial"}
+
+
+def _direct_continuation_allowed(row, scope):
+    if row.type != TYPE or row.input_data != scope or row.status != "failed":
+        return False
+    data = row.output_data or {}
+    if (not isinstance(data, dict) or data.get("reason") not in _DIRECT_CONTINUATION_REASONS
+            or data.get("provider_trace")):
+        return False
+    direct = data.get("direct_revalidation") or {}
+    if (not isinstance(direct, dict) or direct.get("status") not in _DIRECT_PARTIAL_STATES
+            or direct.get("continuation_stalled") is True):
+        return False
+    # Pre-existing receipts did not persist remaining_url_count. Permit one
+    # reconstruction from their exact attempts/hints; thereafter a zero
+    # count is terminal (some sources may still be unavailable).
+    remaining = direct.get("remaining_url_count")
+    return remaining is None or type(remaining) is int and remaining > 0
+
+
+def _continue_direct_receipt(ident, scope, generation, previous, revalidate):
+    """Resume only direct evidence I/O using the already claimed receipt.
+
+    Preserve the original provider admission reason and timestamp. The claim
+    is exclusive; an interrupted continuation remains running and is never
+    automatically repeated. The paid fetch callback is not reachable.
+    """
+    from services.storage.db import get_session
+    from services.storage.models.task import TaskModel
+    metadata = dict(previous)
+    try:
+        direct = revalidate()
+        if not isinstance(direct, dict):
+            raise ValueError("invalid_direct_continuation")
+    except Exception:
+        with get_session() as session:
+            row = session.get(TaskModel, ident)
+            checkpoint = (row.output_data or {}).get("direct_revalidation", {}) if row else {}
+        # Unknown interruption must not create a loop of network reads.
+        direct = {**checkpoint, "status": "direct_revalidation_unavailable"}
+    if direct.get("status") in _DIRECT_PARTIAL_STATES:
+        old = metadata.get("direct_revalidation") or {}
+        def attempted_ids(value):
+            return {a.get("id") for a in value.get("attempts", []) if isinstance(a, dict)}
+        if not attempted_ids(direct) - attempted_ids(old):
+            # An empty/expired bounded window is not progress. Leave truthful
+            # partial coverage, but don't loop on the same unchanged cursor.
+            direct["continuation_stalled"] = True
+    metadata["direct_revalidation"] = direct
+    metadata["continued_at"] = dt.datetime.now(dt.timezone.utc).isoformat()
+    with get_session() as session:
+        row = session.get(TaskModel, ident)
+        if (row is None or row.type != TYPE or row.status != "running"
+                or row.input_data != scope or row.retry_count != generation):
+            raise ProviderAccessBlocked("public_research_receipt_unverified") from None
+        row.output_data = metadata
+        row.status = "failed"
+    reason = metadata["reason"]
+    if direct.get("status") in {"verified_previous_sources", "verified_direct_sources", "structured_source_scanned"}:
+        return _restore_direct(direct, reason, metadata.get("provider_trace"),
+                               metadata["continued_at"], reused=False)
+    exc = ProviderAccessBlocked(reason)
+    exc.direct_revalidation_status = direct.get("status")
+    exc.structured_source_failure = direct.get("structured_source_failure")
+    exc.alum_tender_coverage = direct.get("alum_tender_coverage", [])
+    exc.remaining_url_count = direct.get("remaining_url_count")
+    exc.direct_attempt_count = len(direct.get("attempts", [])) if isinstance(direct.get("attempts", []), list) else None
+    raise exc
 
 
 def research_once(areas, today, fetch, *, axis="all", can_fetch=None, revalidate=None, prefer_direct=False, source_focus=None):
@@ -94,21 +176,37 @@ def research_once(areas, today, fetch, *, axis="all", can_fetch=None, revalidate
 
     Exact area/domain/model/prompt/day matches are reusable. The next local day
     permits fresh research so new opportunities can appear. An uncertain
-    in-flight or failed search is not retried automatically under the pilot.
+    in-flight or failed paid search is never retried. A proven admission-denied
+    partial direct scan may continue unvisited URLs in the same receipt.
     """
     from services.storage.db import get_session
     from services.storage.models.task import TaskModel
     from sqlalchemy.exc import IntegrityError
     ident, scope = _identity(areas, today, axis, source_focus=source_focus)
+    resuming = None
     try:
         with get_session() as session:
             row = session.get(TaskModel, ident)
             if row is not None:
-                return _existing_receipt(row, scope)
-            if can_fetch is not None and not can_fetch():
-                raise ProviderAccessBlocked("public_research_time_budget_exhausted")
-            session.add(TaskModel(id=ident, type=TYPE, action="public_research",
-                                  input_data=scope, status="running", max_retries=0))
+                if (revalidate is None or not _direct_continuation_allowed(row, scope)
+                        or (can_fetch is not None and not can_fetch())):
+                    return _existing_receipt(row, scope)
+                previous = dict(row.output_data)
+                generation = row.retry_count
+                # CAS on the existing attempt generation and status; don't
+                # compare JSON columns (PostgreSQL JSON has no equality).
+                changed = session.query(TaskModel).filter_by(
+                    id=ident, type=TYPE, status="failed", retry_count=generation).update(
+                    {TaskModel.status: "running", TaskModel.retry_count: generation + 1},
+                    synchronize_session=False)
+                if changed != 1:
+                    raise ProviderAccessBlocked("public_research_already_attempted_current_scope")
+                resuming = (generation + 1, previous)
+            else:
+                if can_fetch is not None and not can_fetch():
+                    raise ProviderAccessBlocked("public_research_time_budget_exhausted")
+                session.add(TaskModel(id=ident, type=TYPE, action="public_research",
+                                      input_data=scope, status="running", max_retries=0))
     except IntegrityError:
         # Another worker claimed before this transaction committed. Do not bill.
         with get_session() as session:
@@ -116,6 +214,8 @@ def research_once(areas, today, fetch, *, axis="all", can_fetch=None, revalidate
             if row is not None:
                 return _existing_receipt(row, scope)
         raise ProviderAccessBlocked("public_research_already_attempted_current_scope") from None
+    if resuming is not None:
+        return _continue_direct_receipt(ident, scope, *resuming, revalidate)
     from services.business_events.openai_responses import ProviderResponseError
     direct_first = None
     if prefer_direct and revalidate is not None:
@@ -174,6 +274,8 @@ def research_once(areas, today, fetch, *, axis="all", can_fetch=None, revalidate
         exc.direct_revalidation_status = direct.get("status")
         exc.structured_source_failure = direct.get("structured_source_failure")
         exc.alum_tender_coverage=direct.get("alum_tender_coverage",[])
+        exc.remaining_url_count=direct.get("remaining_url_count")
+        exc.direct_attempt_count=len(direct.get("attempts",[])) if isinstance(direct.get("attempts",[]),list) else None
         raise
     data = {**receipt, "signals": [s for s in receipt["signals"] if _public_signal(s)],
             "consulted_urls": sorted(receipt["consulted_urls"]),
@@ -231,6 +333,7 @@ def _restore_direct(data, reason, trace, searched_at, *, reused):
                        "direct_structured_scan" if data["status"] == "structured_source_scanned" else "direct_revalidation"),
             "structured_sources": structured,
             "direct_scan_partial": data.get("direct_scan_partial", False),
+            "remaining_url_count": data.get("remaining_url_count"),
             "discovery_blocked_reason": reason,
             "partial_tool_receipt": False, "direct_revalidation_status": data["status"],
             "direct_source_lineage": data.get("source_lineage", {}),
@@ -415,6 +518,25 @@ def revalidate_previous_sources(areas, today, axis, *, deadline, verify=None, di
     allowed_cities = service_area_keys(areas)
     candidates, history, hints, known, scopes = {}, {}, {}, {}, {}
     previous_structured = None
+    current_id, current_scope = _identity(areas, today, axis, source_focus=source_focus)
+    current_direct = {}
+    with get_session() as session:
+        current = session.get(TaskModel, current_id)
+        if (current is not None and current.input_data == current_scope and current.type == TYPE
+                and current.status == "running" and current.retry_count > 0
+                and (current.output_data or {}).get("reason") in _DIRECT_CONTINUATION_REASONS):
+            current_direct = (current.output_data or {}).get("direct_revalidation") or {}
+    if current_direct.get("status") not in _DIRECT_PARTIAL_STATES:
+        current_direct = {}
+    # Resume exact same-day attempted identities and observed links first. A
+    # failed or uncertain read does not become eligible again in this run.
+    for item in current_direct.get("attempts", []):
+        if isinstance(item,dict) and re.fullmatch(r"[0-9a-f]{64}",str(item.get("id",""))):
+            history[item["id"]] = (today.isoformat(), item.get("status"))
+    for hint in current_direct.get("links", []):
+        if (isinstance(hint,dict) and permitted(hint.get("url")) and permitted(hint.get("parent"))
+                and (not source_focus or urlsplit(hint["url"]).hostname == urlsplit(hint["parent"]).hostname)):
+            hints.setdefault(hint["url"],hint["parent"])
     for days in range(0, 8):
         for candidate_axis in (axis, "all"):
             for revision in (PROMPT_REVISION, "three-revenue-channels-v3"):
@@ -492,7 +614,10 @@ def revalidate_previous_sources(areas, today, axis, *, deadline, verify=None, di
                     candidates.setdefault(sig_id, (candidate, urls, origin))
                 except (ValueError, TypeError):
                     continue
-    attempts, links, validated, lineage, checks, consulted, new_digests = [], [], [], {}, {}, set(), []
+    attempts = [{"id": item["id"], "status": item.get("status")} for item in current_direct.get("attempts", [])
+                if isinstance(item,dict) and item.get("id") in history]
+    links = [{"url":url,"parent":parent} for url,parent in hints.items()] if current_direct else []
+    validated, lineage, checks, consulted, new_digests = [], {}, {}, set(), []
     ident, _ = _identity(areas, today, axis, source_focus=source_focus)
     # Reserve direct discovery capacity only for configured domains (the
     # public reader rejects private DNS); old callers can use revalidation only.
@@ -508,6 +633,8 @@ def revalidate_previous_sources(areas, today, axis, *, deadline, verify=None, di
         last, state = history.get(key, ("", ""))
         # Failed/uncertain evidence is not tried again on the immediately
         # following day unless its material identity changes.
+        if current_direct and last == today.isoformat():
+            return False
         return bool(source_focus) or not last or (today - dt.date.fromisoformat(last)).days > (1 if state != "verified" else 0)
     def checkpoint(key, status):
         if attempts and attempts[-1]["id"] == key:
@@ -517,9 +644,10 @@ def revalidate_previous_sources(areas, today, axis, *, deadline, verify=None, di
         _direct_checkpoint(areas, today, axis, attempts, links, source_focus)
     shared_reader = reader or (_public_page_reader(domains, deadline) if discover else None)
     structured = []
-    structured_failure = None
+    structured_failure = current_direct.get("structured_source_failure")
     from skills.bonim_public_map import ROOT, scan
-    if discover and axis == "private_homes" and permitted(ROOT) and shared_reader is not None and hasattr(shared_reader, "bonim_feed"):
+    if (discover and axis == "private_homes" and permitted(ROOT) and shared_reader is not None
+            and hasattr(shared_reader, "bonim_feed") and not structured_failure):
         try:
             page = shared_reader(ROOT)
             feed = page.get("public_map_feed") if page else None
@@ -534,7 +662,7 @@ def revalidate_previous_sources(areas, today, axis, *, deadline, verify=None, di
                 consulted.update((ROOT, feed))
         except (ValueError, TypeError, OSError):
             structured_failure = "public_map_feed_invalid"
-    def validate(signal, urls, origin, new=False, actual_reader=None):
+    def validate(signal, urls, origin, new=False, actual_reader=None, *, fresh_extraction=False):
         result = ((verify or _verify_public_sources)([signal], urls, domains, deadline, reader=actual_reader)
                   if actual_reader is not None and verify is None
                   else (verify or _verify_public_sources)([signal], urls, domains, deadline))
@@ -549,9 +677,24 @@ def revalidate_previous_sources(areas, today, axis, *, deadline, verify=None, di
             return False
         if source_focus and not new:
             return False
-        if any(_source_identity(s) == _source_identity(signal) for s in validated):
-            return False
-        validated.append(signal)
+        duplicate = next((idx for idx, old in enumerate(validated)
+                          if _source_identity(old) == _source_identity(signal)), None)
+        if duplicate is not None:
+            old = validated[duplicate]
+            # Historical evidence can still appear verbatim inside a page with
+            # new terms appended. If the exact fresh extraction is materially
+            # different, it supersedes the older excerpt; otherwise the first
+            # historical validation would mask current terms and reuse stale QA.
+            if not fresh_extraction or material_evidence_signature(old) == material_evidence_signature(signal):
+                return False
+            old_digest = _signal_digest(old)
+            validated[duplicate] = signal
+            lineage.pop(old_digest, None)
+            checks.pop(old_digest, None)
+            if old_digest in new_digests:
+                new_digests.remove(old_digest)
+        else:
+            validated.append(signal)
         lineage[digest] = origin
         checks[digest] = check
         consulted.update(urls)
@@ -572,9 +715,9 @@ def revalidate_previous_sources(areas, today, axis, *, deadline, verify=None, di
         ok = validate(signal, urls, origin, actual_reader=shared_reader)
         checkpoint(key, "verified" if ok else "unverified")
 
-    direct_read = False
-    related_sources = set()
-    alum_coverage=[]
+    direct_read = any(a["status"] == "no_qualified_direct_evidence" for a in attempts)
+    related_sources = set(current_direct.get("related_sources_for_permission_review", []))
+    alum_coverage=list(current_direct.get("alum_tender_coverage", []))
     if direct_slot and deadline - time.monotonic() > 1:
         # Only roots from the exact approved allowlist and same-host URLs
         # observed on those pages previously; no broad scraping or new host.
@@ -641,24 +784,29 @@ def revalidate_previous_sources(areas, today, axis, *, deadline, verify=None, di
             if signal:
                 origin = {"source_receipt_id": ident, "source_day": today.isoformat(),
                           "origin_direct_url": url, "origin_page_sha256": hashlib.sha256(page["text"].encode()).hexdigest()}
-                ok = validate(signal, {url}, origin, new=material_evidence_signature(signal) != known.get(_source_identity(signal)), actual_reader=shared_reader)
+                ok = validate(signal, {url}, origin, new=material_evidence_signature(signal) != known.get(_source_identity(signal)),
+                              actual_reader=shared_reader, fresh_extraction=True)
             checkpoint(key, "verified" if ok else "no_qualified_direct_evidence")
         remaining_urls = [url for url in options if url not in visited and eligible(url_key(url))]
     else:
-        remaining_urls = roots if direct_slot else []
+        remaining_urls = [url for url in dict.fromkeys([*hints,*roots])
+                          if eligible(_signal_digest({"direct_url": url}))] if direct_slot else []
     status = ("verified_direct_sources" if new_digests else "verified_previous_sources" if validated
               else "structured_source_scanned" if structured
               else "previous_sources_not_currently_verified" if candidates
               else "direct_sources_no_qualified_evidence" if direct_read
               else "direct_sources_unavailable" if direct_slot else "no_previous_source_evidence")
-    if not validated and not structured and direct_read:
-        partial=bool(remaining_urls or any(a["status"]=="unavailable" for a in attempts))
+    unavailable = any(a["status"] in {"unavailable", "attempted"} for a in attempts)
+    partial = bool(remaining_urls or unavailable)
+    if not validated and not structured and (direct_read or remaining_urls):
         if source_focus:
             status="focused_scan_partial" if partial else "focused_no_new_material_evidence"
         else:
             status="direct_scan_partial_no_qualified" if partial else "direct_sources_checked_no_qualified"
     result = {"status": status}
-    if remaining_urls:
+    if discover:
+        result["remaining_url_count"] = len(remaining_urls)
+    if partial and discover:
         result["direct_scan_partial"] = True
     if related_sources:
         result["related_sources_for_permission_review"] = sorted(related_sources)

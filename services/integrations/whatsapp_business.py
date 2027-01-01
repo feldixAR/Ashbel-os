@@ -210,6 +210,10 @@ class WhatsAppBusinessClient:
         body = ""
         if msg.get("type") == "text":
             body = msg.get("text", {}).get("body", "")
+        elif msg.get("type") == "document":
+            doc=msg.get("document")
+            # Caption is signed provider text. File data remains separate.
+            body=doc.get("caption", "") if isinstance(doc,dict) else ""
         return WAEvent(
             event_type="message",
             phone=msg.get("from", ""),

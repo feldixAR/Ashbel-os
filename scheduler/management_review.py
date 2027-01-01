@@ -333,12 +333,8 @@ def read_daily_management_result(*, runtime=None, clock=None, project_event_id=N
             from services.business_events import runtime
         if project_event_id is not None:
             event = runtime.get_event(project_event_id)
-            facts = (event or {}).get("facts") or {}
-            if (not event or event.get("source") != "scheduled_management"
-                    or facts.get("review_scope") != "prospecting"
-                    or not re.fullmatch(r"[0-9a-f]{32}", str(facts.get("project_request_id") or ""))
-                    or event.get("source_event_id") != f"project-review:{facts['project_request_id']}"
-                    or facts.get("request_slot") != slot):
+            from services.business_events.runtime import prospecting_event_slot
+            if not event or prospecting_event_slot(event) != slot:
                 return result
         else:
             event = runtime.get_source_event("scheduled_management", f"daily-plan:{slot}")
@@ -370,6 +366,26 @@ def read_daily_management_result(*, runtime=None, clock=None, project_event_id=N
     coverage = research.get("revenue_axis_coverage") or {}
     if not isinstance(coverage, dict):
         coverage = {}
+    # Use only the event's historical admission receipts. Do not read or
+    # reserve the current ledger from this dashboard or imply actual billing.
+    from services.business_events.openai_pilot import public_guard_diagnostic
+    metadata = research.get("research") or {}
+    if not isinstance(metadata, dict):
+        metadata = {}
+    for when in ("before", "after"):
+        guard = public_guard_diagnostic(metadata.get(f"pilot_guard_{when}_research"))
+        if guard is not None:
+            result[f"pilot_guard_{when}_research"] = guard
+    axis_receipts = metadata.get("axis_receipts") or {}
+    failure_receipts = metadata.get("axis_failure_receipts") or {}
+    if not isinstance(axis_receipts, dict):
+        axis_receipts = {}
+    if not isinstance(failure_receipts, dict):
+        failure_receipts = {}
+    def known_count(value):
+        return value if type(value) is int and 0 <= value <= 10**7 else None
+    def known_bool(value):
+        return value if type(value) is bool else None
     for axis in axes:
         entry = coverage.get(axis) or {}
         if not isinstance(entry, dict):
@@ -377,7 +393,35 @@ def read_daily_management_result(*, runtime=None, clock=None, project_event_id=N
         count = entry.get("candidate_count")
         if entry.get("status") in {"research_blocked", "not_searched_in_this_batch", "not_verified"}:
             count = None
+        receipt = axis_receipts.get(axis) or {}
+        failure = failure_receipts.get(axis) or {}
+        if not isinstance(receipt, dict):
+            receipt = {}
+        if not isinstance(failure, dict):
+            failure = {}
+        # A count of direct attempts is not a count of eligible sources or
+        # actual paid requests. Missing receipt data stays unknown.
+        attempts = entry.get("direct_attempt_count", failure.get("direct_attempt_count"))
+        if attempts is None and isinstance(receipt.get("direct_attempts"), list):
+            attempts = len(receipt["direct_attempts"])
+        remaining = entry.get("remaining_url_count", failure.get("remaining_url_count",
+                    receipt.get("remaining_url_count")))
+        if failure:
+            reported_calls = failure.get("observed_tool_calls")
+            if reported_calls is None and failure.get("reason") in {
+                    "openai_pilot_lifetime_limit", "openai_plan_access_pending",
+                    "openai_pilot_model_not_allowed", "openai_pilot_durable_budget_unavailable",
+                    "openai_pilot_budget_ledger_unverified", "public_research_time_budget_exhausted",
+                    "public_research_direct_evidence_preferred", "public_research_source_focus_direct_only"}:
+                reported_calls = 0
+        else:
+            reported_calls = receipt.get("search_calls")
         result["axes"][axis] = {
+            "direct_attempt_count": known_count(attempts),
+            "remaining_url_count": known_count(remaining),
+            "direct_scan_partial": known_bool(entry.get("direct_scan_partial", receipt.get("direct_scan_partial"))),
+            "receipt_reused": known_bool(receipt.get("receipt_reused", failure.get("receipt_reused"))),
+            "observed_tool_calls": known_count(reported_calls),
             "status": entry.get("status") or "not_verified",
             "reason": entry.get("reason"),
             "candidate_count": count if type(count) is int and count >= 0 else None,
@@ -387,7 +431,10 @@ def read_daily_management_result(*, runtime=None, clock=None, project_event_id=N
         count = research.get(key)
         result[key] = count if type(count) is int and count >= 0 else None
     # Expose internal tasks only as recorded candidates, not contacts or leads.
-    if result["qa_passed"] and research.get("status") == "screened_read_only":
+    candidate_audit = (project_event_id is None or
+                       ((research.get("projection_audit") or {}).get("passed")
+                        and research.get("canonical_snapshot_sha256") == output.get("source_fingerprint")))
+    if result["qa_passed"] and candidate_audit and research.get("status") == "screened_read_only":
         from services.business_events.owner_decisions import project_candidate
         result["candidates"] = [
             project_candidate(row,event_id=result["event_id"],council=research.get("phase1_council"))
@@ -395,3 +442,18 @@ def read_daily_management_result(*, runtime=None, clock=None, project_event_id=N
         ]
     return result
 
+
+
+def read_project_prospecting_result(*, runtime=None, clock=None):
+    """Overlay a scoped verified discovery in the dashboard, never rerun it."""
+    if runtime is None:
+        from services.business_events import runtime
+    instant = clock or datetime.now(ZoneInfo("Asia/Jerusalem"))
+    slot = instant.astimezone(ZoneInfo("Asia/Jerusalem")).date().isoformat()
+    try:
+        event_id = runtime.latest_project_prospecting_event(slot)
+    except Exception:
+        return None
+    if not event_id:
+        return None
+    return read_daily_management_result(runtime=runtime, clock=instant, project_event_id=event_id)

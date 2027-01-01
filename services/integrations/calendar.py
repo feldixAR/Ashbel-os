@@ -344,11 +344,16 @@ class CalendarService:
                         .get("asif_crm_task_id") not in (None, event.task_id)):
                     return EventResult(success=False, mode="api",
                                        error="calendar_event_identity_mismatch")
+                if (event.task_id.startswith("phase2-meeting:")
+                        and existing.get("extendedProperties", {}).get("private", {}).get("asif_crm_task_id")!=event.task_id):
+                    # Never adopt/update a manually-created or unmarked event
+                    # as a separately approved exact customer-agreed meeting.
+                    return EventResult(success=False,mode="api",error="calendar_agreement_existing_identity_conflict")
                 # The work queue supplies a date, not an agreed hour or a
                 # replacement for the owner's calendar history. Apply this
                 # protection on every reconciliation, including stable IDs.
                 if (event.task_id.startswith("ASIF:work_queue:")
-                        or event_id != body["id"]):
+                        or (event_id != body["id"] and not event.task_id.startswith("phase2-meeting:"))):
                     body["summary"] = existing.get("summary") or event.title
                     previous = existing.get("description") or ""
                     body["description"] = (

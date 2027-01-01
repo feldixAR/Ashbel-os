@@ -326,3 +326,145 @@ def test_direct_extraction_requires_current_explicit_demand_and_official_identit
     p={"headings":["אודותינו"],"text":"חברת בדיקה להנדסה הינה חברה לניהול פרויקטים ברעננה פנייה עסקית"}
     partner=_extract_direct_signal(p,"https://example.test/about",area,day,"referral_partners")
     assert partner and partner["project_name"]=="חברת בדיקה להנדסה"
+
+
+def test_partial_direct_receipt_continues_only_unvisited_public_links(monkeypatch):
+    """Same-day partial admission denial is a cursor, never a paid retry."""
+    import time
+    from datetime import datetime,timedelta,timezone
+    from services.business_events.research_receipt import revalidate_previous_sources,_signal_digest,_identity
+    from services.storage.db import get_session
+    from services.storage.models.task import TaskModel
+    create_all_tables()
+    monkeypatch.setenv("ASHBEL_OPPORTUNITY_ALLOWED_DOMAINS", "continuation-fixture.test")
+    root="https://continuation-fixture.test/"
+    url=root+"project"
+    areas=["פתח תקווה"]
+    day=date(2032,1,1)
+    axis="private_homes"
+    # Controlled monotonic clock exhausts only first bounded read; never sleep
+    # or contact a live domain. Second run receives a new bounded window.
+    clock=[100.0]
+    calls=[]
+    def read(site):
+        calls.append(site)
+        clock[0]+=2
+        if site==root:
+            return {"headings":["פרויקטים"],"text":"פרויקטים","links":[(url,"פרויקט חדש")]}
+        if site==url:
+            name="פרויקט בית בדיקה"
+            return {"headings":[name],"text":f"{name} פתח תקווה בית פרטי בשלב שלד דרושים חלונות אלומיניום. פורסם {day.isoformat()}. פנייה עסקית.","links":[]}
+        return None
+    def verify(signals, consulted, domains, deadline):
+        return {_signal_digest(s): {"status":"verified_current_page","source_url":s["source_url"],
+                    "checked_at": datetime.combine(day,datetime.min.time(),timezone.utc).isoformat()}
+                    for s in signals}
+    def continue_with(window):
+        return revalidate_previous_sources(areas,day,axis,deadline=clock[0]+window,
+            discover=True,reader=read,verify=verify)
+    denied=Mock(side_effect=ProviderAccessBlocked("openai_pilot_lifetime_limit"))
+    with monkeypatch.context() as mp:
+        mp.setattr(time,"monotonic",lambda:clock[0])
+        with pytest.raises(ProviderAccessBlocked) as blocked:
+            research_once(areas,day,denied,axis=axis,revalidate=lambda:continue_with(2))
+        assert blocked.value.direct_revalidation_status=="direct_scan_partial_no_qualified"
+        assert blocked.value.remaining_url_count==2
+        assert blocked.value.direct_attempt_count==1
+        assert calls==[root]
+        receipt=research_once(areas,day,denied,axis=axis,revalidate=lambda:continue_with(10))
+        assert receipt["method"]=="direct_discovery" and not receipt["reused"]
+        assert receipt["signals"][0]["source_url"]==url
+        assert receipt["search_calls"]==0 and receipt["remaining_url_count"]==0
+        assert calls.count(root)==1 and calls.count(url)==1
+        assert len(receipt["direct_attempts"])==len({a["id"] for a in receipt["direct_attempts"]})
+        before=list(calls)
+        replay=research_once(areas,day,denied,axis=axis,revalidate=lambda:continue_with(10))
+        assert replay["reused"] and calls==before
+    denied.assert_called_once()
+    ident,_=_identity(areas,day,axis)
+    with get_session() as s:
+        row=s.get(TaskModel,ident)
+        assert row.status=="failed" and row.retry_count==1
+        assert row.output_data["reason"]=="openai_pilot_lifetime_limit"
+        assert row.output_data.get("continued_at")
+
+
+def test_partial_direct_without_unvisited_urls_stays_terminal(monkeypatch):
+    create_all_tables()
+    monkeypatch.setenv("ASHBEL_OPPORTUNITY_ALLOWED_DOMAINS", "no-unvisited.test")
+    areas=["אריאל"]
+    day=date(2032,1,1)
+    denied=Mock(side_effect=ProviderAccessBlocked("openai_pilot_lifetime_limit"))
+    direct=Mock(return_value={"status":"direct_scan_partial_no_qualified","remaining_url_count":0,
+                             "attempts":[{"id":"a"*64,"status":"unavailable"}]})
+    for _ in range(3):
+        with pytest.raises(ProviderAccessBlocked) as blocked:
+            research_once(areas,day,denied,axis="private_homes",revalidate=direct)
+        assert blocked.value.remaining_url_count==0
+        assert blocked.value.direct_attempt_count==1
+    denied.assert_called_once(); direct.assert_called_once()
+
+
+def test_unpadded_israeli_date_retains_exact_current_tender_evidence():
+    import datetime as dt,time
+    from services.business_events.research_receipt import _extract_direct_signal
+    from services.business_events.openai_responses import _verify_public_sources
+    from engines.lead_acquisition_engine import review_public_opportunities
+    from skills.public_demand import public_date_evidenced
+    from zoneinfo import ZoneInfo
+    today=dt.datetime.now(ZoneInfo("Asia/Jerusalem")).date()
+    due=today+dt.timedelta(days=4)
+    pub=f"{today.day}.{today.month}.{today.year}"; due_text=f"{due.day}.{due.month}.{due.year}"
+    name="מכרז פרויקט מגורים בדיקה"
+    url="https://example.test/approved"
+    area=["פתח תקווה"]
+    page={"headings":[name],"text":f"{name} פתח תקווה מגורים 22 דירות שלב שלד בקשת הצעות חלונות אלומיניום ותריסים. פורסם {pub}. הגשה עד {due_text}. פורטל ספקים מוזמנים להגיש הצעות.","links":[]}
+    ctx={"health":"read_ok","source_freshness":"verified_same_version","source_coverage":{"לידים":{"rows":1}},
+         "snapshot_sha256":"a"*64,"governing_spec":{"health":"read_ok","revision":"fixture"},"prospect_records":[],"lead_review":{"identified_records":0}}
+    sig=_extract_direct_signal(page,url,area,today,"residential_buildings")
+    assert sig and sig["deadline"]==due.isoformat()
+    checks=_verify_public_sources([sig],{url},["example.test"],time.monotonic()+3,reader=lambda _:page)
+    assert checks
+    outcome=review_public_opportunities(ctx,[sig],area,today=today,consulted_urls={url},axis="residential_buildings",source_checks=checks)
+    assert len(outcome["candidates"])==1 and not outcome["rejected"]
+    assert not outcome["sent_outreach"] and not outcome["candidates"][0]["ready_for_approval"]
+    assert public_date_evidenced("5.1.2027",dt.date(2027,1,5))
+    assert not public_date_evidenced("15.1.2027 5.1.20270 5/1.2027",dt.date(2027,1,5))
+
+
+def test_partial_direct_claim_is_single_winner_across_processes(tmp_path):
+    """A continuation uses the existing receipt claim, including contention."""
+    import os,sys,subprocess
+    from pathlib import Path
+    db=tmp_path/"receipt.db"
+    runs=tmp_path/"direct-calls"
+    env={**os.environ,"DATABASE_URL":"sqlite:///"+str(db),"ENV":"test",
+         "ASHBEL_OPPORTUNITY_ALLOWED_DOMAINS":"atomic-direct.test","RUNS":str(runs),
+         "PYTHONPATH":str(Path(__file__).resolve().parents[1])}
+    seed='''from datetime import date
+from services.storage.db import create_all_tables
+from services.business_events.research_receipt import research_once
+from routing.provider_access import ProviderAccessBlocked
+create_all_tables()
+def denied(): raise ProviderAccessBlocked("openai_pilot_lifetime_limit")
+try: research_once(["אריאל"],date(2033,1,1),denied,axis="private_homes",revalidate=lambda:{"status":"direct_scan_partial_no_qualified","remaining_url_count":1,"attempts":[{"id":"a"*64,"status":"no_qualified_direct_evidence"}]})
+except ProviderAccessBlocked: pass
+'''
+    subprocess.run([sys.executable,"-c",seed],env=env,check=True,capture_output=True,text=True,timeout=20)
+    worker='''from datetime import date
+import os,time
+from services.business_events.research_receipt import research_once
+from routing.provider_access import ProviderAccessBlocked
+def denied(): raise AssertionError("paid/admission callback forbidden")
+def direct():
+    with open(os.environ["RUNS"],"a") as f: f.write("direct\\n")
+    time.sleep(.35)
+    return {"status":"direct_scan_partial_no_qualified","remaining_url_count":0,"attempts":[{"id":"a"*64,"status":"no_qualified_direct_evidence"},{"id":"b"*64,"status":"unavailable"}]}
+try: research_once(["אריאל"],date(2033,1,1),denied,axis="private_homes",revalidate=direct)
+except ProviderAccessBlocked: pass
+'''
+    children=[subprocess.Popen([sys.executable,"-c",worker],env=env,stdout=subprocess.PIPE,stderr=subprocess.PIPE,text=True) for _ in range(4)]
+    for child in children:
+        out,err=child.communicate(timeout=25)
+        assert child.returncode==0,err
+    assert runs.read_text().splitlines()==["direct"]

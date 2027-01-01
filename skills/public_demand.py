@@ -46,3 +46,18 @@ def public_demand_status(text, kind):
         elif re.search(_COMPLETED, clause, re.I) and re.search(r"העבודה|ההתקשרות|contract|supplier", clause, re.I):
             return "contradicted"
     return "active" if positive else "unproven"
+
+
+def public_date_evidenced(text, value):
+    """Corroborate an exact calendar date in its ordinary ISO or Israeli
+    D/M/YYYY or D.M.YYYY form (zero padding optional). No partial substring or
+    unrelated numeric token can establish the date.
+    """
+    import datetime as dt
+    if not isinstance(value, dt.date):
+        return False
+    day, month, year = value.day, value.month, value.year
+    d = f"0?{day}" if day < 10 else str(day)
+    m = f"0?{month}" if month < 10 else str(month)
+    pattern = rf"(?<![0-9])(?:{re.escape(value.isoformat())}|{d}(?P<sep>[./]){m}(?P=sep){year})(?![0-9])"
+    return bool(re.search(pattern, str(text or "")))

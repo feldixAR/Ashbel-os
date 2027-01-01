@@ -222,6 +222,8 @@ def log_daily_aggregate(slot, *, project_event_id=None):
                     'not_applicable', 'processing', 'retry', 'dead_letter'}
         reasons = {'governing_spec_unavailable', 'business_execution_not_verified',
                    'openai_pilot_lifetime_limit', 'public_research_direct_evidence_preferred',
+                   'openai_pilot_durable_budget_unavailable', 'openai_pilot_budget_ledger_unverified',
+                   'openai_plan_access_pending', 'openai_pilot_model_not_allowed',
                    'public_research_unavailable', 'focused_receipt_reused_no_new_scan',
                    'no_current_verified_evidence', 'direct_sources_no_qualified_evidence',
                    'direct_sources_unavailable', 'no_previous_source_evidence',
@@ -245,6 +247,11 @@ def log_daily_aggregate(slot, *, project_event_id=None):
             axes[axis] = {'status':code(a.get('status'),statuses),
                           'reason':code(a.get('reason'),reasons),
                           'candidate_count':count(a.get('candidate_count')),
+                          'direct_attempt_count':count(a.get('direct_attempt_count')),
+                          'remaining_url_count':count(a.get('remaining_url_count')),
+                          'observed_tool_calls':count(a.get('observed_tool_calls')),
+                          'direct_scan_partial':a.get('direct_scan_partial') if type(a.get('direct_scan_partial')) is bool else None,
+                          'receipt_reused':a.get('receipt_reused') if type(a.get('receipt_reused')) is bool else None,
                           'ready_count':sum(r.get('revenue_axis')==axis and r.get('ready_for_approval') is True
                                             for r in candidates if isinstance(r,dict))
                                         if 'candidates' in result else None}
@@ -255,6 +262,12 @@ def log_daily_aggregate(slot, *, project_event_id=None):
                    'verified_open_rfqs':count(result.get('verified_open_rfqs')),
                    'qa_passed':result.get('qa_passed') is True,'axes':axes,
                    'business_acceptance':False}
+        from services.business_events.openai_pilot import public_guard_diagnostic
+        for when in ("before","after"):
+            field=f"pilot_guard_{when}_research"
+            guard=public_guard_diagnostic(result.get(field))
+            if guard is not None:
+                payload[field]=guard
         if not project_event_id or event_id is not None:
             log.warning('[Scheduler] %s %s', 'project_business_aggregate' if project_event_id else 'daily_business_aggregate',
                         json.dumps(payload,sort_keys=True))

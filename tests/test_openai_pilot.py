@@ -80,3 +80,55 @@ def test_guard_diagnostic_separates_unsettled_holds_and_settled_estimates(monkey
     rows[0].output_data["guard_micro_usd"] = "invalid"
     with pytest.raises(ProviderAccessBlocked, match="ledger_unverified"):
         openai_pilot._ledger_summary(rows)
+
+
+def test_guard_exposes_all_limits_without_changing_admission(monkeypatch):
+    monkeypatch.setattr(openai_pilot, "MAX_CALLS", 2)
+    monkeypatch.setattr(openai_pilot, "MAX_RESEARCH_CALLS", 2)
+    monkeypatch.setattr(openai_pilot, "LIMIT_MICRO_USD", 1_500_000)
+    rows = [NS(action="research", output_data={"guard_micro_usd": 850_000,"settled":False}),
+            NS(action="research", output_data={"guard_micro_usd": 21_000,"settled":True})]
+    snapshot = openai_pilot._ledger_summary(rows)
+    assert snapshot["research_admission_blocker"] == "request_count_limit"
+    assert snapshot["research_admission_blockers"] == [
+        "request_count_limit","research_count_limit","guarded_amount_limit"]
+    assert snapshot["text_admission_blockers"] == ["request_count_limit"]
+    assert snapshot["remaining_requests"] == snapshot["remaining_research_reservations"] == 0
+    assert snapshot["remaining_guard_micro_usd"] == 629_000
+    assert not snapshot["actual_billing_verified"]
+    legacy = openai_pilot.public_guard_diagnostic({"status":"verified_guard_ledger",
+        "research_admission_blocker":"research_count_limit","reservations":True,
+        "actual_billing_verified":True,"secret":"private"})
+    assert legacy["research_admission_blocker"]=="research_count_limit"
+    assert legacy["research_admission_blockers"] is None and legacy["reservations"] is None
+    assert "secret" not in legacy and legacy["actual_billing_verified"] is False
+
+
+def test_intervening_guard_exhaustion_captures_after_receipt_without_second_attempt(monkeypatch):
+    from services.business_events import research_receipt
+    from unittest.mock import Mock
+    for name,value in {"ASHBEL_OPENAI_PILOT_ENABLED":"true",
+                       "ASHBEL_SPECIALIST_PROVIDER":"openai",
+                       "ASHBEL_OPENAI_SPECIALIST_MODEL":openai_pilot.MODEL,
+                       "ASHBEL_OPPORTUNITY_ALLOWED_DOMAINS":"guard-fixture.test"}.items():
+        monkeypatch.setenv(name,value)
+    context={"health":"read_ok","source_freshness":"verified_same_version",
+             "source_coverage":{"לידים":{"rows":10}},"snapshot_sha256":"a"*64,
+             "governing_spec":{"health":"read_ok","revision":"fixture"},
+             "prospect_records":[],"lead_review":{"identified_records":0}}
+    before=openai_pilot._ledger_summary([])
+    after=openai_pilot._ledger_summary([NS(action="research",
+        output_data={"guard_micro_usd":850_000,"settled":False})]*5)
+    snapshot=Mock(side_effect=[before,after])
+    monkeypatch.setattr(openai_pilot,"budget_snapshot",snapshot)
+    claim=Mock(side_effect=ProviderAccessBlocked("openai_pilot_lifetime_limit"))
+    monkeypatch.setattr(research_receipt,"research_once",claim)
+    external=Mock(side_effect=AssertionError("network provider must not be invoked"))
+    monkeypatch.setattr(openai_responses,"research_public_opportunities",external)
+    result=openai_responses.screen_live_opportunities(context,["אריאל"],axis="private_homes")
+    assert result["reason"]=="openai_pilot_lifetime_limit"
+    assert result["research"]["pilot_guard_before_research"]["research_admission_blocker"] is None
+    assert result["research"]["pilot_guard_after_research"]["research_admission_blocker"]=="guarded_amount_limit"
+    assert snapshot.call_count==2
+    claim.assert_called_once()
+    external.assert_not_called()

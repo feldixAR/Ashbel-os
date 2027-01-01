@@ -1342,3 +1342,41 @@ def test_project_prospecting_rejects_stale_or_unverified_event_before_scan(monke
     b=rt.ingest_event(data)["id"]
     assert rt.process_event(b,context=source)["reason"]=="prospecting_request_expired"
     scan.assert_not_called()
+
+@pytest.mark.parametrize("body,expected", [
+    ("בואו נקבע פגישה","review_meeting_request"),
+    ("שלחו לי את המפרט","review_document_or_quote_request"),
+    ("מצורף מפרט","verify_document_receipt"),
+    ("לא מעוניין. אל תפנו אליי יותר.","suppress_contact"),
+])
+def test_canonical_signed_reply_drives_evidence_bound_internal_action(body, expected):
+    from services.integrations.verified_lead_intake import HEADERS, BUSINESS_PHONE, record_reply, register_reply_review
+    from services.integrations.business_source import interpret_snapshot, WORK_HEADERS
+    row=[""]*len(HEADERS)
+    row[1]="מעקב"; row[7]="לקוח סינתטי"; row[11]="היסטוריה קיימת"
+    row[12]="BIL-FIXTURE-201"; row[15]="0500000001"; row[38]="הסכמה מתועדת"
+    rows=[list(HEADERS),row]
+    receipt={"id":"synthetic-signed-stage2","sender":"972500000001","channel":"whatsapp",
+        "display_phone":BUSINESS_PHONE,"verified":True,"body":body}
+    def replace(n,old,new,expected_cells):
+        assert rows[n-1]==expected_cells
+        rows[n-1][11]=new
+        return True
+    saved=record_reply(receipt,row[12],"תקציר",lambda:rows,replace)
+    event=register_reply_review(saved,"synthetic-sheet-id",rt.ingest_event,rt.get_event)
+    assert event["review_event_readback_verified"]
+    payload={"valueRanges":[{"values":[list(HEADERS[:31]),row[:31]]},
+        {"values":[list(WORK_HEADERS),["ספק סינתטי","הכשרת ספק","2026-11-16","טרם הוכשרה חלופה","בעלים","","fixture","תפעול"],["מעקבי לידים"]]}]}
+    context=interpret_snapshot(payload,"synthetic-sheet-id","2026-11-16T12:00:00+00:00")
+    processed=rt.process_event(event["review_event_id"],context=context)
+    assert processed["status"]=="analyzed"
+    out=rt.get_event(event["review_event_id"])["output"]
+    assert out["independent_auditor"]["passed"]
+    decision=out["ceo_decision"]
+    assert decision["code"]==expected
+    assert decision["next_action"]["execution"]=="internal_review_only"
+    assert decision["next_action"]["owner"]=="sales"
+    assert decision["next_action"]["internal_due"]
+    assert decision["requires_owner_approval"] and not out["external_execution"]
+    if expected=="suppress_contact":
+        assert context["prospect_records"][0]["contact_permission"]=="בוטלה"

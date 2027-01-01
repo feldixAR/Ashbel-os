@@ -189,6 +189,12 @@ def _handle_inbound_message(ev) -> None:
     stamp = str(ev.raw.get("timestamp", ""))
     provider_timestamp = int(stamp) if re.fullmatch(r"[0-9]{10}", stamp) else None
     metadata = {**scope, "provider_timestamp": provider_timestamp}
+    from services.integrations.stage2_progression import normalize_signed_document, normalize_signed_context
+    document=normalize_signed_document(ev.raw)
+    if document:
+        metadata["document"]=document
+    if context_id:=normalize_signed_context(ev.raw):
+        metadata["in_reply_to"]=context_id
     sender_receipt = json.dumps(metadata, separators=(",", ":"))
     receipt_id = str(uuid.uuid5(uuid.NAMESPACE_URL, "ashbel:whatsapp:inbound:" + ev.message_id))
 
@@ -235,32 +241,82 @@ def _handle_status_update(ev) -> None:
     with get_session() as session:
         messages = (session.query(MessageModel)
                     .filter_by(channel="whatsapp", direction="outbound", provider_message_id=ev.message_id)
-                    .limit(2).all())
+                    .with_for_update().limit(2).all())
         if len(messages) > 1:
             raise ValueError("ambiguous_provider_status")
         if not messages:
-            return
+            # Meta may call the signed status webhook before the HTTP send
+            # response is persisted. Retain a bounded receipt only on the
+            # unique matching in-flight first-contact claim. It is NOT bound
+            # as a provider acknowledgement until the accepted response ID
+            # exactly matches it; no inference from recipient alone.
+            stamp=str(ev.raw.get("timestamp",""))
+            if not re.fullmatch(r"[0-9]{10}",stamp):
+                return
+            claims=(session.query(MessageModel).filter_by(channel="whatsapp",direction="outbound",status="send_claimed")
+                    .filter(MessageModel.raw_payload.contains(ev.phone)).with_for_update().limit(21).all())
+            scoped=[]
+            if len(claims)>20:
+                return
+            for claim in claims:
+                try:
+                    meta=json.loads(claim.raw_payload or "{}")
+                    if (meta.get("kind") in {"canonical_whatsapp_first_contact","canonical_whatsapp_reply"} and meta.get("recipient")==ev.phone
+                            and meta.get("phone_id")==_configured_phone() and meta.get("display_phone")==_configured_display_phone()):
+                        scoped.append((claim,meta))
+                except (ValueError,TypeError,AttributeError):
+                    continue
+            if len(scoped)==1:
+                claim,meta=scoped[0]
+                item={"provider_message_id":ev.message_id,"recipient":ev.phone,"phone_id":_configured_phone(),
+                      "status":status,"provider_timestamp":int(stamp)}
+                prior=meta.get("pending_signed_provider_statuses") or []
+                if isinstance(prior,list) and item not in prior and len(prior)<20:
+                    prior.append(item)
+                    meta["pending_signed_provider_statuses"]=prior
+                    claim.raw_payload=json.dumps(meta,sort_keys=True,separators=(",",":"))
+                return
+            # A concurrent HTTP acknowledgement may have committed while
+            # the first lookup/claim check waited on the row lock.
+            messages=(session.query(MessageModel).filter_by(channel="whatsapp",direction="outbound",
+                provider_message_id=ev.message_id).with_for_update().limit(2).all())
+            if len(messages)>1:
+                raise ValueError("ambiguous_provider_status")
+            if not messages:
+                return
         message = messages[0]
         if message.raw_payload:
             try:
                 metadata = json.loads(message.raw_payload)
             except ValueError:
                 metadata = {}
-            if isinstance(metadata, dict) and metadata.get("kind") == "canonical_whatsapp_reply":
+            if isinstance(metadata, dict) and metadata.get("kind") in {"canonical_whatsapp_reply","canonical_whatsapp_first_contact"}:
                 if (metadata.get("phone_id") != _configured_phone()
                         or metadata.get("display_phone") != _configured_display_phone()
                         or metadata.get("recipient") != ev.phone):
                     raise ValueError("foreign_canonical_reply_status")
+        canonical = bool(message.raw_payload and isinstance(metadata, dict)
+                         and metadata.get("kind") in {"canonical_whatsapp_first_contact","canonical_whatsapp_reply"})
+        timestamp = str(ev.raw.get("timestamp", "")) if canonical else ""
+        if canonical and not re.fullmatch(r"[0-9]{10}", timestamp):
+            raise ValueError("canonical_status_timestamp_unverified")
+        def persist_signed():
+            if canonical:
+                metadata["signed_provider_status"]={"provider_message_id":ev.message_id,"recipient":ev.phone,
+                    "phone_id":_configured_phone(),"status":status,"provider_timestamp":int(timestamp)}
+                message.raw_payload=json.dumps(metadata,sort_keys=True,separators=(",",":"))
         # Status receipts may arrive out of order. Never demote a delivered/read
         # message or infer delivery from an unknown provider ID.
         levels = {"sent": 1, "delivered": 2, "read": 3}
         if status == "failed":
             if levels.get(message.status, 0) <= 1:
                 message.status = "failed"
+                persist_signed()
             return
-        if levels.get(status, 0) < levels.get(message.status, 0):
+        if levels.get(status, 0) < levels.get(message.status, 0) or (canonical and message.status=="failed" and status=="sent"):
             return
         message.status = status
+        persist_signed()
         if status == "delivered" and not message.delivered_at_il:
             message.delivered_at_il = now_il
         if status == "read" and not message.read_at_il:

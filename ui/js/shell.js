@@ -317,6 +317,204 @@ const Shell = (() => {
               draft=add(row,'details');
               add(draft,'summary','טיוטה מוכנה לאישור — לא נשלחה');
               add(draft,'p',candidate.approval_draft);
+              const registration=add(draft,'button','אמת נתיב עסקי ורישום');
+              registration.type='button';
+              const registerStatus=add(draft,'p','רישום פנימי בלבד. נתיב ציבורי אינו אישור שליחה.');
+              let registerMode='preview', routeReview=null, routeApproval=null;
+              registration.onclick=async()=> {
+                registration.disabled=true;
+                const common={event_id:candidate.event_id || eventId, opportunity_id:candidate.opportunity_id};
+                const payload=registerMode==='register' ? {...common,action:'register',
+                    review_digest:routeReview.review_digest,approval_id:routeApproval,confirm_registration:true}
+                  : registerMode==='approve_draft' ? {...common,action:'approve_draft',review_digest:routeReview.review_digest}
+                  : {...common,action:'preview'};
+                const action=registerMode;
+                const response=await API.ownerOpportunityRegistration(payload);
+                const data=response.data || {};
+                if(data.status==='route_draft_preview_only') {
+                  routeReview=data; registerMode='approve_draft';
+                  registerStatus.textContent='נתיב עסקי אומת לבירור בלבד: '+data.review_details.contact_route.source_url+' · '+data.review_details.draft_body;
+                  registration.textContent='אשר טיוטת בירור בלבד';
+                } else if(data.status==='route_draft_approved_only') {
+                  routeApproval=data.approval_id;
+                  registerStatus.textContent='אישור טיוטה תועד. '+(data.registration_enabled?'רישום CRM דורש אישור נפרד.':'הרישום חסום עד קבלת שלב 1 והרשאת הפעלה.');
+                  if(data.registration_enabled) {registerMode='register';registration.textContent='אשר רישום פנימי ב-CRM';}
+                  else {registerMode='preview';registration.textContent='בדוק מצב והרשאות';}
+                } else if(data.status==='registered_hold') {
+                  registerStatus.textContent='הרישום אומת בקריאה חוזרת. מזהה '+data.lead_id+' · נדרש אימות מחדש של המקור וערוץ פנייה מורשה. לא נשלחה הודעה.';
+                  return;
+                } else {
+                  registerStatus.textContent='ממתין לאימות: '+(data.reason || 'לא אומתה תוצאה');
+                  if(action==='register') {registerStatus.textContent+=' · אין לנסות שוב לפני בדיקת הרשומה.';return;}
+                  registerMode='preview';routeReview=null;routeApproval=null;registration.textContent='אמת נתיב עסקי ורישום';
+                }
+                registration.disabled=false;
+              };
+              if(candidate.registered_crm_lead_id) {
+                const link=add(draft,'button','בדוק הודעת לקוח חתומה לקישור');
+                link.type='button';
+                const linkStatus=add(draft,'p','קישור נמען לרשומה קיימת בלבד. אין בו אישור שליחה.');
+                let linkPreview=null;
+                link.onclick=async()=> {
+                  link.disabled=true;
+                  const common={event_id:candidate.event_id || eventId,opportunity_id:candidate.opportunity_id};
+                  const confirming=Boolean(linkPreview);
+                  const payload=confirming?{...common,action:'link_confirm',provider_message_id:linkPreview.link_details.provider_message_id,
+                      link_digest:linkPreview.link_digest,confirm_link:true}:{...common,action:'link_preview',provider_message_id:''};
+                  const response=await API.ownerOpportunityRegistration(payload);
+                  const data=response.data || {};
+                  if(data.status==='signed_contact_link_preview') {
+                    linkPreview=data;
+                    linkStatus.textContent='נמען '+data.link_details.recipient+' · רשומה '+data.link_details.lead_id+
+                      ' · הודעה חתומה: '+data.receipt_body+' · הרשאה לאחר אימות: '+data.link_details.permission_after_link;
+                    link.textContent='אשר קישור מדויק לרשומת CRM בלבד';
+                  } else if(['signed_contact_linked_hold','link_already_verified'].includes(data.status)) {
+                    linkStatus.textContent='הקישור אומת. נדרש אימות מקור והחלטה עדכניים לפני כל פנייה. לא נשלחה הודעה.';
+                    return;
+                  } else {
+                    linkStatus.textContent='ממתין לאימות: '+(data.reason||'לא אומתה תוצאה');
+                    if(confirming) {linkStatus.textContent+=' · אין לנסות שוב לפני בדיקת הרשומה.';return;}
+                    linkPreview=null;
+                  }
+                  link.disabled=false;
+                };
+              }
+              const review=add(draft,'button','אמת יעד וטיוטה');
+              review.type='button';
+              const reviewStatus=add(draft,'p','ללא פנייה אוטומטית.');
+              let approvalDigest=null, supersedesDraft=null, transportApproval=null, transportPreview=null;
+              const transportStatus=add(draft,'p','');
+              const responsePanel=add(draft,'section');
+              const showResponse=result=> {
+                responsePanel.replaceChildren();
+                const actions={review_customer_response:'להמתין לתגובה מתועדת',review_verified_inbound:'לבדוק תשובה חתומה ולשייך ל-CRM',
+                  review_no_response_hold:'אין תשובה מתועדת עד מועד המעקב; להחליט על המתנה או טיוטה נפרדת',
+                  suppress_contact:'להפסיק פנייה',record_refusal_review:'לתעד סירוב ולבדוק פנימית',
+                  verify_decision_maker_internally:'לאמת מקבל החלטה חלופי פנימית',review_meeting_request:'לבחון הצעת פגישה',
+                  verify_meeting_agreement:'לאמת הסכמה למועד פגישה',prepare_agreed_meeting_calendar:'להכין רישום ביומן במועד שסוכם',
+                  verify_document_receipt:'לאמת קבלת מסמך',review_received_specification:'להעביר מפרט שהתקבל לבדיקת הנדסה',
+                  review_received_attachment:'לבדוק את האסמכתה המצורפת',review_document_or_quote_request:'לבחון בקשת מפרט או מידע',
+                  review_requested_details:'לבחון פרטים שהתבקשו',review_next_business_step:'לבחון קידום עסקי',
+                  review_reply_internally:'לבדוק תשובה פנימית',verify_provider_status:'לאמת אסמכתת ספק',review_failed_delivery:'לבחון כשל מסירה',
+                  review_provider_rejection:'לבחון דחיית ספק',verify_inbound_history:'לאמת היסטוריית תשובות',review_ambiguous_inbound:'לברר תשובות לא חד-משמעיות'};
+                if(result.next_action) add(responsePanel,'p','הצעד הבא: '+(actions[result.next_action]||'בדיקה פנימית')+
+                  (result.action_owner?' · אחראי: '+(result.action_owner==='engineering'?'הנדסה':'מכירות'):'')+
+                  (result.internal_due?' · מועד: '+result.internal_due:''));
+                if(result.canonical_reply_review_verified) add(responsePanel,'small','שיוך תשובה קנונית ובקרת החלטה אומתו.');
+                if(result.calendar_draft?.needs_approval && !result.calendar_draft.event_created) {
+                  const a=add(responsePanel,'a','בדוק ואשר רישום ביומן במועד שסוכם (טרם נוצר אירוע)');
+                  a.href=result.calendar_draft.deep_link;a.target='_blank';a.rel='noopener noreferrer';
+                  if(result.calendar_digest && transportApproval && result.inbound_provider_message_id) {
+                    const exact=add(responsePanel,'button','אשר רישום ביומן: '+result.calendar_draft.meeting_date+' '+result.calendar_draft.meeting_time+' · משך פנימי '+result.calendar_draft.duration_min+' דקות');
+                    exact.type='button';
+                    exact.onclick=async()=>{
+                      exact.disabled=true;
+                      const response=await API.ownerOpportunityResponse({action:'calendar',approval_id:transportApproval,
+                        provider_message_id:result.inbound_provider_message_id,calendar_digest:result.calendar_digest,confirm_calendar:true});
+                      add(responsePanel,'p',response.data?.status==='calendar_verified'?'רישום הפגישה ביומן אומת. לא נשלחה הודעה ללקוח.':
+                        'הרישום ביומן טרם אומת; אין לראות בכך אישור פגישה ביומן.');
+                    };
+                  }
+                }
+                if(!result.inbound_provider_message_id || !transportApproval) return;
+                const input={approval_id:transportApproval,provider_message_id:result.inbound_provider_message_id};
+                if(!result.canonical_reply_review_verified) {
+                  const reviewReply=add(responsePanel,'button','בדוק ושייך תשובה חתומה');reviewReply.type='button';
+                  reviewReply.onclick=async()=>{
+                    reviewReply.disabled=true;
+                    const reply=await API.ownerOpportunityResponse({...input,action:'review'});
+                    add(responsePanel,'p',reply.data?.review_event_readback_verified?'אסמכתה אומתה; רענן לאחר בקרת ההחלטה.':
+                      'נדרש בירור אסמכתה; לא נשלחה פנייה.');
+                    transportMode='status';transportButton.textContent='בדוק סטטוס בלבד';
+                  };
+                } else if(result.draft_suggestion) {
+                  const edit=add(responsePanel,'textarea');edit.value=result.draft_suggestion;edit.rows=4;
+                  const draftReply=add(responsePanel,'button','הכן טיוטת תשובה לאישור');draftReply.type='button';
+                  draftReply.onclick=async()=>{
+                    draftReply.disabled=true;
+                    const reply=await API.ownerOpportunityResponse({...input,action:'draft',draft_body:edit.value});
+                    add(responsePanel,'p',reply.data?.status==='draft_ready'?'טיוטת תשובה מוכנה במסך אישורים; לא נשלחה הודעה.':
+                      'הטיוטה לא אומתה; לא נשלחה הודעה.');
+                  };
+                }
+              };
+              const transportButton=add(draft,'button','בדוק סטטוס פנייה');
+              transportButton.type='button';
+              const formatTransport=result=> {
+                if(result.status==='accepted') return result.delivery_verified?'הודעה נמסרה לפי אסמכתה חתומה.':'ההודעה התקבלה אצל Meta; מסירה טרם אומתה.';
+                if(result.status==='provider_failed') return 'התקבלה אסמכתת כשל במסירה. אין לשלוח שוב.';
+                if(result.status==='provider_rejected') return 'הספק דחה את הפנייה. אין לשלוח שוב.';
+                if(result.status==='outcome_unverified' || result.status==='transport_approved_without_attempt') return 'תוצאת השליחה לא אומתה. בדוק אסמכתה בלבד, ללא ניסיון חוזר.';
+                if(result.status==='draft_only') return 'טיוטה מאושרת בלבד, לא נשלחה.';
+                if(result.status==='draft_superseded') return 'טיוטה זו הוחלפה. יש לעיין בטיוטה המעודכנת.';
+                if(result.status==='no_draft_approval') return 'אין עדיין אישור טיוטה.';
+                return 'ממתין לאימות: '+(result.reason || 'לא אומתה תוצאה');
+              };
+              let transportMode='opportunity_status';
+              transportButton.onclick=async()=> {
+                transportButton.disabled=true;
+                const common={event_id:candidate.event_id || eventId, opportunity_id:candidate.opportunity_id,
+                  approval_id:transportApproval, consent_provider_message_id:transportPreview?.transport_details?.consent?.provider_message_id || ''};
+                let payload;
+                if(transportMode==='send') payload={...common,action:'send',
+                  transport_digest:transportPreview.transport_digest,confirm_send:true};
+                else if(transportMode==='preview') payload={...common,action:'preview'};
+                else if(transportMode==='opportunity_status') payload={action:'opportunity_status',opportunity_id:candidate.opportunity_id};
+                else payload={action:transportMode,approval_id:transportApproval};
+                const attempted=transportMode==='send';
+                const response=await API.ownerOpportunityOutreachTransport(payload);
+                const result=response.data || {};
+                if(result.approval_id) transportApproval=result.approval_id;
+                if(result.status==='draft_superseded' && result.current_approval_id) transportApproval=result.current_approval_id;
+                if(result.status==='first_contact_transport_preview' && !attempted) {
+                  transportPreview=result;
+                  transportMode='send';
+                  transportStatus.textContent='אומתו הסכמה ספציפית ותבנית Meta; יעד '+result.transport_details.recipient+' · '+result.transport_details.template.name+' · '+result.transport_details.draft_body;
+                  transportButton.textContent='אשר ושלח את ההודעה המדויקת';
+                } else {
+                  transportStatus.textContent=formatTransport(result);
+                  showResponse(result);
+                  if(result.crm_note_status==='verified') transportStatus.textContent+=' התיעוד ב-CRM אומת.';
+                  if(result.status==='draft_only' && !attempted) {
+                    transportMode='preview';transportButton.textContent='בדוק מוכנות לשליחה';
+                  } else if(['accepted','provider_failed','provider_rejected'].includes(result.status) && result.crm_note_status!=='verified') {
+                    transportMode='reconcile';transportButton.textContent='אמת תיעוד ב-CRM';
+                  } else if(transportApproval) {
+                    transportMode='status';transportButton.textContent='בדוק סטטוס בלבד';
+                  } else {
+                    transportMode='opportunity_status';transportButton.textContent='בדוק סטטוס פנייה';
+                  }
+                  // After any attempted send or missing response, never retry the POST.
+                  transportPreview=null;
+                }
+                transportButton.disabled=false;
+              };
+              review.onclick=async()=> {
+                review.disabled=true;
+                const result=await API.ownerOpportunityOutreachDraft({
+                  event_id:candidate.event_id || eventId, opportunity_id:candidate.opportunity_id,
+                  action:approvalDigest?'approve':'preview', ...(approvalDigest?{approval_digest:approvalDigest,...(supersedesDraft?{supersedes_approval_id:supersedesDraft}:{})}:{})});
+                const data=result.data || {};
+                if(data.status==='first_contact_preview_only') {
+                  approvalDigest=data.approval_digest;
+                  supersedesDraft=data.current_draft_approval_id || null;
+                  reviewStatus.textContent='יעד CRM אומת; '+data.approval_details.recipient+' · אישור טיוטה בלבד, לא שליחה';
+                  review.textContent=data.supersede_required?'אשר והחלף את הטיוטה הקודמת':'אשר את הטיוטה המדויקת';
+                  review.disabled=false;
+                } else if(data.status==='first_contact_draft_approval_recorded') {
+                  reviewStatus.textContent='אישור טיוטה תועד. לא נשלחה הודעה.';
+                  review.textContent='הטיוטה אושרה';
+                  transportApproval=data.approval_id;
+                  transportMode='preview';
+                  transportButton.textContent='בדוק מוכנות לשליחה';
+                } else {
+                  approvalDigest=null;
+                  supersedesDraft=null;
+                  review.textContent='אמת יעד וטיוטה';
+                  reviewStatus.textContent='ממתין לאימות: '+(data.reason || 'לא אומתה תוצאה');
+                  review.disabled=false;
+                }
+              };
             }
             const source=add(row,'a',' מקור ');
             source.href=candidate.source_url; source.target='_blank'; source.rel='noopener noreferrer';
@@ -367,6 +565,9 @@ const Shell = (() => {
         add(body,'p',format(event.start)+' – '+format(event.end)+' · '+event.title,'deskTile');
       }
       add(body,'h3','משימות פנימיות — אינן אירועי יומן');
+      if (['blocked','partial'].includes(data.stage2_followup_projection?.status))
+        add(body,'p','קריאת מעקב שלב 2 לא אומתה במלואה — אין להסיק שאין משימות או תגובות.');
+
       for (const [key,label] of [['today','היום'],['overdue','באיחור'],['new','חדשות ללא מועד'],['pending','ממתינות']]) {
         const items=data.tasks?.[key] || [];
         const panel=add(body,'details');
@@ -378,17 +579,25 @@ const Shell = (() => {
         }
       }
     }
-    function dailyManagement(data) {
-      const r = data.daily_management_result;
-      add(body,'h3','תוצאת הריצה האוטונומית');
-      const budget=data.pilot_budget;
-      if (budget?.status==='verified_guard_ledger') {
-        const usd=n=>Number.isInteger(n)?'$'+(n/1000000).toFixed(2):'לא ידוע';
-        add(body,'small','מנגנון תקציב: '+usd(budget.guarded_micro_usd)+' מתוך '+usd(budget.guard_limit_micro_usd)
-          +' · שמור ללא מדידה '+usd(budget.unsettled_hold_micro_usd)
-          +' · אומדן מקבלות '+usd(budget.settled_guard_estimate_micro_usd)
-          +' · לא חיוב מאומת'+(budget.research_admission_blocker?' · '+budget.research_admission_blocker:''));
-      } else if (budget?.status==='blocked') add(body,'small','קריאת מנגנון התקציב חסומה: '+budget.reason);
+    function dailyManagement(data, scoped=false) {
+      const r = scoped ? data.project_prospecting_result : data.daily_management_result;
+      add(body,'h3',scoped?'תוצאת איתור יזום בפרויקט':'תוצאת הריצה האוטונומית');
+      const budget=scoped?null:data.pilot_budget;
+      const renderGuard=(guard,title)=>{
+        if (guard?.status==='verified_guard_ledger') {
+          const usd=n=>Number.isInteger(n)?'$'+(n/1000000).toFixed(2):'לא ידוע';
+          const n=value=>Number.isInteger(value)?value:'לא ידוע';
+          const reasons={request_count_limit:'מכסת בקשות כוללת',research_count_limit:'מכסת בקשות מחקר',guarded_amount_limit:'אין יתרה מספקת לשריון בקשת מחקר'};
+          const blocked=guard.research_admission_blockers || (guard.research_admission_blocker?[guard.research_admission_blocker]:[]);
+          add(body,'small',title+': '+usd(guard.guarded_micro_usd)+' מתוך '+usd(guard.guard_limit_micro_usd)
+            +' · יתרת שריון '+usd(guard.remaining_guard_micro_usd)
+            +' · שמור ללא מדידה '+usd(guard.unsettled_hold_micro_usd)
+            +' · אומדן מקבלות '+usd(guard.settled_guard_estimate_micro_usd)
+            +' · בקשות '+n(guard.reservations)+'/'+n(guard.request_limit)+' · בקשות מחקר '+n(guard.research_reservations)+'/'+n(guard.research_request_limit)
+            +' · לא חיוב מאומת'+(blocked.length?' · חסם: '+blocked.map(k=>reasons[k]||'לא אומת').join(' / '):''));
+        } else if (guard?.status==='blocked') add(body,'small',title+': קריאה חסומה — '+guard.reason);
+      };
+      renderGuard(budget,'מנגנון תקציב נוכחי');
       if (!r) { add(body,'p','אין ראיה זמינה לריצת הבוקר.'); return; }
       const names={private_homes:'בתים פרטיים',residential_buildings:'בנייני מגורים',referral_partners:'שותפי הפניה'};
       const labels={not_recorded:'לא נשמרה תוצאה',receipt_unavailable:'קריאת תוצאת הריצה חסומה',
@@ -398,10 +607,15 @@ const Shell = (() => {
       const label=x=>labels[x] || x || 'לא אומת';
       add(body,'p',r.slot+' · '+label(r.status)+' · '+(r.qa_passed?'בקרת ניתוח אומתה':'בקרת ניתוח לא אומתה'),'deskNote');
       add(body,'small','מחקר: '+label(r.research_status)+(r.research_reason?' · '+label(r.research_reason):''));
+      renderGuard(r.pilot_guard_before_research,'קבלת שריון לפני מחקר');
+      renderGuard(r.pilot_guard_after_research,'קבלת שריון אחרי מחקר (אומדן מאוחר)');
       for (const [axis,name] of Object.entries(names)) {
         const item=r.axes?.[axis] || {};
         const count=Number.isInteger(item.candidate_count)?' · '+item.candidate_count+' מועמדויות':'';
         add(body,'p',name+': '+label(item.status)+count+(item.reason?' · '+item.reason:''));
+        if(Number.isInteger(item.direct_attempt_count) || Number.isInteger(item.remaining_url_count))
+          add(body,'small','ניסיונות מקור ישיר: '+(item.direct_attempt_count??'לא ידוע')+' · כתובות שטרם נבדקו: '+(item.remaining_url_count??'לא ידוע'));
+        if(Number.isInteger(item.observed_tool_calls)) add(body,'small','קריאות כלי שתועדו: '+item.observed_tool_calls+' (לא חיוב)');
         for(const record of item.alum_tender_coverage || []) add(body,'small','ALUM: '+record.counts.listed_cards+' נבדקו · '+record.counts.outside_areas+' מחוץ לאזור · מסמכים רשמיים לא אומתו');
       }
       if (r.verified_open_rfqs!=null) add(body,'p','בקשות מחיר פתוחות שאומתו: '+r.verified_open_rfqs);
@@ -409,7 +623,13 @@ const Shell = (() => {
       if (r.writeback_status || r.model_status)
         add(body,'small','עדכון מקור: '+label(r.writeback_status)+' · מומחי AI: '+label(r.model_status)+(r.model_reason?' · '+r.model_reason:''));
       if (r.reason) add(body,'small','חסם מתועד: '+r.reason);
-      if (r.candidates?.length) candidateCards(body,r.candidates,r.event_id);
+      if (r.candidates?.length) {
+        // New scoped evidence supersedes a matching candidate card only; keep
+        // each run's axis coverage and audit labels independently visible.
+        const scopedIds=new Set((data.project_prospecting_result?.candidates || []).map(c=>c.opportunity_id).filter(Boolean));
+        const rows=scoped?r.candidates:r.candidates.filter(c=>!scopedIds.has(c.opportunity_id));
+        if (rows.length) candidateCards(body,rows,r.event_id);
+      }
       if (r.source_performance) {
         const source=add(body,'details');
         add(source,'summary','מדידת מקורות');
@@ -435,6 +655,7 @@ const Shell = (() => {
         add(body,'p',data.action,'deskNote');
         dayAgenda(data);
         dailyManagement(data);
+        if (data.project_prospecting_result) dailyManagement(data,true);
         if (data.rejected_opportunities?.length) { const history=add(body,'details'); add(history,'summary','מועמדויות שנדחו — פתיחה מחדש'); candidateCards(history,data.rejected_opportunities,null); }
         add(body,'small','מדדי יעד, כספים וגבייה בלשונית כספים.');
       }

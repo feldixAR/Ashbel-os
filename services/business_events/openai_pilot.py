@@ -56,14 +56,15 @@ def _ledger_summary(rows):
         else:
             held += amount
     total = held + metered
-    def denial(research):
-        if len(rows) >= MAX_CALLS:
-            return "request_count_limit"
-        if research and research_count >= MAX_RESEARCH_CALLS:
-            return "research_count_limit"
-        if total + (SEARCH_HOLD if research else TEXT_HOLD) > LIMIT_MICRO_USD:
-            return "guarded_amount_limit"
-        return None
+    def denials(research):
+        # Preserve primary admission reason precedence, but do not conceal
+        # simultaneous limits. This is guard arithmetic, not billing truth.
+        return [code for code, active in (
+            ("request_count_limit", len(rows) >= MAX_CALLS),
+            ("research_count_limit", research and research_count >= MAX_RESEARCH_CALLS),
+            ("guarded_amount_limit", total + (SEARCH_HOLD if research else TEXT_HOLD) > LIMIT_MICRO_USD),
+        ) if active]
+    research_denials, text_denials = denials(True), denials(False)
     return {
         "status": "verified_guard_ledger", "actual_billing_verified": False,
         "guard_limit_micro_usd": LIMIT_MICRO_USD, "guarded_micro_usd": total,
@@ -71,8 +72,56 @@ def _ledger_summary(rows):
         "reservations": len(rows), "settled_reservations": settled_count,
         "unsettled_reservations": len(rows) - settled_count,
         "research_reservations": research_count,
-        "research_admission_blocker": denial(True), "text_admission_blocker": denial(False),
+        "request_limit": MAX_CALLS, "research_request_limit": MAX_RESEARCH_CALLS,
+        "remaining_requests": max(0, MAX_CALLS - len(rows)),
+        "remaining_research_reservations": max(0, MAX_RESEARCH_CALLS - research_count),
+        "remaining_guard_micro_usd": max(0, LIMIT_MICRO_USD - total),
+        "research_reservation_hold_micro_usd": SEARCH_HOLD,
+        "text_reservation_hold_micro_usd": TEXT_HOLD,
+        "research_admission_blocker": next(iter(research_denials), None),
+        "text_admission_blocker": next(iter(text_denials), None),
+        "research_admission_blockers": research_denials,
+        "text_admission_blockers": text_denials,
     }
+
+
+def public_guard_diagnostic(snapshot):
+    """Privacy-safe historical guard receipt, not a live read or billing report."""
+    if not isinstance(snapshot, dict):
+        return None
+    statuses = {"verified_guard_ledger", "blocked"}
+    reasons = {"openai_pilot_durable_budget_unavailable", "openai_pilot_budget_ledger_unverified"}
+    limits = {"request_count_limit", "research_count_limit", "guarded_amount_limit"}
+    status = snapshot.get("status")
+    if not isinstance(status, str) or status not in statuses:
+        return None
+    out = {"status": status, "actual_billing_verified": False}
+    if status == "blocked":
+        reason = snapshot.get("reason")
+        out["reason"] = reason if isinstance(reason, str) and reason in reasons else "unclassified"
+        return out
+    for field in (
+        "guard_limit_micro_usd", "guarded_micro_usd", "unsettled_hold_micro_usd",
+        "settled_guard_estimate_micro_usd", "reservations", "settled_reservations",
+        "unsettled_reservations", "research_reservations", "request_limit",
+        "research_request_limit", "remaining_requests", "remaining_research_reservations",
+        "remaining_guard_micro_usd", "research_reservation_hold_micro_usd",
+        "text_reservation_hold_micro_usd",
+    ):
+        value = snapshot.get(field)
+        out[field] = value if type(value) is int and 0 <= value <= 10**9 else None
+    for kind in ("research", "text"):
+        key = f"{kind}_admission_blocker"
+        value = snapshot.get(key)
+        out[key] = value if isinstance(value, str) and value in limits else None
+        values = snapshot.get(key+"s")
+        if isinstance(values, list):
+            out[key+"s"] = list(dict.fromkeys(v for v in values if isinstance(v, str) and v in limits))
+        else:
+            # Earlier receipts prove only their primary denial, not the
+            # absence of other simultaneously exhausted limits.
+            out[key+"s"] = None
+    return out
 
 
 def budget_snapshot():

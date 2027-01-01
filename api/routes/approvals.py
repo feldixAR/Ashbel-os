@@ -43,6 +43,9 @@ def create_approval():
     action     = (body.get("action") or "send_outreach").strip()
     if action == "canonical_whatsapp_reply_draft":
         return _error("canonical reply drafts require verified receipt review",400)
+    from services.storage.repositories.approval_repo import EXACT_REVIEW_ACTIONS
+    if action in EXACT_REVIEW_ACTIONS:
+        return _error("canonical action requires exact verified owner review",400)
     risk_level = int(body.get("risk_level") or 2)
     lead_id    = body.get("lead_id") or ""
     details    = {

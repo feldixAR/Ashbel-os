@@ -130,3 +130,39 @@ def test_aggregate_redacts_arbitrary_text(monkeypatch,caplog):
     assert payload['axes']['private_homes']['ready_count']==1
     assert payload['research_reason']=='unclassified'
     assert 'private-token' not in caplog.text and 'PRIVATE' not in caplog.text
+
+
+def test_aggregate_reports_historical_exact_guard_and_redacted_axis_progress(monkeypatch, caplog):
+    from scheduler.job_claim import log_daily_aggregate
+    from scheduler import management_review
+    from services.business_events import openai_pilot
+    from types import SimpleNamespace
+    rows=[SimpleNamespace(action="research",output_data={"guard_micro_usd":850_000,"settled":False})]*5
+    guard = openai_pilot._ledger_summary(rows)
+    guard["private_provider_token"]="DO_NOT_LOG"
+    guard["research_admission_blockers"].append("private-denial")
+    guard["actual_billing_verified"]=True
+    monkeypatch.setattr(management_review,'read_daily_management_result',lambda **kwargs:{
+        'status':'analyzed','event_id':'11111111-1111-1111-1111-111111111111',
+        'research_status':'blocked','research_reason':'openai_pilot_lifetime_limit',
+        'pilot_guard_before_research':guard,
+        'qa_passed':True,
+        'axes':{'private_homes':{'status':'direct_scan_partial_no_qualified','reason':'openai_pilot_lifetime_limit',
+             'candidate_count':None,'direct_attempt_count':2,'remaining_url_count':7,'direct_scan_partial':True,
+             'receipt_reused':False,'observed_tool_calls':0,'url':'private-url'},
+             'residential_buildings':{'direct_attempt_count':False,'remaining_url_count':'private-number',
+                  'observed_tool_calls':-1}}})
+    log_daily_aggregate(SLOT,project_event_id='11111111-1111-1111-1111-111111111111')
+    payload=json.loads(caplog.records[-1].message.split('project_business_aggregate ')[1])
+    saved=payload['pilot_guard_before_research']
+    assert saved['research_admission_blockers']==['guarded_amount_limit']
+    assert saved['guarded_micro_usd']==4_250_000 and saved['remaining_guard_micro_usd']==500_000
+    assert saved['research_reservations']==5 and saved['remaining_research_reservations']==35
+    assert saved['actual_billing_verified'] is False
+    assert payload['axes']['private_homes']['remaining_url_count']==7
+    assert payload['axes']['private_homes']['direct_attempt_count']==2
+    assert payload['axes']['private_homes']['observed_tool_calls']==0
+    assert payload['axes']['residential_buildings']['direct_attempt_count'] is None
+    assert payload['axes']['residential_buildings']['remaining_url_count'] is None
+    assert payload['axes']['residential_buildings']['observed_tool_calls'] is None
+    assert not any(secret in caplog.text for secret in ('DO_NOT_LOG','private-denial','private-url','private-number'))

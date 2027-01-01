@@ -28,7 +28,7 @@ def marketing_plan(context):
             "outreach_authorized": False, "spend_authorized": False}
 
 
-def owner_tasks(context, *, outstanding=()):
+def owner_tasks(context, *, outstanding=(), stage2=()):
     """Separate internal task dates from real calendar appointments."""
     from datetime import date
     groups={"today":[],"overdue":[],"pending":[],"new":[]}
@@ -37,8 +37,24 @@ def owner_tasks(context, *, outstanding=()):
     except (TypeError,ValueError):
         return groups
     seen=set()
+    # Use Stage 2 evidence as the latest follow-up on the same canonical lead
+    # or opportunity, not a second row beside its older source-screening task.
+    stage2_leads={lead for item in stage2 for lead in [item.get("lead_id"),*(item.get("linked_lead_ids") or [])] if lead}
+    stage2_opportunities={ident for item in stage2 for ident in [item.get("opportunity_id"),*(item.get("linked_opportunity_ids") or [])] if ident}
+    stage2_lead_rows={}
+    for record in context.get("prospect_records",[]):
+        match=re.fullmatch(r"'לידים'!A(\d+):[A-Z]+\1", record.get("range") or "")
+        if match and record.get("id"):
+            stage2_lead_rows[match.group(1)]=record["id"]
+    from services.integrations.business_source import _LEAD_REF, _contact_action
     for row in [*(context.get("actions") or []),*(context.get("lead_followups") or [])]:
         evidence=row.get("evidence") or {}
+        if row.get("lead_id") in stage2_leads and not row.get("contact_identity_review"):
+            continue
+        linked_ids={stage2_lead_rows.get(m.group(1)) for m in _LEAD_REF.finditer(evidence.get("source_reference") or "")}
+        if (len(linked_ids)==1 and linked_ids.issubset(stage2_leads) and row.get("kind")=="customer"
+                and not row.get("contact_identity_review") and _contact_action(row.get("recorded_action",row.get("action")))):
+            continue
         if evidence.get("snapshot_sha256") != context.get("snapshot_sha256"):
             continue
         ref=evidence.get("range")
@@ -58,7 +74,8 @@ def owner_tasks(context, *, outstanding=()):
             "status":_public_text(row.get("status") or "לא אומת",100),
             "owner":_public_text(row.get("owner") or "לא אומת",80),
             "due_date":deadline.isoformat() if deadline else None})
-    for item in outstanding:
+    for item in [*stage2,*(item for item in outstanding if item.get("opportunity_id") not in stage2_opportunities
+                           and item.get("lead_id") not in stage2_leads)]:
         ref=item.get("ref")
         if not ref or ref in seen:
             continue
@@ -68,7 +85,7 @@ def owner_tasks(context, *, outstanding=()):
         except (TypeError,ValueError):
             deadline=None
         group="overdue" if deadline and deadline<day else "today" if deadline==day else "pending"
-        groups[group].append(item)
+        groups[group].append({**item,"subject":_public_text(item.get("subject") or "לא אומת",100)} if ref.startswith("stage2:") else item)
     return groups
 
 
@@ -77,28 +94,16 @@ def outstanding_public_tasks(day):
     Prior-day missing input remains a stale internal verification task, not a new lead.
     """
     from datetime import date
-    from services.business_events.runtime import tenant
+    from services.business_events.runtime import _public_task_history
     from services.storage.db import get_session
-    from services.storage.models.business_event import BusinessEventModel
     if not day:
         return []
     date.fromisoformat(day)
     found={}
     with get_session() as session:
-        rows=(session.query(BusinessEventModel).filter(
-            BusinessEventModel.business_id==tenant(),
-            BusinessEventModel.source=="scheduled_management",
-            BusinessEventModel.source_event_id.like("daily-plan:%"),
-            BusinessEventModel.source_event_id<=f"daily-plan:{day}",
-            BusinessEventModel.status.in_(("analyzed","review_required")))
-            .order_by(BusinessEventModel.source_event_id.desc()).yield_per(50))
-        for event in rows:
+        for event_day, _, event in _public_task_history(session, day):
             output=event.output or {}
             research=output.get("public_opportunity_research") or {}
-            if not ((output.get("independent_auditor") or {}).get("passed")
-                    and (research.get("projection_audit") or {}).get("passed")
-                    and research.get("canonical_snapshot_sha256")==output.get("source_fingerprint")):
-                continue
             candidates={r.get("internal_task",{}).get("id"):r for r in research.get("candidates",[]) if r.get("internal_task")}
             for task in (output.get("ceo_decision") or {}).get("public_opportunity_tasks",[]):
                 candidate=candidates.get(task.get("id"))
@@ -113,7 +118,7 @@ def outstanding_public_tasks(day):
                 if old:
                     old["due_date"]=min(old["due_date"],due)
                     continue
-                stale=event.source_event_id!=f"daily-plan:{day}"
+                stale=event_day!=day
                 found[ident]={"ref":task["id"],"opportunity_id":ident,"subject":_public_text(task.get("subject"),100),
                   "next_action":("אמת מחדש את הצורך והראיות לפני קידום; " if stale else "")+_public_text(task.get("next_action"),200),
                   "status":"HOLD — ראיה מיום קודם" if stale else candidate.get("phase1_decision","HOLD"),
@@ -126,7 +131,8 @@ def project_candidate(row, *, event_id=None, council=None):
     fields=("opportunity_id","project_name","city","revenue_axis","source_url","phase1_decision","next_action",
             "evidence_status","ready_for_approval","phase1_qa_task_id","project_stage","published_date",
             "source_checked_at","scope_evidence","phase1_missing_gates","likelihood","likelihood_reason",
-            "observed_date","deadline","demand_status","contact_identity_status","phase1_qa_reason")
+            "observed_date","deadline","demand_status","contact_identity_status","phase1_qa_reason",
+            "registered_crm_lead_id","new_discovery")
     projected={k:row.get(k) for k in fields}
     route=row.get("contact_route") or {}
     projected["contact_route"]={k:route.get(k) for k in ("status","source_url","permission_verified","public_invitation_evidence","decision_maker")}
@@ -231,13 +237,17 @@ def overview(context, spec, *, outstanding=()):
         experiment += " אין להפעיל קמפיין, לפרסם או לבצע פנייה."
     else:
         experiment += " כל פרסום, פנייה או הוצאה מחייבים אישור ממוקד."
+    from services.business_events.stage2_owner_tasks import stage2_owner_task_projection
+    stage2=stage2_owner_task_projection(context)
     return dict(marketing_plan=plan, pipeline=pipeline, reported_date=source.get("reported_date"), channels=source.get("channels", {}),
                 counts=counts, metrics=metrics, action=action, marketing=reason + " " + action,
                 capacity="קיבולת מאומתת" if ready else "קיבולת לא מאושרת",
                 experiment=experiment,
                 measure="לתעד מקור, פניות עם תוכנית, הצעות, סגירות ורווח אחרי עלות שיווק וזמן עבודה. אם אין פנייה מתאימה בשבוע, לעצור ולשנות מסר. אין נתוני המרה מאומתים להשוואת ערוצים.",
                 draft=draft,
-                date=context.get("as_of_date_il"), revision=spec["revision"], tasks=owner_tasks(context,outstanding=outstanding))
+                date=context.get("as_of_date_il"), revision=spec["revision"],
+                stage2_followup_projection={k:v for k,v in stage2.items() if k!="items"},
+                tasks=owner_tasks(context,outstanding=outstanding,stage2=stage2["items"]))
 
 
 def goal_progress(context, spec, priorities):

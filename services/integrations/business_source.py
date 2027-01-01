@@ -250,6 +250,16 @@ def _contact_action(action):
     return bool(_CONTACT_ACTION.search(action or ""))
 
 
+def canonical_contact_permission(row):
+    from services.integrations.verified_lead_intake import contact_suppression_state
+    state=contact_suppression_state(row.get("סיכום ומעקב"))
+    if state=="revoked":
+        return "בוטלה"
+    if state=="review_hold":
+        return "לא לפנות עד בדיקת בעלים"
+    return row.get("הרשאת פנייה", "")
+
+
 def contact_permission_state(value, status="", verification=""):
     """Exact recorded permission, not an inference from a phone or hot label."""
     value = " ".join(str(value or "").strip().casefold().split())
@@ -402,7 +412,7 @@ def _scheduled_lead_followups(leads, work, today, fingerprint, *, actions=None, 
                           "owner": "", "status": status, "source_type": "lead_followup",
                           "lead_id": row["מזהה ליד"], "phone": row.get("טלפון", ""), "kind": "customer",
                           "history": row["סיכום ומעקב"], "disposition": disposition,
-                          "contact_permission": row.get("הרשאת פנייה", ""),
+                          "contact_permission": canonical_contact_permission(row),
                           "verification_status": row.get("סטטוס אימות מקור", ""),
                           "blocked_reasons": [], "evidence": {
                               "range": f"'לידים'!A{row['_row']}:AE{row['_row']}",
@@ -425,11 +435,12 @@ def _scheduled_lead_followups(leads, work, today, fingerprint, *, actions=None, 
         item["blocked_reasons"] = item.get("blocked_reasons", [])
         if len(linked_rows) == 1:
             row = linked_rows[0]
-            item["contact_permission"] = row.get("הרשאת פנייה", "")
+            item["contact_permission"] = canonical_contact_permission(row)
             item["verification_status"] = row.get("סטטוס אימות מקור", "")
             if _closed_status(row["סטטוס"]) or _waiting_status(row["סטטוס"], row["פעולה הבאה"]):
                 item["disposition"] = "waiting"
-            if contact_permission_state(item["contact_permission"], row["סטטוס"], item["verification_status"]) == "blocked":
+            if (contact_permission_state(item["contact_permission"], row["סטטוס"], item["verification_status"]) == "blocked"
+                    and item["contact_permission"]!="לא לפנות עד בדיקת בעלים"):
                 item["contact_permission"] = "בוטלה"
         else:
             item["contact_permission"] = ""
@@ -639,7 +650,7 @@ def interpret_snapshot(payload: dict, spreadsheet_id: str, fetched_at: str) -> d
          "recorded_next_action": row.get("פעולה הבאה", ""),
          "recorded_followup": row.get("תאריך פעולה", ""),
          "recorded_last_contact": row.get("תאריך שיחה אחרונה", ""),
-         "contact_permission": row.get("הרשאת פנייה", ""),
+         "contact_permission": canonical_contact_permission(row),
          "source_verification_status": row.get("סטטוס אימות מקור", ""),
          **contact_aliases.get(row["מזהה ליד"], {}),
          **({"reply_receipts": re.findall(r"\[ashbel-wa-reply:[0-9a-f]{64}\]", row.get("סיכום ומעקב",""))}

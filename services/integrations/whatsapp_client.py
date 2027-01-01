@@ -119,3 +119,97 @@ class WhatsAppClient:
         except:
             return False
 
+
+
+def verify_first_contact_template(waba_id, phone_id, access_token, template_id, name, language, *, get=None):
+    """Read the template on the account that owns our verified phone.
+
+    Bounded read only. No template creation/update, account changes or paging
+    beyond a complete first response. Meta's approved status is not consent.
+    """
+    from services.integrations.verified_lead_intake import BUSINESS_PHONE, phone
+    if (not all(isinstance(x, str) and re.fullmatch(r"[0-9]{5,30}", x)
+                for x in (waba_id, phone_id, template_id))
+            or not isinstance(access_token, str) or not access_token.strip()
+            or not isinstance(name, str) or not re.fullmatch(r"[a-z0-9_]{1,128}", name)
+            or not isinstance(language, str) or not re.fullmatch(r"[a-z]{2}(?:_[A-Z]{2})?", language)):
+        return None
+    read = get or requests.get
+    headers = {"Authorization":"Bearer " + access_token}
+    try:
+        def complete(edge, params):
+            response = read(WHATSAPP_READ_API_URL + "/" + waba_id + "/" + edge,
+                            params=params, headers=headers, timeout=(5,12), allow_redirects=False)
+            response.raise_for_status()
+            data = response.json()
+            rows = data.get("data")
+            if not isinstance(rows, list) or len(rows) > 100 or (data.get("paging") or {}).get("next"):
+                raise ValueError("incomplete_meta_template_read")
+            return rows
+        numbers = complete("phone_numbers", {"fields":"id,display_phone_number","limit":100})
+        phones = [row for row in numbers if row.get("id")==phone_id]
+        if len(phones)!=1 or phone(phones[0].get("display_phone_number")) != BUSINESS_PHONE:
+            return None
+        templates = complete("message_templates", {"name":name,"fields":"id,name,language,status,components","limit":100})
+        matches = [row for row in templates if row.get("name")==name and row.get("language")==language]
+        if len(matches)!=1:
+            return None
+        meta = matches[0]
+        if meta.get("id")!=template_id or meta.get("status")!="APPROVED":
+            return None
+        components = meta.get("components")
+        # Only body-only positional text is supported. Do not silently omit
+        # a header, footer, button, document or named template parameter.
+        if not isinstance(components,list) or len(components)!=1 or components[0].get("type")!="BODY":
+            return None
+        body = components[0].get("text")
+        if not isinstance(body,str) or not 1<=len(body)<=1024:
+            return None
+        return {"waba_id":waba_id,"phone_id":phone_id,"template_id":template_id,
+                "name":name,"language":language,"status":"APPROVED","body":body}
+    except Exception:
+        return None
+
+
+def send_verified_first_contact_template(phone_id, access_token, recipient, template_name, language, parameters, *, post=None):
+    """One Meta template POST, called only after the durable transport claim.
+
+    An HTTP success is provider acceptance, never delivery. Uncertain results
+    are never retried; known provider rejection remains a negative outcome.
+    """
+    from services.integrations.verified_lead_intake import BUSINESS_PHONE, phone
+    if (not isinstance(phone_id,str) or not re.fullmatch(r"[0-9]{5,30}",phone_id)
+            or not isinstance(access_token,str) or not access_token.strip()
+            or phone(recipient)!=recipient or recipient==BUSINESS_PHONE
+            or not isinstance(template_name,str) or not re.fullmatch(r"[a-z0-9_]{1,128}",template_name)
+            or not isinstance(language,str) or not re.fullmatch(r"[a-z]{2}(?:_[A-Z]{2})?",language)
+            or not isinstance(parameters,list) or len(parameters)>20
+            or any(not isinstance(p,str) or not 1<=len(p)<=1024 or any(ord(c)<32 for c in p) for p in parameters)):
+        return {"status":"unknown"}
+    template = {"name":template_name,"language":{"code":language}}
+    if parameters:
+        template["components"]=[{"type":"body","parameters":[{"type":"text","text":p} for p in parameters]}]
+    try:
+        response=(post or requests.post)(WHATSAPP_READ_API_URL+"/"+phone_id+"/messages",
+            headers={"Authorization":"Bearer "+access_token},
+            json={"messaging_product":"whatsapp","recipient_type":"individual","to":recipient,
+                  "type":"template","template":template},timeout=(5,12),allow_redirects=False)
+        data=response.json()
+        if response.status_code!=200:
+            error=data.get("error") or {}
+            if (response.status_code in (400,401,403,404,422,429)
+                    and isinstance(error,dict) and type(error.get("code")) is int
+                    and not data.get("messages")):
+                return {"status":"rejected","error_code":error["code"]}
+            return {"status":"unknown"}
+        contacts,messages=data.get("contacts"),data.get("messages")
+        if (data.get("messaging_product")!="whatsapp" or not isinstance(contacts,list)
+                or len(contacts)!=1 or contacts[0].get("wa_id")!=recipient
+                or not isinstance(messages,list) or len(messages)!=1):
+            return {"status":"unknown"}
+        provider_id=messages[0].get("id")
+        if isinstance(provider_id,str) and re.fullmatch(r"wamid\.[A-Za-z0-9_+/=.-]{1,114}",provider_id):
+            return {"status":"accepted","provider_message_id":provider_id}
+    except Exception:
+        pass
+    return {"status":"unknown"}

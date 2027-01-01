@@ -229,6 +229,22 @@ class TestApprovedReplyExecution(unittest.TestCase):
         with self.db() as session:
             row = session.query(self.message).one()
             row.status = "delivered"
+        # A naked row status is not a signed delivery receipt.
+        self.assertFalse(self.execute()["delivery_verified"])
+        import json,time
+        with self.db() as session:
+            row=session.query(self.message).one()
+            meta=json.loads(row.raw_payload)
+            meta["signed_provider_status"]={"provider_message_id":row.provider_message_id,
+                "recipient":"972500000002","phone_id":"12345678","status":"delivered",
+                "provider_timestamp":int(time.time())}
+            row.raw_payload=json.dumps(meta)
+        self.assertFalse(self.execute()["delivery_verified"])
+        with self.db() as session:
+            row=session.query(self.message).one()
+            meta=json.loads(row.raw_payload)
+            meta["signed_provider_status"]["recipient"]=self.details["phone"]
+            row.raw_payload=json.dumps(meta)
         self.assertTrue(self.execute()["delivery_verified"])
         self.assertEqual(len(self.calls),1)
 
@@ -260,6 +276,19 @@ class TestApprovedReplyExecution(unittest.TestCase):
         with self.db() as session:
             session.get(self.approval_model,self.approval_id).status="pending"
         self.assertEqual(self.execute()["status"],"blocked")
+        self.assertEqual(self.calls,[])
+
+    def test_later_signed_refusal_blocks_previously_approved_reply_before_post(self):
+        import json, uuid
+        provider_id="wamid.fixture-later-stop"
+        ident=str(uuid.uuid5(uuid.NAMESPACE_URL,"ashbel:whatsapp:inbound:"+provider_id))
+        with self.db() as session:
+            session.add(self.message(id=ident,lead_id="",channel="whatsapp",direction="inbound",
+                body="אם אפשר, אל תפנו אליי יותר",status="received",provider_message_id=provider_id,
+                raw_payload=json.dumps({"sender":self.receipt["sender"],"phone_id":"12345678",
+                    "display_phone":BUSINESS_PHONE,"provider_timestamp":self.now-1})))
+        result=self.execute()
+        self.assertEqual(result["reason"],"later_signed_contact_stop_or_history_unverified")
         self.assertEqual(self.calls,[])
 
     def test_default_off_before_any_source_or_external_io(self):

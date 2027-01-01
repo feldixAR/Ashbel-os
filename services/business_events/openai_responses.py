@@ -567,7 +567,8 @@ def _verify_public_sources(signals, consulted, domains, deadline, *, reader=None
             published = signal.get("published_date")
             if published:
                 date = dt.date.fromisoformat(published)
-                if not any(norm(v) in page for v in (date.isoformat(), date.strftime("%d.%m.%Y"), date.strftime("%d/%m/%Y"))):
+                from skills.public_demand import public_date_evidenced
+                if not public_date_evidenced(page, date):
                     continue
             elif signal.get("kind") != "referral_partner":
                 continue
@@ -689,6 +690,10 @@ def screen_live_opportunities(context, areas, *, timeout=45, axis="all", source_
                 failure_receipts[target]["alum_tender_coverage"]=exc.alum_tender_coverage
             if getattr(exc, "structured_source_failure", None):
                 failure_receipts[target]["structured_source_failure"] = exc.structured_source_failure
+            for name in ("direct_attempt_count", "remaining_url_count"):
+                value = getattr(exc, name, None)
+                if type(value) is int and value >= 0:
+                    failure_receipts[target][name] = value
             continue
         except Exception as exc:
             failures[target] = type(exc).__name__
@@ -704,7 +709,7 @@ def screen_live_opportunities(context, areas, *, timeout=45, axis="all", source_
                 "direct_revalidation_status": research.get("direct_revalidation_status"),
                 **({"provider_trace": research["provider_trace"]} if research.get("provider_trace") else {})}
         receipts[target] = {"method": research["method"] if direct_only else "provider_discovery",
-                            "new_discovery_completed": direct_new or not direct_only,
+                            "new_discovery_completed": (direct_new and not research.get("direct_scan_partial")) or not direct_only,
                             "search_calls": research["search_calls"],
                             "consulted_sources": len(research["consulted_urls"]),
                             "receipt_reused": research.get("reused", False),
@@ -717,6 +722,7 @@ def screen_live_opportunities(context, areas, *, timeout=45, axis="all", source_
                             **({"direct_source_lineage": research["direct_source_lineage"],
                                 "direct_discovery_digests": research.get("direct_discovery_digests", []),
                                 "direct_attempts": research.get("direct_attempts", []),
+                                "remaining_url_count": research.get("remaining_url_count"),
                                 "alum_tender_coverage":research.get("alum_tender_coverage",[]),
                                 "related_sources_for_permission_review": research.get("related_sources_for_permission_review",[]),
                                 "structured_source_coverage": [{k: b[k] for k in ("source_url", "status", "counts", "area_coverage", "source_sha256", "material_changed", "observed_date")} for b in research.get("structured_sources", [])]}
@@ -783,14 +789,17 @@ def screen_live_opportunities(context, areas, *, timeout=45, axis="all", source_
             status=("structured_source_scanned" if method == "direct_structured_scan" else
                     "direct_sources_discovered" if method == "direct_discovery" else
                     "revalidated_sources_new_discovery_blocked" if method == "direct_revalidation" else "research_blocked"),
-            reason=reason, new_discovery_completed=method == "direct_discovery")
+            reason=reason, new_discovery_completed=bool((receipts.get(target) or {}).get("new_discovery_completed")))
     for target,receipt in failure_receipts.items():
         if receipt.get("alum_tender_coverage"):
             result["revenue_axis_coverage"][target]["alum_tender_coverage"]=receipt["alum_tender_coverage"]
+        for name in ("direct_attempt_count", "remaining_url_count", "structured_source_failure"):
+            if name in receipt:
+                result["revenue_axis_coverage"][target][name] = receipt[name]
     for candidate in result.get("candidates", []):
         receipt = receipts.get(candidate.get("revenue_axis")) or {}
         if receipt.get("method") in {"direct_discovery", "direct_revalidation"}:
-            is_new = candidate.get("source_sha256") in receipt.get("direct_discovery_digests", [])
+            is_new = not candidate.get("registered_crm_lead_id") and candidate.get("source_sha256") in receipt.get("direct_discovery_digests", [])
             candidate["research_method"] = "direct_discovery" if is_new else "direct_revalidation"
             candidate["new_discovery"] = is_new
     for target, receipt in receipts.items():
@@ -798,6 +807,10 @@ def screen_live_opportunities(context, areas, *, timeout=45, axis="all", source_
             result["revenue_axis_coverage"][target]["alum_tender_coverage"]=receipt["alum_tender_coverage"]
         if receipt.get("structured_source_coverage"):
             result["revenue_axis_coverage"][target]["structured_source_coverage"] = receipt["structured_source_coverage"]
+        if receipt.get("method") in {"direct_discovery", "direct_revalidation", "direct_structured_scan"}:
+            result["revenue_axis_coverage"][target]["direct_attempt_count"] = len(receipt.get("direct_attempts", []))
+            if type(receipt.get("remaining_url_count")) is int:
+                result["revenue_axis_coverage"][target]["remaining_url_count"] = receipt["remaining_url_count"]
         if receipt.get("direct_scan_partial"):
             result["revenue_axis_coverage"][target]["direct_scan_partial"] = True
         if receipt["partial_tool_receipt"]:
@@ -818,6 +831,13 @@ def screen_live_opportunities(context, areas, *, timeout=45, axis="all", source_
                 "public_research_direct_evidence_preferred", "public_research_source_focus_direct_only"}:
             unknown.append(target)
     unknown.extend(a for a in failures if a not in failure_receipts)
+    # The initial snapshot is the admission evidence when it denied the job.
+    # If an intervening reservation exhausted a limit, record a second
+    # advisory guard receipt without replaying a provider request.
+    guard_after = None
+    if pilot and "openai_pilot_lifetime_limit" in failures.values() and not (
+            (guard or {}).get("research_admission_blocker")):
+        guard_after = budget_snapshot()
     return {**result, "research": {"search_calls": sum(r["search_calls"] for r in receipts.values()) + failed_measured,
                                   "failed_observed_tool_calls": failed_measured,
                                   "unmeasured_attempt_axes": unknown,
@@ -829,5 +849,6 @@ def screen_live_opportunities(context, areas, *, timeout=45, axis="all", source_
                                    "directly_revalidated_axes": [a for a, r in receipts.items() if r["method"] == "direct_revalidation"],
                                   "directly_discovered_axes": [a for a, r in receipts.items() if r["method"] == "direct_discovery"],
                                   "pilot_guard_before_research": guard,
+                                  "pilot_guard_after_research": guard_after,
                                   "provider_trace": next((r["provider_trace"] for r in receipts.values()
                                                           if r["method"] == "provider_discovery"), None)}}

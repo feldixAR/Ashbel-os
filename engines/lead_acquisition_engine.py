@@ -348,14 +348,16 @@ def review_public_opportunities(context, signals, areas, *, today=None, consulte
                                  unicodedata.normalize("NFKC", value).casefold()))
         return next(iter(matches)) if len(matches) == 1 else None
 
-    known_names = {(key(row["name"]), key(str(row.get("city") or ""))) for row in records}
+    known_names = {}
     known_urls = {}
+    for row in records:
+        known_names.setdefault((key(row["name"]), key(str(row.get("city") or ""))), []).append(row)
     for row in records:
         try:
             url = public_opportunity_url(row.get("source_url"))
         except (TypeError, ValueError):
             continue
-        known_urls.setdefault(url, []).append((lot(row["name"]), key(str(row.get("city") or ""))))
+        known_urls.setdefault(url, []).append((lot(row["name"]), key(str(row.get("city") or "")), row))
 
     def url_conflict(identities, candidate_lot, candidate_city):
         # Missing identity for either record cannot establish distinctness.
@@ -414,10 +416,10 @@ def review_public_opportunities(context, signals, areas, *, today=None, consulte
                     or (published is not None and (published > observed or (today - published).days > 90))):
                 raise ValueError("stale_or_future_source")
             deadline = None
+            from skills.public_demand import public_date_evidenced
             if signal.get("deadline") and opportunity != "aluminum_rfq":
                 deadline = date(signal.get("deadline"))
-                if deadline <= today or (published is not None and deadline < published) or not any(
-                        d in excerpt for d in (deadline.isoformat(), deadline.strftime("%d.%m.%Y"), deadline.strftime("%d/%m/%Y"))):
+                if deadline <= today or (published is not None and deadline < published) or not public_date_evidenced(excerpt, deadline):
                     raise ValueError("expired_or_unverified_deadline")
             if opportunity == "aluminum_rfq":
                 deadline = date(signal.get("deadline"))
@@ -425,8 +427,7 @@ def review_public_opportunities(context, signals, areas, *, today=None, consulte
                     raise ValueError("expired_or_same_day_deadline")
                 if not (re.search(r"אלומיניום|aluminium|aluminum", excerpt, re.I)
                         and re.search(r"מכרז|הצעות מחיר|הגשת הצעות|בקשת הצעה|tender|rfq", excerpt, re.I)
-                        and any(d in excerpt for d in (deadline.isoformat(),
-                                         deadline.strftime("%d.%m.%Y"), deadline.strftime("%d/%m/%Y")))):
+                        and public_date_evidenced(excerpt, deadline)):
                     raise ValueError("rfq_scope_or_deadline_not_evidenced")
                 category = "rfq_needs_verification"
             elif opportunity == "residential_project":
@@ -441,9 +442,23 @@ def review_public_opportunities(context, signals, areas, *, today=None, consulte
             candidate_lot = lot(name)
             if candidate_lot and candidate_lot != lot(excerpt):
                 raise ValueError("project_lot_not_evidenced")
-            if (not identity[0] or not identity[1] or identity in known_names
+            # A source-bound owner-registered opportunity is a continuation,
+            # not a newly discovered lead. Permit revalidation of *only* its
+            # exact canonical row; all other name/URL collisions remain blocked.
+            from services.business_events.phase2_registration import registered_continuation_identity
+            revenue_axis = ("private_homes" if opportunity=="private_home" else
+                            "referral_partners" if opportunity=="referral_partner" else "residential_buildings")
+            name_matches = known_names.get(identity, [])
+            registered, continuation = None, None
+            if len(name_matches)==1:
+                continuation=registered_continuation_identity(name_matches[0],records=records,
+                    project_name=name,city=city,source_url=url,revenue_axis=revenue_axis)
+                registered=name_matches[0] if continuation else None
+            other_urls = [(old_lot,old_city) for old_lot,old_city,row in known_urls.get(url, ())
+                          if row is not registered]
+            if (not identity[0] or not identity[1] or (name_matches and registered is None)
                     or (identity[0], "") in known_names
-                    or url_conflict(known_urls.get(url, ()), candidate_lot, identity[1])):
+                    or url_conflict(other_urls, candidate_lot, identity[1])):
                 raise ValueError("possible_existing_crm_record")
             if identity in seen or url_conflict(seen_urls.get(url, ()), candidate_lot, identity[1]):
                 raise ValueError("batch_duplicate")
@@ -531,14 +546,14 @@ def review_public_opportunities(context, signals, areas, *, today=None, consulte
             qualified.append({
                 "project_name": name, "city": city, "project_stage": stage,
                 "category": category,
-                "revenue_axis": ("private_homes" if opportunity == "private_home" else
-                                 "referral_partners" if opportunity == "referral_partner" else "residential_buildings"),
+                "revenue_axis": revenue_axis,
+                **(continuation or {}),
                 "source_url": url, "source_sha256": digest, "published_date": published.isoformat() if published else None,
                 "observed_date": observed.isoformat(), "deadline": deadline.isoformat() if deadline else None,
                 "evidence_status": ("source_verified_candidate" if corroborated else
                                     "provider_consulted_unverified" if consulted_urls is not None else "supplied_unverified"),
                 **({"source_checked_at": check["checked_at"]} if corroborated else {}),
-                "score": score.score, "recorded_units": units, "first_building_fit": first_building_fit, "dedup_status": "no_exact_project_identity_match_review_required",
+                "score": score.score, "recorded_units": units, "first_building_fit": first_building_fit, "dedup_status": ("exact_registered_canonical_continuation" if registered else "no_exact_project_identity_match_review_required"),
                 "next_action": next_action,
                 "approval_draft": (f"טיוטת בירור פנימית בלבד — {name}, {city}. "
                                    f"נא לברר מסמכי חבילת האלומיניום, תנאי סף ומועד הגשה {deadline.isoformat()}; "

@@ -171,21 +171,159 @@ def reply_target(rows, receipt, requested_id):
     return {"status": "matched", "row": number, "lead_id": requested_id, "note": row[11], "cells": row}
 
 
+# An explicit no-contact receipt stays in the canonical CRM history.
+# Unlike a plain commercial refusal, it blocks all contact recommendations.
+_NO_CONTACT_MARKER = re.compile(r"\[ashbel-(?:no-contact|contact-hold):[0-9a-f]{64}\]")
+
+
+def contact_suppressed(note):
+    return bool(_NO_CONTACT_MARKER.search(str(note or "")))
+
+
+def contact_suppression_state(note):
+    value=str(note or "")
+    if re.search(r"\[ashbel-no-contact:[0-9a-f]{64}\]",value):
+        return "revoked"
+    if re.search(r"\[ashbel-contact-hold:[0-9a-f]{64}\]",value):
+        return "review_hold"
+    return None
+
+
+def signed_contact_stop_since(recipient, phone_id, baseline_timestamp, *, db_session=None):
+    """Read current signed inbox before any provider POST, including replies
+    whose CRM note may be delayed. Ambiguous identity or unavailable history
+    cannot become permission. No provider network request or new state.
+    """
+    import json
+    from contextlib import nullcontext
+    import uuid
+    from services.storage.db import get_session
+    from services.storage.models.message import MessageModel
+    if type(baseline_timestamp) is not int:
+        return True
+    try:
+        with (nullcontext(db_session) if db_session is not None else get_session()) as session:
+            rows=(session.query(MessageModel).filter_by(channel="whatsapp",direction="inbound")
+                  .filter(MessageModel.raw_payload.contains(recipient)).limit(1001).all())
+            if len(rows)>1000:
+                return True
+            for row in rows:
+                if not row.provider_message_id or row.status!="received":
+                    continue
+                try:
+                    meta=json.loads(row.raw_payload or "{}")
+                except (ValueError,TypeError):
+                    continue
+                if (not isinstance(meta,dict) or meta.get("sender")!=recipient or meta.get("phone_id")!=phone_id
+                        or meta.get("display_phone")!=BUSINESS_PHONE
+                        or row.id!=str(uuid.uuid5(uuid.NAMESPACE_URL,"ashbel:whatsapp:inbound:"+row.provider_message_id))):
+                    continue
+                if classify_verified_reply(row.body)["disposition"] in {"opt_out","contact_hold","refused","wrong_contact"}:
+                    stamp=meta.get("provider_timestamp")
+                    if type(stamp) is not int or stamp>=baseline_timestamp:
+                        return True
+        return False
+    except Exception:
+        return True
+
+
+def classify_verified_reply(body):
+    """Conservative lexical triage of the signed body, never the owner summary.
+    No inference of attachment receipt, booked appointment or consent.
+    """
+    value = norm(body)
+    # Courtesy modifiers ("אם אפשר", "בבקשה") strengthen rather than
+    # negate a stop-contact request. Quoted or hypothetical requests remain
+    # blocked pending review rather than irreversibly classified as opt-out.
+    stop = (r"אל תפנו אלי[י]?|אל תצרו (?:איתי |עמי )?קשר|נא להסיר אותי|"
+            r"(?:תפסיקו|תפסיק|תפסיקי|הפסיקו|הפסק) (?:לפנות|לשלוח)(?: אלי[י]?| לי)?|"
+            r"(?:תורידו|תוריד|תסירו|תסיר|הסר|הסירו) אותי (?:מהרשימה|מרשימת)|לא (?:רוצה שיפנו|לפנות) אלי[י]?|"
+            r"אל תשלחו לי (?:עוד |יותר )?הודעות|אל תשלחו לי הודעות נוספות|"
+            r"לא (?:רוצה|מעוניי[נן]ת?) (?:לקבל|שתשלחו לי) (?:עוד |יותר )?(?:הודעות|פניות)|"
+            r"(?:נא |בבקשה )?לא לשלוח לי (?:עוד |יותר )?(?:הודעות|פניות)|"
+            r"אל (?:תתקשרו|תתקשר|תכתבו|תכתוב|תשלחו|תפנו) (?:אלי[י]?|לי)(?: שוב| יותר| עוד)?|"
+            r"(?:אל|לא) (?:לפנות|ליצור קשר|להתקשר)(?: אלי[י]?| איתי)?(?: שוב| יותר)?[.!]?$|"
+            r"do not contact me|don[’']t contact me|stop (?:messaging|contacting) me|stop all communication|unsubscribe|"
+            r"remove me from (?:the |your )?(?:list|mailing list)")
+    hypothetical = bool(re.search(r"למשל|דוגמה|אמר ש|כתב ש|שאל אם|אם הוא |אם היא |example|hypothetical|he said|she said",value))
+    if re.search(stop,value):
+        return {"disposition":"contact_hold" if hypothetical else "opt_out", "next_action":"suppress_contact"}
+    rules = (
+        ("refused", r"לא מעוניי[נן]|לא רלוונטי|כבר סגר(?:נו|תי)|לא תודה|not interested|no thanks", "record_refusal_review"),
+        ("wrong_contact", r"לא אני (?:האחראי|מטפל|מקבל החלטות)|(?:אני |זה )?לא (?:הכתובת|האיש הנכון|איש הקשר|האחראי|מטפל בזה)|(?:יש לפנות|צריך לפנות|תפנו) (?:ל|אל )[^ ]+|wrong person|not my department|wrong number", "verify_decision_maker_internally"),
+        ("meeting_reported", r"(?:מאשר(?:ת)?|מסכים|מסכימה|קבענו) (?:את )?(?:הפגישה|פגישה)|meeting confirmed", "verify_meeting_agreement"),
+        ("meeting_proposed", r"(?:נקבע|בואו נקבע|אפשר לתאם|אפשר לקבוע|אשמח ל|מעוניין ב)\s*פגישה|let.s meet", "review_meeting_request"),
+        ("spec_requested", r"(?:שלחו|תשלחו|נא לשלוח|אפשר לקבל|אשמח לקבל)\s*(?:לי |לנו )?(?:את )?(?:המפרט|מפרט|תוכניות|תכניות|כתב כמויות|כתב הכמויות|הצעת מחיר)|please send (?:the )?(?:plans|specifications|quote)", "review_document_or_quote_request"),
+        ("spec_reported", r"(?:מצורף|מצורפת|שלחתי|מצרף)\s*(?:את )?(?:המפרט|מפרט|תוכניות|תכניות|כתב כמויות|כתב הכמויות)", "verify_document_receipt"),
+        ("needs_details", r"(?:אפשר|רוצה|אשמח)\s*(?:לקבל |לשמוע )?(?:פרטים|מידע נוסף)|more details", "review_requested_details"),
+        ("interested", r"אני מעוניי[נן]|אנחנו מעוניינים|נשמח להתקדם|interested in", "review_next_business_step"),
+    )
+    for kind, pattern, action in rules:
+        if re.search(pattern, value):
+            if hypothetical:
+                return {"disposition": "unknown", "next_action": "review_reply_internally"}
+            return {"disposition": kind, "next_action": action}
+    return {"disposition": "unknown", "next_action": "review_reply_internally"}
+
+
+def classify_reply_evidence(receipt):
+    """Classify only verified source evidence, never an owner's characterization.
+
+    A signed attachment reference proves the provider offered a file, not that
+    we received its bytes or that it is an approved specification. Meeting
+    agreement is separately bound to an approved prior proposal in the inbox.
+    """
+    classified = classify_verified_reply(receipt.get("body", ""))
+    if classified["disposition"] in {"opt_out", "contact_hold", "refused", "wrong_contact"}:
+        return classified
+    attachment = receipt.get("document")
+    if attachment:
+        from services.integrations.stage2_progression import verified_spec_evidence
+        evidence = verified_spec_evidence(receipt)
+        if evidence:
+            return {"disposition":"spec_received", "next_action":"review_received_specification",
+                    "document_evidence": evidence}
+        from services.integrations.stage2_progression import is_spec_document
+        return ({"disposition":"spec_reported", "next_action":"verify_document_receipt"} if is_spec_document(receipt)
+                else {"disposition":"document_reported","next_action":"review_received_attachment"})
+    from services.integrations.stage2_progression import verified_meeting_evidence
+    meeting = verified_meeting_evidence(receipt)
+    if meeting:
+        return {"disposition":"meeting_agreed", "next_action":"prepare_agreed_meeting_calendar",
+                "meeting_evidence":meeting}
+    return classified
+
+
 def record_reply(receipt, requested_id, summary, read_rows, replace_note):
     """One CRM note, evidence-linked, without changing the stage or sending.
 
     Provider text remains in the existing signed message store. The owner
     supplies an explicitly reviewed summary, not a simulated customer action.
     """
-    if not literal(summary, 1000) or "[ashbel" in summary.casefold():
+    if not literal(summary, 1000) or "[ashbel" in summary.casefold() or "|" in summary:
         return blocked("reply_summary_invalid")
     if (not isinstance(receipt, dict) or not literal(receipt.get("id"),120)
-            or not isinstance(receipt.get("body"), str) or not receipt["body"]):
+            or not isinstance(receipt.get("body"), str)
+            or (not receipt["body"] and not receipt.get("document"))):
         return blocked("reply_source_content_unverified")
     marker = "[ashbel-wa-reply:" + hashlib.sha256(receipt["id"].encode()).hexdigest() + "]"
     digest = hashlib.sha256(receipt["body"].encode()).hexdigest()
     line = marker + " אסמכתת WhatsApp נכנסת; תקציר שנבדק: " + summary.strip() + " | sha256:" + digest
-    return _record_evidence_note(receipt, requested_id, marker, line, read_rows, replace_note)
+    classification = classify_reply_evidence(receipt)
+    if classification["disposition"] != "unknown":
+        line += " | disposition:" + classification["disposition"]
+    if proof := classification.get("document_evidence"):
+        line += " | document:" + proof["sha256"] + ":" + str(proof["byte_count"])
+    if meeting := classification.get("meeting_evidence"):
+        line += " | meeting:" + meeting["date"] + "T" + meeting["time"] + ":" + meeting["proposal_sha256"]
+    stamp=receipt.get("provider_timestamp")
+    if type(stamp) is int and 0 < stamp < 4102444800:
+        line += " | receipt_timestamp:" + str(stamp)
+    if classification["disposition"] in {"opt_out","contact_hold","refused","wrong_contact"}:
+        marker_kind = "no-contact" if classification["disposition"]=="opt_out" else "contact-hold"
+        line += " [ashbel-"+marker_kind+":" + hashlib.sha256(receipt["id"].encode()).hexdigest() + "]"
+    result = _record_evidence_note(receipt, requested_id, marker, line, read_rows, replace_note)
+    return {**result, **classification, "provider_timestamp":stamp, "contact_suppressed": classification["disposition"] in {"opt_out","contact_hold","refused","wrong_contact"}} if result["status"] == "verified" else result
 
 
 def _record_evidence_note(receipt, requested_id, marker, line, read_rows, replace_note):
@@ -265,9 +403,22 @@ def register_reply_review(result, workbook, ingest_event, get_event):
     if not re.fullmatch(r"\[ashbel-wa-reply:[0-9a-f]{64}\]", marker) or not literal(lead_id,70):
         return {**result,"review_event_status":"blocked_invalid_receipt"}
     facts = {"lead_id":lead_id,"reply_marker":marker,"contact_permission":"unverified"}
+    if result.get("disposition") and result["disposition"] != "unknown":
+        facts.update(reply_disposition=result["disposition"], reply_next_action=result["next_action"])
+        if result.get("document_evidence"):
+            facts["reply_document_evidence"]=result["document_evidence"]
+        if result.get("meeting_evidence"):
+            facts["reply_meeting_evidence"]=result["meeting_evidence"]
+        if result.get("contact_suppressed") is True:
+            facts["contact_permission"] = "revoked" if result["disposition"]=="opt_out" else "review_hold"
+    stamp=result.get("provider_timestamp")
+    occurred_at=(dt.datetime.fromtimestamp(stamp,dt.timezone.utc).isoformat()
+                 if type(stamp) is int and 0 < stamp < 4102444800 else dt.datetime.now(dt.timezone.utc).isoformat())
+    if type(stamp) is int and 0 < stamp < 4102444800:
+        facts["reply_provider_timestamp"]=stamp
     envelope = {"source":"canonical_whatsapp_reply","source_event_id":marker,
                 "source_ref":workbook+"#lead:"+lead_id,"event_type":"message.received",
-                "occurred_at":dt.datetime.now(dt.timezone.utc).isoformat(),"facts":facts}
+                "occurred_at":occurred_at,"facts":facts}
     try:
         event = ingest_event(envelope)
         stored = get_event(event["id"])
@@ -294,6 +445,10 @@ def prepare_reply_approval(receipt, lead_id, draft_body, rows, event):
     target=reply_target(rows,receipt,lead_id)
     if target["status"]!="matched":
         return target
+    from services.integrations.business_source import contact_permission_state
+    if (contact_suppressed(target["note"]) or contact_permission_state(target["cells"][38],target["cells"][1],target["cells"][39])=="blocked"
+            or classify_verified_reply(receipt.get("body"))["disposition"] in {"opt_out","contact_hold","refused","wrong_contact"}):
+        return blocked("contact_permission_revoked")
     marker="[ashbel-wa-reply:"+hashlib.sha256(receipt["id"].encode()).hexdigest()+"]"
     facts=(event or {}).get("facts") or {}
     output=(event or {}).get("output") or {}
@@ -313,6 +468,57 @@ def prepare_reply_approval(receipt, lead_id, draft_body, rows, event):
                        "business_phone":BUSINESS_PHONE,"draft_body":draft_body,
                        "draft_sha256":hashlib.sha256(draft_body.encode()).hexdigest(),
                        "reply_event_id":event["id"],"reply_marker":marker}}
+
+
+def canonical_reply_outbound_result(row, details, approval_id, phone_id, *, clock=None):
+    """Read an exact claimed reply; delivery requires a signed provider receipt."""
+    import datetime as dt
+    import json
+    import time
+    import uuid
+    clock=clock or time.time
+    message_id=str(uuid.uuid5(uuid.NAMESPACE_URL,"ashbel:whatsapp:outbound-reply:"+details["reply_marker"]))
+    unknown={"status":"outcome_unverified","reason":"do_not_retry_reconcile_provider",
+        "message_record_id":message_id,"sent_outreach":None,"delivery_verified":False,"crm_written":False}
+    metadata={"kind":"canonical_whatsapp_reply","approval_id":approval_id,
+        "draft_sha256":details["draft_sha256"],"reply_event_id":details["reply_event_id"],
+        "reply_marker":details["reply_marker"],"phone_id":phone_id,"display_phone":BUSINESS_PHONE,
+        "recipient":details["phone"]}
+    try:
+        stored=json.loads(row.raw_payload or "{}")
+        if (row.id!=message_id or row.channel!="whatsapp" or row.direction!="outbound"
+                or row.lead_id!=details["lead_id"] or row.body!=details["draft_body"]
+                or hashlib.sha256(row.body.encode()).hexdigest()!=details["draft_sha256"]
+                or not isinstance(stored,dict) or {k:v for k,v in stored.items() if k not in
+                    {"crm_note_status","crm_note_marker","signed_provider_status","pending_signed_provider_statuses"}}!=metadata):
+            return {**unknown,"reason":"reply_already_claimed_by_different_draft"}
+    except (AttributeError,TypeError,ValueError):
+        return {**unknown,"reason":"reply_already_claimed_by_different_draft"}
+    if row.status not in {"sent","delivered","read","failed"} or not isinstance(row.provider_message_id,str) or not re.fullmatch(
+            r"wamid\.[A-Za-z0-9_+/=.-]{1,114}",row.provider_message_id):
+        return unknown
+    signed=stored.get("signed_provider_status") or {}
+    try:
+        accepted=dt.datetime.fromisoformat(row.sent_at_il)
+        accepted_stamp=accepted.timestamp() if accepted.tzinfo is not None else None
+        stamp=signed.get("provider_timestamp")
+        valid_time=(accepted_stamp is not None and 0<accepted_stamp<=clock()+300 and type(stamp) is int
+                    and accepted_stamp-300<=stamp<=clock()+300)
+    except (ValueError,TypeError,AttributeError,OverflowError):
+        valid_time=False
+        accepted_stamp=None
+    proven=bool(valid_time and signed.get("provider_message_id")==row.provider_message_id
+        and signed.get("recipient")==details["phone"] and signed.get("phone_id")==phone_id
+        and signed.get("status")==row.status)
+    delivered=proven and row.status in {"delivered","read"}
+    failed=proven and row.status=="failed"
+    result={"status":"provider_failed" if failed else "accepted","message_record_id":message_id,
+        "provider_message_id":row.provider_message_id,"provider_status":row.status if proven else "accepted",
+        "lead_id":details["lead_id"],"draft_sha256":details["draft_sha256"],
+        "sent_outreach":True,"delivery_verified":bool(delivered),"crm_written":False}
+    if delivered:
+        result.update(accepted_timestamp=accepted_stamp,delivery_timestamp=stamp)
+    return result
 
 
 def execute_verified_reply(data, receipt, rows, event, phone_id, send_text, *, now=None):
@@ -357,11 +563,35 @@ def execute_verified_reply(data, receipt, rows, event, phone_id, send_text, *, n
     expected_id = str(uuid.uuid5(uuid.NAMESPACE_URL, "ashbel:canonical_reply_draft:"
                                   + details["reply_event_id"] + ":" + digest))
     target = reply_target(rows, receipt, details["lead_id"])
-    # Owner explicitly confirms consent; unknown or prohibited CRM values do
-    # not become permission. Only the existing reviewed-intake value is
-    # supported here; all other values require a separate policy review.
+    # Known canonical first-contact consent is an actual actionable basis,
+    # but must be read back from the signed inbox and exact CRM project.
+    # The existing explicitly reviewed inbound reply path retains its narrower
+    # owner-confirmed consent gate and 24-hour signed provider window.
+    from services.integrations.business_source import contact_permission_state
+    def consent_valid():
+        if target["status"] != "matched":
+            return False
+        cells=target["cells"]
+        # Never downgrade an existing Stage-2 relationship to the older
+        # owner-reviewed inbound-only consent path.
+        try:
+            from sqlalchemy import or_
+            with get_session() as db:
+                prior=db.query(MessageModel).filter_by(channel="whatsapp",direction="outbound").filter(
+                    MessageModel.raw_payload.contains("canonical_whatsapp_first_contact"),
+                    or_(MessageModel.lead_id==details["lead_id"],MessageModel.raw_payload.contains(details["phone"]))
+                ).first()
+            if cells[38] == "נדרש אישור לפנייה":
+                return prior is None
+            if contact_permission_state(cells[38],cells[1],cells[39])!="actionable":
+                return False
+            from services.integrations.first_contact_transport import read_verified_consent
+            return read_verified_consent(None, details["phone"], phone_id, cells[7], rows,
+                                         details["lead_id"], now=clock) is not None
+        except Exception:
+            return False
     if (approval_id != expected_id or len(details["lead_id"]) > 36
-            or target["status"] != "matched" or target["cells"][38] != "נדרש אישור לפנייה"
+            or target["status"] != "matched" or not consent_valid()
             or target["cells"][1] in ("סגור", "נסגר", "לא רלוונטי", "סגר אצל אחר")
             or sum(str(row[11]).count(details["reply_marker"]) for row in rows[1:] if len(row) > 11) != 1):
         return blocked("approved_reply_identity_or_contact_permission_unverified")
@@ -377,25 +607,9 @@ def execute_verified_reply(data, receipt, rows, event, phone_id, send_text, *, n
                "delivery_verified": False, "crm_written": False}
 
     def result_for(row):
-        try:
-            stored_meta = json.loads(row.raw_payload or "{}")
-        except (ValueError, TypeError):
-            stored_meta = {}
-        if (row.channel != "whatsapp" or row.direction != "outbound"
-                or row.lead_id != details["lead_id"] or row.body != details["draft_body"]
-                or not isinstance(stored_meta, dict)
-                or {k:v for k,v in stored_meta.items() if k not in ("crm_note_status","crm_note_marker")} != metadata):
-            return {**unknown, "reason": "reply_already_claimed_by_different_draft"}
-        if row.status in ("sent", "delivered", "read") and row.provider_message_id:
-            return {"status": "accepted", "message_record_id": message_id,
-                    "provider_message_id": row.provider_message_id, "provider_status": row.status,
-                    "lead_id": details["lead_id"], "draft_sha256": digest,
-                    "sent_outreach": True, "delivery_verified": row.status in ("delivered", "read"),
-                    "crm_written": False}
-        if row.status == "failed" and row.provider_message_id:
-            return {**unknown, "status": "provider_failed", "provider_status": "failed",
-                    "provider_message_id": row.provider_message_id}
-        return unknown
+        # The provider status timestamp uses real UTC; `now` controls only the
+        # inbound reply window in isolated test fixtures.
+        return canonical_reply_outbound_result(row,details,approval_id,phone_id)
 
     def within_window():
         stamp = receipt.get("provider_timestamp")
@@ -411,6 +625,8 @@ def execute_verified_reply(data, receipt, rows, event, phone_id, send_text, *, n
                 return blocked("no_existing_outbound_receipt_to_reconcile")
             if not within_window():
                 return blocked("signed_provider_timestamp_missing_or_reply_window_closed")
+            if signed_contact_stop_since(details["phone"],phone_id,receipt.get("provider_timestamp")):
+                return blocked("later_signed_contact_stop_or_history_unverified")
             db.add(MessageModel(id=message_id, lead_id=details["lead_id"], channel="whatsapp",
                                 direction="outbound", body=details["draft_body"], status="send_claimed",
                                 raw_payload=raw))
@@ -428,16 +644,27 @@ def execute_verified_reply(data, receipt, rows, event, phone_id, send_text, *, n
     # Claim committed; even failed readback, crash or time boundary must not
     # trigger another attempt. All uncertainty is explicit to the caller.
     try:
+        def claimed_metadata(claimed):
+            if not claimed or claimed.status!="send_claimed":
+                return None
+            try:
+                stored=json.loads(claimed.raw_payload or "{}")
+                if {k:v for k,v in stored.items() if k!="pending_signed_provider_statuses"}!=metadata:
+                    return None
+                return stored
+            except (ValueError,TypeError,AttributeError):
+                return None
         with get_session() as db:
             claimed = db.get(MessageModel, message_id)
-            if not claimed or claimed.status != "send_claimed" or claimed.raw_payload != raw:
+            if claimed_metadata(claimed) is None:
                 return unknown
-        if not within_window():
+        if not within_window() or not consent_valid() or signed_contact_stop_since(details["phone"],phone_id,receipt.get("provider_timestamp")):
             return unknown
         provider_id = send_text(details["phone"], details["draft_body"])
         with get_session() as db:
-            claimed = db.get(MessageModel, message_id)
-            if not claimed or claimed.status != "send_claimed" or claimed.raw_payload != raw:
+            claimed=db.query(MessageModel).filter_by(id=message_id).with_for_update().one_or_none()
+            stored=claimed_metadata(claimed)
+            if stored is None:
                 return unknown
             valid = isinstance(provider_id, str) and re.fullmatch(r"wamid\.[A-Za-z0-9_+/=.-]{1,114}", provider_id)
             if not valid or db.query(MessageModel).filter_by(provider_message_id=provider_id).first():
@@ -446,6 +673,22 @@ def execute_verified_reply(data, receipt, rows, event, phone_id, send_text, *, n
                 claimed.provider_message_id = provider_id
                 claimed.status = "sent"
                 claimed.sent_at_il = dt.datetime.now(ZoneInfo("Asia/Jerusalem")).isoformat()
+                accepted=dt.datetime.fromisoformat(claimed.sent_at_il).timestamp()
+                pending=stored.get("pending_signed_provider_statuses") or []
+                matched=[r for r in pending if isinstance(r,dict) and r.get("provider_message_id")==provider_id
+                    and r.get("recipient")==details["phone"] and r.get("phone_id")==phone_id
+                    and r.get("status") in {"sent","failed","delivered","read"}
+                    and type(r.get("provider_timestamp")) is int and accepted-300<=r["provider_timestamp"]<=time.time()+300]
+                if matched:
+                    levels={"sent":1,"failed":2,"delivered":3,"read":4}
+                    signed=max(matched,key=lambda r:(levels[r["status"]],r["provider_timestamp"]))
+                    claimed.status=signed["status"]
+                    metadata["signed_provider_status"]=signed
+                    if claimed.status=="delivered":
+                        claimed.delivered_at_il=claimed.sent_at_il
+                    elif claimed.status=="read":
+                        claimed.read_at_il=claimed.sent_at_il
+                claimed.raw_payload=json.dumps(metadata,sort_keys=True,separators=(",",":"))
         with get_session() as db:
             claimed = db.get(MessageModel, message_id)
             return result_for(claimed) if claimed else unknown
@@ -453,7 +696,7 @@ def execute_verified_reply(data, receipt, rows, event, phone_id, send_text, *, n
         return unknown
 
 
-def prepare_first_contact_preview(rows, data, *, phone_id, existing_outbound):
+def prepare_first_contact_preview(rows, data, *, phone_id, existing_outbound, phase1_binding=None):
     """Read-only preflight. Never grant transport permission or send a template.
 
     Bind the exact target, body and template request. A prior outbound to the
@@ -480,14 +723,20 @@ def prepare_first_contact_preview(rows, data, *, phone_id, existing_outbound):
         if row[12] == lead_id or phone(row[15]) == recipient:
             matches.append(row)
     if (len(matches) != 1 or matches[0][12] != lead_id or phone(matches[0][15]) != recipient
-            or not matches[0][7] or matches[0][1] in ("סגור", "נסגר", "לא רלוונטי", "סגר אצל אחר")):
+            or not matches[0][7] or contact_suppressed(matches[0][11])
+            or matches[0][1] in ("סגור", "נסגר", "לא רלוונטי", "סגר אצל אחר")):
         return blocked("first_contact_target_unverified_or_ambiguous")
+    from services.integrations.business_source import contact_permission_state
+    if contact_permission_state(matches[0][38], matches[0][1], matches[0][39])=="blocked":
+        return blocked("contact_permission_revoked")
     ident = str(uuid.uuid5(uuid.NAMESPACE_URL, "ashbel:whatsapp:first-contact:" + recipient))
     if existing_outbound(lead_id, recipient, ident):
         return blocked("first_contact_already_attempted_or_followup_required")
     details = {"lead_id": lead_id, "recipient": recipient, "business_phone": BUSINESS_PHONE,
                "phone_id": phone_id, "template_name": template, "template_language": language,
                "draft_sha256": hashlib.sha256(body.encode()).hexdigest(), "action": "first_contact"}
+    if phase1_binding is not None:
+        details["phase1_binding"] = phase1_binding
     digest = hashlib.sha256(json.dumps(details, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
     supplied = data.get("approval_digest")
     if supplied is not None and supplied != digest:
@@ -500,16 +749,16 @@ def prepare_first_contact_preview(rows, data, *, phone_id, existing_outbound):
             "crm_written": False, "sent_outreach": False, "can_send": False}
 
 
-def approve_first_contact_draft(rows, data, *, phone_id, existing_outbound, record_approval):
+def approve_first_contact_draft(rows, data, *, phone_id, existing_outbound, record_approval, phase1_binding=None):
     """Record only review of the exact draft, never permission to contact a lead.
 
     Re-run the canonical preview against current rows and outbound history
     before recording the explicitly confirmed digest. The existing approval
-    repository enforces one record per recipient and verifies its readback.
+    repository enforces one current immutable version per recipient and verifies its readback.
     """
     if data.get("confirm_first_contact_draft") is not True or not isinstance(data.get("approval_digest"), str):
         return blocked("exact_first_contact_draft_confirmation_required")
-    preview = prepare_first_contact_preview(rows, data, phone_id=phone_id, existing_outbound=existing_outbound)
+    preview = prepare_first_contact_preview(rows, data, phone_id=phone_id, existing_outbound=existing_outbound, phase1_binding=phase1_binding)
     if preview["status"] != "first_contact_preview_only":
         return preview
     if not preview["exact_digest_matches"]:
@@ -531,8 +780,55 @@ def approve_first_contact_draft(rows, data, *, phone_id, existing_outbound, reco
                                 "verified_first_contact_transport", "explicit_transport_approval"]}
 
 
+def _canonical_note_writer(session, url):
+    from urllib.parse import quote
+    from services.integrations.lead_writeback import _replace_cell
+    metadata=session.get(url,params={"fields":"sheets.properties(sheetId,title)"},
+                         timeout=(5,15),allow_redirects=False)
+    metadata.raise_for_status()
+    targets=[x["properties"]["sheetId"] for x in metadata.json().get("sheets",[])
+             if x.get("properties",{}).get("title")=="לידים"]
+    if len(targets)!=1 or type(targets[0]) is not int:
+        raise ValueError("lead_sheet_not_unique")
+    def replace_note(row,old,new,expected):
+        # Reuse the calendar writer's bounded empty-cell pattern:
+        # FORMULA read rejects a hidden formula, and a fresh
+        # full-row comparison verifies all fields before update.
+        row_url=url+"/values/"+quote(f"'לידים'!A{row}:AR{row}",safe="")
+        def read_one(mode):
+            r=session.get(row_url,params={"valueRenderOption":mode},
+                          timeout=(5,15),allow_redirects=False)
+            r.raise_for_status()
+            rows=r.json().get("values") or []
+            if len(rows)!=1 or len(rows[0])>len(HEADERS):
+                return None
+            return rows[0]+[""]*(len(HEADERS)-len(rows[0]))
+        formatted=read_one("FORMATTED_VALUE")
+        raw=read_one("FORMULA")
+        if formatted!=expected or raw is None or raw[11]!=old or raw[12]!=expected[12]:
+            return False
+        if old=="":
+            # No findReplace on an empty cell. The existing app
+            # lock serializes writers; the caller verifies the
+            # entire row after this single field update.
+            r=session.post(url+":batchUpdate",json={"requests":[{"updateCells":{
+                "range":{"sheetId":targets[0],"startRowIndex":row-1,"endRowIndex":row,
+                         "startColumnIndex":11,"endColumnIndex":12},
+                "rows":[{"values":[{"userEnteredValue":{"stringValue":new}}]}],
+                "fields":"userEnteredValue"}}]},timeout=(5,15),allow_redirects=False)
+            r.raise_for_status()
+            return True
+        def replace(request):
+            r=session.post(url+":batchUpdate",json={"requests":[{"findReplace":request}]},
+                           timeout=(5,15),allow_redirects=False)
+            r.raise_for_status()
+            replies=r.json().get("replies") or [{}]
+            return replies[0].get("findReplace",{}).get("occurrencesChanged",0)
+        return _replace_cell(replace,targets[0],row,11,old,new)
+    return replace_note
+
 def canonical_whatsapp_intake(data, *, reply=False, gmail=False, draft=False, send=False, first_contact=False,
-                              first_contact_approval=False):
+                              first_contact_approval=False, phase1_handoff=False, first_contact_transport=False, first_contact_reconcile=False):
     """Existing canonical intake route for reviewed inbound provider receipts."""
 
     import datetime as dt
@@ -545,6 +841,20 @@ def canonical_whatsapp_intake(data, *, reply=False, gmail=False, draft=False, se
         return blocked("invalid_intake_request")
     if first_contact_approval and not first_contact:
         return blocked("first_contact_approval_requires_canonical_preview")
+    if first_contact_reconcile and (not first_contact or first_contact_approval or first_contact_transport
+                                   or data.get("action")!="reconcile"):
+        return blocked("first_contact_reconciliation_invalid")
+    if first_contact_reconcile:
+        # Status remains read-only through the separate owner status action.
+        # Reconciliation may amend the canonical CRM; it needs active Stage 2.
+        from services.integrations.first_contact_transport import activated
+        if not activated():
+            return blocked("phase2_transport_not_activated")
+    if first_contact_transport:
+        from services.integrations.first_contact_transport import activated
+        if (not first_contact or not phase1_handoff or first_contact_approval
+                or not activated() or data.get("action") not in {"preview","send"}):
+            return blocked("phase2_transport_not_activated")
     if first_contact and (reply or gmail or draft or send):
         return blocked("first_contact_is_preview_only")
     if send and (not reply or gmail or draft or data.get("action") not in ("send","reconcile")
@@ -552,6 +862,11 @@ def canonical_whatsapp_intake(data, *, reply=False, gmail=False, draft=False, se
                      or data.get("confirm_customer_consent") is not True
                      or os.getenv("ASHBEL_CANONICAL_WHATSAPP_SEND_ENABLED", "").lower() != "true"))):
         return blocked("canonical_send_disabled_or_confirmation_required")
+    if send:
+        # Reconciliation can record an outbound note too; use the same gate.
+        from services.integrations.first_contact_transport import activated
+        if not activated():
+            return blocked("phase2_transport_not_activated")
     if (data.get("reviewed") is not True
             or os.getenv("ASHBEL_CRM_WRITEBACK_ENABLED", "").lower() != "true"):
         return blocked("review_or_writeback_disabled")
@@ -567,10 +882,12 @@ def canonical_whatsapp_intake(data, *, reply=False, gmail=False, draft=False, se
         from google.auth.transport.requests import AuthorizedSession
         today=dt.datetime.now(ZoneInfo("Asia/Jerusalem")).date()
         if first_contact:
+            if first_contact_transport and not signed_webhook_ready():
+                return blocked("signed_provider_status_receipts_unavailable")
             phone_id = _configured_phone()
             a = os.getenv("WA_ACCESS_TOKEN", "").strip()
             b = os.getenv("WHATSAPP_ACCESS_TOKEN", "").strip()
-            if (_configured_display_phone() != BUSINESS_PHONE or not (a or b) or (a and b and a != b)
+            if not first_contact_reconcile and (_configured_display_phone() != BUSINESS_PHONE or not (a or b) or (a and b and a != b)
                     or not verify_business_phone(phone_id, a or b, BUSINESS_PHONE)):
                 return blocked("meta_phone_binding_unverified")
         elif gmail:
@@ -591,11 +908,12 @@ def canonical_whatsapp_intake(data, *, reply=False, gmail=False, draft=False, se
                 record = session.get(MessageModel,local_id)
                 if (record is None or record.channel!="whatsapp" or record.direction!="inbound"
                         or record.status!="received" or record.provider_message_id!=msg_id
-                        or not record.body or len(record.body)>65536):
+                        or not isinstance(record.body,str) or len(record.body)>65536):
                     return blocked("signed_business_receipt_required")
                 meta=json.loads(record.raw_payload or "{}")
                 source_body=record.body
-                if meta.get("phone_id")!=phone_id or meta.get("display_phone")!=BUSINESS_PHONE:
+                if (meta.get("phone_id")!=phone_id or meta.get("display_phone")!=BUSINESS_PHONE
+                        or (not source_body and not meta.get("document"))):
                     return blocked("signed_business_receipt_scope_unverified")
             # Independent read against Meta using the existing token. No migration,
             # update, messaging or configuration change; do not expose credentials.
@@ -607,7 +925,8 @@ def canonical_whatsapp_intake(data, *, reply=False, gmail=False, draft=False, se
                 return blocked("meta_phone_binding_unverified")
             receipt={"id":msg_id,"sender":meta.get("sender"),"channel":"whatsapp",
                      "display_phone":BUSINESS_PHONE,"verified":True,"body":source_body,
-                     "provider_timestamp":meta.get("provider_timestamp")}
+                     "provider_timestamp":meta.get("provider_timestamp"),"document":meta.get("document"),
+                     "in_reply_to":meta.get("in_reply_to"),"phone_id":phone_id}
             candidate=None if reply else prepare(receipt,data.get("name"),data.get("city"),data.get("need"),today)
         context=load_business_context()
         policy=load_governing_spec()
@@ -633,6 +952,16 @@ def canonical_whatsapp_intake(data, *, reply=False, gmail=False, draft=False, se
                     raise ValueError("bounded_source_required")
                 return rows
             if first_contact:
+                if first_contact_reconcile:
+                    from services.integrations.first_contact_transport import record_transport_outcome
+                    from sqlalchemy import text
+                    from services.storage.db import engine
+                    if engine.url.get_backend_name()!="postgresql":
+                        return blocked("durable_production_serialization_unavailable")
+                    with engine.begin() as connection:
+                        if not connection.execute(text("SELECT pg_try_advisory_xact_lock(41926357)")).scalar():
+                            return blocked("canonical_reconciliation_busy")
+                        return record_transport_outcome(data.get("approval_id"),read_rows,_canonical_note_writer(session,url))
                 def existing_outbound(lead_id, recipient, ident):
                     with get_session() as db:
                         if db.get(MessageModel, ident):
@@ -650,13 +979,85 @@ def canonical_whatsapp_intake(data, *, reply=False, gmail=False, draft=False, se
                             except (ValueError, TypeError, AttributeError):
                                 continue
                     return False
+                rows = read_rows()
+                binding = None
+                if phase1_handoff:
+                    from services.business_events.phase2_handoff import load_verified_candidate, bind_canonical_target
+                    try:
+                        candidate = load_verified_candidate(data.get("event_id"), data.get("opportunity_id"), context, policy)
+                        target = bind_canonical_target(rows, candidate)
+                    except ValueError as exc:
+                        return blocked(str(exc))
+                    binding = {k: candidate[k] for k in ("event_id", "opportunity_id", "material_sha256", "qa_task_id")}
+                    # Template is an explicit deployment configuration, not an
+                    # invented template or evidence of its approval by Meta.
+                    data = {**data, **target,
+                            "template_name": os.getenv("ASHBEL_CANONICAL_FIRST_CONTACT_TEMPLATE", ""),
+                            "template_language": os.getenv("ASHBEL_CANONICAL_FIRST_CONTACT_TEMPLATE_LANGUAGE", "")}
+                if first_contact_transport:
+                    from services.integrations.first_contact_transport import prepare_transport, execute_transport
+                    from services.integrations.whatsapp_client import verify_first_contact_template, send_verified_first_contact_template
+                    from services.storage.repositories.approval_repo import ApprovalRepository
+                    from sqlalchemy import text
+                    from services.storage.db import engine
+                    if engine.url.get_backend_name()!="postgresql":
+                        return blocked("durable_production_serialization_unavailable")
+                    def template(name,language):
+                        return verify_first_contact_template(os.getenv("ASHBEL_META_WABA_ID",""),phone_id,a or b,
+                            os.getenv("ASHBEL_CANONICAL_FIRST_CONTACT_TEMPLATE_ID",""),name,language)
+                    with engine.begin() as connection:
+                        if not connection.execute(text("SELECT pg_try_advisory_xact_lock(41926357)")).scalar():
+                            return blocked("canonical_transport_busy_reconcile_first")
+                        rows=read_rows()
+                        try:
+                            current=load_verified_candidate(data["event_id"],data["opportunity_id"],context,policy)
+                            exact=bind_canonical_target(rows,current)
+                        except ValueError as exc:
+                            return blocked(str(exc))
+                        prepared=prepare_transport(rows,{**data,**exact},phone_id=phone_id,phase1_binding=binding,
+                            candidate=current,existing_outbound=existing_outbound,verify_template=template)
+                        if data["action"]=="preview" or prepared["status"]!="first_contact_transport_preview":
+                            return prepared
+                        def recheck(packet):
+                            from services.integrations.first_contact_transport import read_verified_consent
+                            try:
+                                fresh_context=load_business_context()
+                                fresh_policy=load_governing_spec()
+                                latest=load_verified_candidate(data["event_id"],data["opportunity_id"],fresh_context,fresh_policy)
+                                latest_rows=read_rows()
+                                latest_target=bind_canonical_target(latest_rows,latest)
+                                consent=read_verified_consent(data["consent_provider_message_id"],packet["recipient"],
+                                    phone_id,latest["project_name"],latest_rows,packet["lead_id"])
+                                return (latest_target==exact and latest["material_sha256"]==binding["material_sha256"]
+                                        and consent==packet["consent"] and template(packet["template"]["name"],packet["template"]["language"])==packet["template"]
+                                        and verify_business_phone(phone_id,a or b,BUSINESS_PHONE) and signed_webhook_ready())
+                            except Exception:
+                                return False
+                        result=execute_transport(prepared,data,send_template=lambda recipient,name,lang,params:
+                            send_verified_first_contact_template(phone_id,a or b,recipient,name,lang,params),
+                            recheck_current=recheck,record_approval=ApprovalRepository().record_canonical_first_contact_transport)
+                        if result.get("status") in {"accepted","provider_rejected","provider_failed"}:
+                            from services.integrations.first_contact_transport import record_transport_outcome
+                            try:
+                                return record_transport_outcome(data["approval_id"],read_rows,_canonical_note_writer(session,url))
+                            except Exception:
+                                return {**result,"crm_note_status":"unverified","crm_written":None}
+                        return result
                 if first_contact_approval:
                     from services.storage.repositories.approval_repo import ApprovalRepository
-                    return approve_first_contact_draft(read_rows(), data, phone_id=phone_id,
-                            existing_outbound=existing_outbound,
-                            record_approval=ApprovalRepository().record_canonical_first_contact_draft)
-                return prepare_first_contact_preview(read_rows(), data, phone_id=phone_id,
-                                                     existing_outbound=existing_outbound)
+                    return approve_first_contact_draft(rows, data, phone_id=phone_id,
+                            existing_outbound=existing_outbound, phase1_binding=binding,
+                            record_approval=lambda details: ApprovalRepository().record_canonical_first_contact_draft(
+                                details, supersedes_approval_id=data.get("supersedes_approval_id")))
+                preview=prepare_first_contact_preview(rows, data, phone_id=phone_id,
+                                                     existing_outbound=existing_outbound, phase1_binding=binding)
+                if phase1_handoff and preview.get("status")=="first_contact_preview_only":
+                    from services.storage.repositories.approval_repo import ApprovalRepository
+                    current=ApprovalRepository().current_canonical_first_contact_draft(
+                        preview["approval_details"]["recipient"])
+                    preview["current_draft_approval_id"]=current["id"] if current else None
+                    preview["supersede_required"]=bool(current and current["approval_digest"]!=preview["approval_digest"])
+                return preview
             def append_row(row):
                 r=session.post(values_url+":append",params={"valueInputOption":"RAW","insertDataOption":"INSERT_ROWS"},
                                json={"values":[row]},timeout=(5,15),allow_redirects=False)
@@ -689,51 +1090,6 @@ def canonical_whatsapp_intake(data, *, reply=False, gmail=False, draft=False, se
                     approval=ApprovalRepository().create_canonical_reply_draft(prepared["details"])
                     return {"status":"draft_ready","approval_id":approval.id,"approval_status":approval.status,
                             "approval_required":approval.status!="approved","crm_written":False,"sent_outreach":False}
-                def note_writer():
-                    from services.integrations.lead_writeback import _replace_cell
-                    metadata=session.get(url,params={"fields":"sheets.properties(sheetId,title)"},
-                                         timeout=(5,15),allow_redirects=False)
-                    metadata.raise_for_status()
-                    targets=[x["properties"]["sheetId"] for x in metadata.json().get("sheets",[])
-                             if x.get("properties",{}).get("title")=="לידים"]
-                    if len(targets)!=1 or type(targets[0]) is not int:
-                        raise ValueError("lead_sheet_not_unique")
-                    def replace_note(row,old,new,expected):
-                        # Reuse the calendar writer's bounded empty-cell pattern:
-                        # FORMULA read rejects a hidden formula, and a fresh
-                        # full-row comparison verifies all fields before update.
-                        row_url=url+"/values/"+quote(f"'לידים'!A{row}:AR{row}",safe="")
-                        def read_one(mode):
-                            r=session.get(row_url,params={"valueRenderOption":mode},
-                                          timeout=(5,15),allow_redirects=False)
-                            r.raise_for_status()
-                            rows=r.json().get("values") or []
-                            if len(rows)!=1 or len(rows[0])>len(HEADERS):
-                                return None
-                            return rows[0]+[""]*(len(HEADERS)-len(rows[0]))
-                        formatted=read_one("FORMATTED_VALUE")
-                        raw=read_one("FORMULA")
-                        if formatted!=expected or raw is None or raw[11]!=old or raw[12]!=expected[12]:
-                            return False
-                        if old=="":
-                            # No findReplace on an empty cell. The existing app
-                            # lock serializes writers; the caller verifies the
-                            # entire row after this single field update.
-                            r=session.post(url+":batchUpdate",json={"requests":[{"updateCells":{
-                                "range":{"sheetId":targets[0],"startRowIndex":row-1,"endRowIndex":row,
-                                         "startColumnIndex":11,"endColumnIndex":12},
-                                "rows":[{"values":[{"userEnteredValue":{"stringValue":new}}]}],
-                                "fields":"userEnteredValue"}}]},timeout=(5,15),allow_redirects=False)
-                            r.raise_for_status()
-                            return True
-                        def replace(request):
-                            r=session.post(url+":batchUpdate",json={"requests":[{"findReplace":request}]},
-                                           timeout=(5,15),allow_redirects=False)
-                            r.raise_for_status()
-                            replies=r.json().get("replies") or [{}]
-                            return replies[0].get("findReplace",{}).get("occurrencesChanged",0)
-                        return _replace_cell(replace,targets[0],row,11,old,new)
-                    return replace_note
                 if reply and send:
                     from services.integrations.whatsapp_client import send_verified_reply_text
                     marker="[ashbel-wa-reply:"+hashlib.sha256(receipt["id"].encode()).hexdigest()+"]"
@@ -743,7 +1099,7 @@ def canonical_whatsapp_intake(data, *, reply=False, gmail=False, draft=False, se
                     if result["status"]!="accepted":
                         return result
                     try:
-                        tracked=record_accepted_reply(receipt,result,read_rows,note_writer())
+                        tracked=record_accepted_reply(receipt,result,read_rows,_canonical_note_writer(session,url))
                         if tracked.get("crm_note_status")=="verified":
                             # Record proof of the already verified CRM note in
                             # the existing outbound receipt for owner readback.
@@ -762,11 +1118,17 @@ def canonical_whatsapp_intake(data, *, reply=False, gmail=False, draft=False, se
                         return {**result,"crm_written":None,"crm_note_status":"unverified"}
                 if reply:
                     try:
-                        writer=note_writer()
+                        writer=_canonical_note_writer(session,url)
                     except ValueError as exc:
                         if str(exc)=="lead_sheet_not_unique":
                             return blocked("lead_sheet_not_unique")
                         raise
+                    from services.integrations.stage2_progression import bind_reply_evidence
+                    rows=read_rows()
+                    target=reply_target(rows,receipt,data.get("lead_id"))
+                    if target["status"]!="matched":
+                        return target
+                    receipt=bind_reply_evidence(receipt,target["lead_id"],a or b)
                     recorded=record_reply(receipt,data.get("lead_id"),data.get("summary"),read_rows,writer)
                     return register_reply_review(recorded,workbook,ingest_event,get_event)
                 return intake(candidate,read_rows,append_row,claim)

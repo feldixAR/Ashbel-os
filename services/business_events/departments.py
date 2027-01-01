@@ -40,7 +40,54 @@ def verified_reply_lead(event, context):
             or matches[0]["reply_receipts"].count(marker)!=1
             or sum(r.get("id")==lead_id for r in context["prospect_records"])!=1):
         return None
-    return {"lead_id":lead_id,"range":matches[0].get("range"),"receipt":marker}
+    linked = {"lead_id":lead_id,"range":matches[0].get("range"),"receipt":marker}
+    # The event facts alone are not a classification receipt. Re-read the
+    # matching canonical note and its typed disposition on the same line.
+    disposition = facts.get("reply_disposition")
+    actions = {"opt_out":"suppress_contact","contact_hold":"suppress_contact","refused":"record_refusal_review",
+        "wrong_contact":"verify_decision_maker_internally","meeting_proposed":"review_meeting_request",
+        "meeting_agreed":"prepare_agreed_meeting_calendar","spec_received":"review_received_specification",
+        "meeting_reported":"verify_meeting_agreement","document_reported":"review_received_attachment",
+        "spec_requested":"review_document_or_quote_request","spec_reported":"verify_document_receipt",
+        "needs_details":"review_requested_details","interested":"review_next_business_step"}
+    if disposition:
+        lines = [line for line in matches[0].get("source_history","").splitlines() if line.startswith(marker + " ")]
+        if (disposition not in actions or facts.get("reply_next_action") != actions[disposition]
+                or len(lines) != 1 or not re.search(r"\| disposition:" + re.escape(disposition) + r"(?:$| )", lines[0])):
+            return None
+        if disposition in {"opt_out","contact_hold","refused","wrong_contact"}:
+            from services.integrations.verified_lead_intake import contact_suppression_state
+            expected="revoked" if disposition=="opt_out" else "review_hold"
+            projected="בוטלה" if expected=="revoked" else "לא לפנות עד בדיקת בעלים"
+            if (contact_suppression_state(lines[0])!=expected or facts.get("contact_permission")!=expected
+                    or matches[0].get("contact_permission") not in {projected,"בוטלה"}):
+                return None
+        if disposition == "spec_received":
+            proof=facts.get("reply_document_evidence")
+            if (not isinstance(proof,dict) or set(proof)!={"sha256","byte_count"}
+                    or not re.fullmatch(r"[a-f0-9]{64}",str(proof.get("sha256","")))
+                    or type(proof.get("byte_count")) is not int or proof["byte_count"]<1
+                    or not re.search(r"\| document:" + proof["sha256"] + ":" + str(proof["byte_count"]) + r"(?:$| )",lines[0])):
+                return None
+            linked["document_evidence"]=proof
+        if disposition == "meeting_agreed":
+            proof=facts.get("reply_meeting_evidence")
+            if (not isinstance(proof,dict) or set(proof)!={"date","time","proposal_sha256"}
+                    or not re.fullmatch(r"\d{4}-\d{2}-\d{2}",str(proof.get("date","")))
+                    or not re.fullmatch(r"\d{2}:\d{2}",str(proof.get("time","")))
+                    or not re.fullmatch(r"[a-f0-9]{64}",str(proof.get("proposal_sha256","")))
+                    or not re.search(r"\| meeting:"+re.escape(proof["date"]+"T"+proof["time"]+":"+proof["proposal_sha256"])+r"(?:$| )",lines[0])):
+                return None
+            linked["meeting_evidence"]=proof
+        linked.update(reply_disposition=disposition, reply_next_action=actions[disposition])
+    if "reply_provider_timestamp" in facts:
+        stamp=facts["reply_provider_timestamp"]
+        lines=[line for line in matches[0].get("source_history","").splitlines() if line.startswith(marker + " ")]
+        if (type(stamp) is not int or not 0 < stamp < 4102444800 or len(lines)!=1
+                or not re.search(r"\| receipt_timestamp:"+str(stamp)+r"(?:$| )",lines[0])):
+            return None
+        linked["provider_timestamp"]=stamp
+    return linked
 
 
 def role_contract(role):
@@ -404,6 +451,20 @@ class DepartmentExpert(BaseAgent):
                         or decision.get("next_action",{}).get("verified_reply_lead")!=linked
                         or decision.get("requires_owner_approval") is not True):
                     violations.append("canonical_reply_receipt_unverified")
+                elif linked.get("reply_disposition") and (
+                        decision.get("next_action",{}).get("code") != linked.get("reply_next_action")
+                        or decision.get("next_action",{}).get("execution") != "internal_review_only"
+                        or decision.get("next_action",{}).get("owner") != ("engineering" if linked.get("reply_disposition")=="spec_received" else "sales")
+                        or not decision.get("next_action",{}).get("internal_due")
+                        or decision.get("next_action",{}).get("reply_disposition") != linked.get("reply_disposition")):
+                    violations.append("canonical_reply_disposition_not_preserved")
+                if linked:
+                    meeting=linked.get("meeting_evidence")
+                    calendar=decision.get("next_action",{}).get("calendar_draft")
+                    if calendar and (not meeting or calendar.get("meeting_date")!=meeting["date"]
+                            or calendar.get("meeting_time")!=meeting["time"] or calendar.get("event_created") is not False
+                            or calendar.get("needs_approval") is not True):
+                        violations.append("canonical_meeting_agreement_unverified")
             if decision.get('executed_external_action') is not False:
                 violations.append('external_execution_not_proven')
             if decision.get('collected_ils') is not None:

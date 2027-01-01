@@ -19,6 +19,9 @@ from services.storage import db
 from services.storage.models.memory import MemoryModel
 from services.storage.models.approval import ApprovalModel
 from services.storage.models.message import MessageModel
+from services.storage.models.business_event import BusinessEventModel
+from datetime import datetime, timedelta
+from zoneinfo import ZoneInfo
 import hashlib
 import uuid
 from services.integrations import governing_spec
@@ -27,7 +30,7 @@ root = Path.cwd()
 BASE = "https://owner.test"
 calls = []
 engine = create_engine("sqlite://", poolclass=StaticPool, connect_args={"check_same_thread": False})
-for table in (MemoryModel, ApprovalModel, MessageModel):
+for table in (MemoryModel, ApprovalModel, MessageModel, BusinessEventModel):
     table.__table__.create(engine)
 db.SessionLocal = sessionmaker(bind=engine, expire_on_commit=False)
 os.environ["ASHBEL_CANONICAL_WHATSAPP_SEND_ENABLED"]=""
@@ -43,8 +46,13 @@ app = Flask(__name__)
 app.register_blueprint(owner_web.bp, url_prefix="/api")
 client = app.test_client(use_cookies=False)
 owner_chat.runtime.enabled = lambda: True
+fixture_clock = datetime.now(ZoneInfo("Asia/Jerusalem"))
+fixture_day = fixture_clock.date().isoformat()
+fixture_due = (fixture_clock.date() - timedelta(days=1)).isoformat()
+fixture_project_id = None
+original_event_reader = owner_chat.runtime.get_event
 owner_chat.load_business_context = lambda: {
-    "health": "read_ok", "snapshot_sha256": "fixture-crm", "actions": [],
+    "health": "read_ok", "snapshot_sha256": "fixture-crm", "actions": [], "as_of_date_il": fixture_day,
     "decisions": [], "capacity_state": "confirmed", "source_freshness": "verified_same_version",
     "lead_review": dict(active_unclosed_records=6, dated_due_today=1, dated_overdue=2,
                         missing_next_action=1, missing_followup_date=0),
@@ -60,6 +68,8 @@ owner_chat._model_answer = model
 owner_chat._review = Mock(return_value={"intent": "business_review", "event_id": "fixture-event", "message": "בדיקה"})
 def fixture_event(eid):
     import hashlib
+    if eid == fixture_project_id:
+        return original_event_reader(eid)
     if eid == "fixture-focused":
         return {"source":"fixture-source", "source_ref":"ashbelos:owner-console","trace_id":"focus","status":"analyzed",
                 "facts":{"spec_revision":"fixture-v1"}, "output":{"source_fingerprint":"fixture-crm",
@@ -228,6 +238,45 @@ with sync_playwright() as p:
     assert "לא חיוב מאומת" in page.locator("#deskBody").inner_text()
     assert "בתים פרטיים: המחקר נחסם" in page.locator("#deskBody").inner_text()
     assert "0 מועמדויות" not in page.locator("#deskBody").inner_text()
+    # Independently exercise the owner-visible durable scoped receipt through
+    # the actual authenticated GET, not the chat evidence fixture. Keep the
+    # blocked daily occurrence separate and overdue task visible after reload.
+    fixture_request = uuid.uuid4().hex
+    fixture_task = {"id": "c"*64, "internal_due": fixture_due,
+                    "subject": "פרויקט בדיקת איתור יזום", "next_action": "לאמת צורך", "owner": "מכירות"}
+    fixture_scoped_candidate = {"opportunity_id": "d"*64, "project_name": "פרויקט בדיקת איתור יזום",
+        "city": "פתח תקווה", "revenue_axis": "private_homes", "source_url": "https://www.bonim-beisrael.com/",
+        "phase1_decision": "HOLD", "ready_for_approval": False, "next_action": "לאמת צורך",
+        "internal_task": fixture_task}
+    facts = {"snapshot_sha256":"fixture-crm","source_version":"fixture-version","spec_revision":"fixture-v1",
+        "tab_digests":{name:"fixture-digest" for name in ("לידים","תור עבודה","לוח בקרה")},
+        "lead_review":{key:0 for key in ("identified_records","active_unclosed_records","missing_next_action",
+            "missing_followup_date","dated_due_today","dated_overdue")},
+        "review_scope":"prospecting","project_request_id":fixture_request,"request_slot":fixture_day}
+    with db.get_session() as session:
+        scoped = BusinessEventModel(business_id=owner_chat.runtime.tenant(),source="scheduled_management",
+            source_event_id="project-review:"+fixture_request,event_type="source.snapshot",source_ref="fixture-source",
+            occurred_at=fixture_clock.isoformat(), fingerprint="fixture-fingerprint", facts=facts,
+            status="analyzed",trace_id="fixture-prospecting",output={"source_fingerprint":"fixture-crm",
+                "external_execution":False,"independent_auditor":{"passed":True},"departments":{"sales":{}},
+                "ceo_decision":{"public_opportunity_tasks":[fixture_task]},"public_opportunity_research":{
+                  "status":"screened_read_only","canonical_snapshot_sha256":"fixture-crm","projection_audit":{"passed":True},
+                  "revenue_axis_coverage":{"private_homes":{"status":"screened","candidate_count":1}},
+                  "candidates":[fixture_scoped_candidate]}})
+        session.add(scoped); session.flush(); fixture_project_id=scoped.id
+    page.locator("#deskClose").click()
+    page.reload()
+    page.locator("#chatSend").wait_for(state="visible")
+    page.locator("#deskOpen").click()
+    page.get_by_text("תוצאת איתור יזום בפרויקט", exact=True).wait_for()
+    assert "fixture_budget_gate" in page.locator("#deskBody").inner_text()
+    # This is the same candidate in the one overdue task and the scoped card;
+    # the daily run has no candidate and is not relabelled as accepted.
+    page.get_by_text("באיחור (1)",exact=True).wait_for()
+    page.get_by_text("מועמדויות לבירור (1)",exact=True).click()
+    page.get_by_text("פרויקט בדיקת איתור יזום · פתח תקווה",exact=False).wait_for()
+    assert fixture_due in page.locator("#deskBody").inner_text()
+    print("PASS: persisted scoped project receipt and overdue task visible alongside blocked daily receipt, no paid calls or customer data.")
     page.get_by_role("button", name="שיווק ואסטרטגיה", exact=True).click()
     assert "3 חדשות" in page.locator("#deskBody").inner_text()
     assert "שיווק יזום מושהה" in page.locator("#deskBody").inner_text()

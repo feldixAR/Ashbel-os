@@ -121,23 +121,36 @@ def scan(raw, feed_url, areas, today, previous=None):
 def review(batch, records, today):
     """One CRM-screen result: exact IDs reconcile; missing IDs are not
     evidence of uniqueness. An old/open badge is not verified demand today."""
-    existing = {r.get("external_source_key", "").strip().casefold() for r in records}
+    existing = {}
+    for row in records:
+        existing.setdefault(str(row.get("external_source_key") or "").strip().casefold(), []).append(row)
     result = []
     for item in batch.get("candidates", []):
         ident = item["external_source_key"]
-        if ident.casefold() in existing:
-            continue
+        name="בונים בישראל — פרויקט "+ident.split(":")[1]
+        known=existing.get(ident.casefold(), [])
+        continuation=None
+        if known:
+            if len(known)!=1:
+                continue
+            from services.business_events.phase2_registration import registered_continuation_identity
+            continuation=registered_continuation_identity(known[0],records=records,
+                project_name=name,city=item["city"],source_url=ROOT,revenue_axis="private_homes",
+                external_source_key=ident)
+            if not continuation:
+                continue
         updated = dt.date.fromisoformat(item["source_updated_date"])
         if not 0 <= (today - updated).days <= 90:
             continue
-        result.append({"project_name": "בונים בישראל — פרויקט " + ident.split(":")[1],
+        result.append({"project_name": name, **(continuation or {}),
                        "city": item["city"], "project_stage": item["project_stage"],
                        "category": "private_home_prospect", "revenue_axis": "private_homes",
                        "source_url": ROOT, "source_sha256": item["material_sha256"],
                        "external_source_key": ident, "published_date": updated.isoformat(),
                        "observed_date": batch["observed_date"], "deadline": None,
                        "evidence_status": "structured_public_listing_unconfirmed",
-                       "dedup_status": "external_id_not_matched_crm_reconciliation_required",
+                       "dedup_status": ("exact_registered_structured_source_continuation" if continuation
+                                        else "external_id_not_matched_crm_reconciliation_required"),
                        "score": 0, "first_building_fit": False, "recorded_units": None,
                        "demand_status": "unproven", "phase1_decision": "HOLD", "ready_for_approval": False,
                        "phase1_missing_gates": ["current_open_demand", "canonical_crm_identity", "verified_contact_permission", "commercial_fit_and_quality_review"],
@@ -145,5 +158,6 @@ def review(batch, records, today):
                        "approval_required": True, "approval_draft": None, "draft_eligible": False,
                        "verified_public_rfq": False, "internal_review_ready": False, "internal_task": None,
                        "material_changed": item["material_changed"],
-                       "next_action": "אמת מזהה מול CRM, זמינות וצורך עדכני דרך מקור מורשה, והרשאת פנייה. אין לפנות."})
+                       "next_action": ("רשומה קיימת אומתה. נדרש מקור מורשה לעדכון צורך פתוח, התאמה והרשאת פנייה; אין לפנות."
+                                       if continuation else "אמת מזהה מול CRM, זמינות וצורך עדכני דרך מקור מורשה, והרשאת פנייה. אין לפנות.")})
     return result

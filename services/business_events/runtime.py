@@ -67,8 +67,11 @@ def ingest_event(envelope, *, intake_claim=False):
     data = _validate(envelope)
     fingerprint_data = {key: value for key, value in data.items() if key != 'occurred_at'}
     fingerprint = hashlib.sha256(json.dumps(fingerprint_data, ensure_ascii=False, sort_keys=True, allow_nan=False).encode()).hexdigest()
-    if intake_claim and (data["source"] != "canonical_lead_intake"
-                         or data["event_type"] != "message.received"):
+    if intake_claim and (data["source"], data["event_type"]) not in {
+            ("canonical_lead_intake", "message.received"),
+            ("canonical_phase2_registration", "opportunity.discovered"),
+            ("canonical_phase2_contact_link", "message.received"),
+    }:
         raise ValueError("invalid_intake_claim")
     initial_status = "write_claimed" if intake_claim else "pending"
     row = BusinessEventModel(id=new_uuid(), fingerprint=fingerprint, status=initial_status, **data)
@@ -138,25 +141,98 @@ def previous_verified_reconciliation(slot):
         return None
 
 
-def _previous_public_task_dates(slot):
-    """Recover due dates from the same audited daily events, not a new queue."""
+def prospecting_event_slot(event):
+    """Validate the exact durable, tenant-scoped project receipt and Israel day."""
+    from zoneinfo import ZoneInfo
+    facts = event.get("facts") or {}
+    rid = facts.get("project_request_id")
+    slot = facts.get("request_slot")
+    if (event.get("source") != "scheduled_management"
+            or event.get("event_type") != "source.snapshot"
+            or facts.get("review_scope") != "prospecting"
+            or not isinstance(rid, str) or not re.fullmatch(r"[0-9a-f]{32}", rid)
+            or event.get("source_event_id") != f"project-review:{rid}"):
+        return None
+    try:
+        occurred = dt.datetime.fromisoformat(event["occurred_at"].replace("Z", "+00:00"))
+        if (occurred.tzinfo is not None and isinstance(slot, str)
+                and dt.date.fromisoformat(slot).isoformat() == slot
+                and occurred.astimezone(ZoneInfo("Asia/Jerusalem")).date().isoformat() == slot):
+            return slot
+    except (TypeError, ValueError, KeyError, AttributeError):
+        pass
+    return None
+
+
+def _public_task_history(session, slot):
+    """Audited historical daily + explicitly scoped project receipts, latest first."""
+    rows = (session.query(BusinessEventModel)
+            .filter(BusinessEventModel.business_id == tenant(),
+                    BusinessEventModel.source == "scheduled_management",
+                    or_(BusinessEventModel.source_event_id.like("daily-plan:%"),
+                        BusinessEventModel.source_event_id.like("project-review:%")),
+                    BusinessEventModel.status.in_(("analyzed", "review_required"))))
+    found = []
+    for row in rows.yield_per(50):
+        if row.source_event_id.startswith("daily-plan:"):
+            day = row.source_event_id.removeprefix("daily-plan:")
+            try:
+                if dt.date.fromisoformat(day).isoformat() != day:
+                    continue
+            except ValueError:
+                continue
+        else:
+            serialized = _serialize(row)
+            day = prospecting_event_slot(serialized)
+            # Project receipts are only eligible after the same independent
+            # audited source-version/readback gate as the scheduled overview.
+            from scheduler.management_review import _background_evidence
+            if not day or not _background_evidence(serialized).get("qa_passed"):
+                continue
+        if day > slot:
+            continue
+        output = row.output or {}
+        research = output.get("public_opportunity_research") or {}
+        if (not (output.get("independent_auditor") or {}).get("passed")
+                or not (research.get("projection_audit") or {}).get("passed")
+                or not output.get("source_fingerprint")
+                or research.get("canonical_snapshot_sha256") != output.get("source_fingerprint")):
+            continue
+        found.append((day, row.occurred_at, row))
+    return sorted(found, key=lambda entry: (entry[0], entry[1]), reverse=True)
+
+
+def latest_project_prospecting_event(slot):
+    """Latest source-bound scoped receipt; not a replacement for daily-plan."""
+    from scheduler.management_review import _background_evidence
     with get_session() as session:
         rows = (session.query(BusinessEventModel)
                 .filter(BusinessEventModel.business_id == tenant(),
                         BusinessEventModel.source == "scheduled_management",
-                        BusinessEventModel.source_event_id < f"daily-plan:{slot}",
-                        BusinessEventModel.source_event_id.like("daily-plan:%"),
-                        BusinessEventModel.status.in_(("analyzed", "review_required")))
-                .order_by(BusinessEventModel.source_event_id.desc()).limit(45).all())
-        due = {}
+                        BusinessEventModel.source_event_id.like("project-review:%"),
+                        BusinessEventModel.status == "analyzed")
+                .order_by(BusinessEventModel.occurred_at.desc()).yield_per(50))
         for row in rows:
-            output = row.output or {}
+            event = _serialize(row)
+            if (prospecting_event_slot(event) != slot
+                    or not _background_evidence(event).get("qa_passed")):
+                continue
+            output = event.get("output") or {}
             research = output.get("public_opportunity_research") or {}
-            if not (output.get("independent_auditor") or {}).get("passed") or not (
-                    research.get("projection_audit") or {}).get("passed"):
+            if research.get("status") == "screened_read_only" and (
+                    not (research.get("projection_audit") or {}).get("passed")
+                    or research.get("canonical_snapshot_sha256") != output.get("source_fingerprint")):
                 continue
-            if research.get("canonical_snapshot_sha256") != output.get("source_fingerprint"):
-                continue
+            return event["id"]
+    return None
+
+
+def _previous_public_task_dates(slot):
+    """Recover due dates from existing audited events, not a new queue."""
+    with get_session() as session:
+        due = {}
+        for _day, _, row in _public_task_history(session, slot):
+            output = row.output or {}
             for task in (output.get("ceo_decision") or {}).get("public_opportunity_tasks", []):
                 try:
                     day = dt.date.fromisoformat(task["internal_due"]).isoformat()
@@ -465,6 +541,33 @@ def process_event(event_id, context=None, clock=None):
                 linked=departments["sales"].get("verified_reply_lead")
                 if linked:
                     decision["next_action"]["verified_reply_lead"]=linked
+                    if linked.get("reply_disposition"):
+                        action = linked["reply_next_action"]
+                        decision["code"] = action
+                        from zoneinfo import ZoneInfo
+                        due = dt.datetime.fromisoformat(event["occurred_at"]).astimezone(ZoneInfo("Asia/Jerusalem")).date().isoformat()
+                        # Provider occurrence date is evidence; internal due is
+                        # no earlier than the verified local source review date.
+                        review_date=context.get("as_of_date_il") or due
+                        due=max(due,review_date)
+                        disposition=linked["reply_disposition"]
+                        decision["next_action"].update(code=action, execution="internal_review_only",
+                            owner="engineering" if disposition=="spec_received" else "sales",
+                            reply_disposition=disposition, internal_due=due)
+                        if meeting:=linked.get("meeting_evidence"):
+                            from services.integrations.calendar import CalendarEvent, calendar_service
+                            when=dt.datetime.fromisoformat(meeting["date"]+"T"+meeting["time"]).replace(tzinfo=ZoneInfo("Asia/Jerusalem"))
+                            if when > now().astimezone(ZoneInfo("Asia/Jerusalem")):
+                                draft=calendar_service.prepare_draft(CalendarEvent(
+                                    title="פגישה שסוכמה עם ליד "+linked["lead_id"],date=meeting["date"],time=meeting["time"],
+                                    notes="מועד שסוכם באסמכתת WhatsApp; משך 60 דקות מוצע בלבד, נדרש אישור בעלים.",
+                                    lead_id=linked["lead_id"],task_id="phase2:"+linked["receipt"]))
+                                decision["next_action"]["calendar_draft"]=draft
+                            else:
+                                decision["next_action"]["calendar_blocked_reason"]="agreed_meeting_date_elapsed"
+                        elif document:=linked.get("document_evidence"):
+                            decision["next_action"]["document_evidence"]=document
+                            decision["next_action"]["spec_approved"]=False
                 else:
                     decision["code"]="resolve_reply_receipt"
         elif event['event_type'] == 'message.status':
@@ -565,7 +668,7 @@ def process_event(event_id, context=None, clock=None):
                 tasks = {row["internal_task"]["id"]: row["internal_task"]
                          for row in public_research.get("candidates", [])
                          if (row.get("internal_review_ready") or row.get("draft_eligible")) and row.get("internal_task")}
-                slot = context.get("as_of_date_il") if scheduled_discovery else None
+                slot = context.get("as_of_date_il") if (scheduled_discovery or project_discovery) else None
                 previous_dates = _previous_public_task_dates(slot) if slot and tasks else {}
                 tasks = {ident: {**task, "internal_due": min(task["internal_due"],
                                      previous_dates.get(ident, task["internal_due"]))}
@@ -576,6 +679,13 @@ def process_event(event_id, context=None, clock=None):
                 if not proof["passed"]:
                     public_research.update(status="blocked", reason="public_task_projection_unverified")
                     tasks = {}
+                else:
+                    # Reflect the already-audited original due date on both
+                    # the owner candidate card and the one persisted task.
+                    for row in public_research.get("candidates", []):
+                        task_id = (row.get("internal_task") or {}).get("id")
+                        if task_id in tasks:
+                            row["internal_task"] = dict(tasks[task_id])
                 # Use existing role dispatcher/task receipts. The first
                 # round checks actual domain constraints; the second weighs
                 # alternatives and independently audits, not invented economics.
@@ -991,6 +1101,15 @@ def poll_source_and_process(*, request_only=False):
                 return {"status": "blocked", "reason": "business_source_unverified_after_review",
                         "source_health": context.get("health"), "results": [],
                         "project_review": project_receipt}
+    # No second job or inbox. This is the existing full followup sweep;
+    # disabled until the explicit Stage-1 acceptance + Stage-2 activation.
+    from services.integrations.stage2_progression import reconcile_pending_stage2_replies
+    phase2=reconcile_pending_stage2_replies(context)
+    if phase2.get("crm_write_attempted"):
+        context=load_business_context()
+        if not _poll_source_verified(context):
+            return {"status":"blocked","reason":"business_source_unverified_after_stage2_review","results":[],
+                    "phase2_reply_reconciliation":phase2}
     enqueue_source_snapshot(context)
     # Keep the existing generic event context/provider permissions unchanged.
     # Policy access here is a prerequisite, not new authorization for paid
@@ -998,6 +1117,8 @@ def poll_source_and_process(*, request_only=False):
     result = {'source_health': context.get('health'), 'results': process_pending(context=context)}
     if project_receipt is not None:
         result['project_review'] = project_receipt
+    if phase2.get("status")!="not_activated":
+        result["phase2_reply_reconciliation"]=phase2
     return result
 
 

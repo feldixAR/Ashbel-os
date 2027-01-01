@@ -8,6 +8,7 @@ from datetime import datetime, timezone, timedelta
 import hashlib
 import hmac
 import os
+import re
 import secrets
 import time
 import uuid
@@ -340,14 +341,14 @@ def owner_overview():
         from api.routes.owner_chat import load_business_context
         from services.integrations.governing_spec import load_governing_spec
         from services.business_events.owner_decisions import overview, rejected_opportunities, outstanding_public_tasks
-        from scheduler.management_review import read_daily_management_result
+        from scheduler.management_review import read_daily_management_result, read_project_prospecting_result
         context=load_business_context()
         result = overview(context, load_governing_spec(),outstanding=outstanding_public_tasks(context.get("as_of_date_il")))
         # Reuse the persisted event; no model, source research, write or new scheduler.
         from services.business_events.openai_pilot import budget_snapshot
         from services.integrations.calendar import read_owner_day
         return _response({**result, "rejected_opportunities":rejected_opportunities(), "calendar": read_owner_day(result["date"]), "daily_management_result": read_daily_management_result(),
-                          "pilot_budget": budget_snapshot()})
+                          "project_prospecting_result": read_project_prospecting_result(), "pilot_budget": budget_snapshot()})
     except Exception:
         return _failure("לא ניתן לאמת את נתוני ההנהלה או את סעיף 10ג. נסה לרענן.", 503)
 
@@ -363,8 +364,8 @@ def owner_reply_approvals():
         from services.storage.models.approval import ApprovalModel
         from services.storage.models.message import MessageModel
         from services.integrations.verified_lead_intake import BUSINESS_PHONE
-        enabled = (os.getenv("ASHBEL_CANONICAL_WHATSAPP_SEND_ENABLED", "").lower() == "true"
-                   and os.getenv("ASHBEL_CRM_WRITEBACK_ENABLED", "").lower() == "true")
+        from services.integrations.first_contact_transport import activated
+        enabled = activated()
         with get_session() as session:
             approvals = (session.query(ApprovalModel)
                          .filter_by(action="canonical_whatsapp_reply_draft", requested_by="canonical_reply_review")
@@ -477,3 +478,141 @@ def owner_opportunity_decision():
         return _failure("המועמדות או ההחלטה לא אומתו.", 409)
     except Exception:
         return _failure("שמירת ההחלטה לא אומתה.", 503)
+
+
+@bp.post("/owner/opportunity-registration")
+def owner_opportunity_registration():
+    """Source-bound route-only review and exact owner registration. Never sends."""
+    try:
+        if not _auth(mutate=True):
+            return _failure("נדרשת התחברות מאומתת.", 401)
+        data=request.get_json(silent=True)
+        if not isinstance(data,dict):
+            return _failure("בקשת רישום לא תקינה.", 400)
+        action=data.get("action")
+        required={"event_id","opportunity_id","action"}
+        extra={"review_digest"} if action=="approve_draft" else (
+            {"review_digest","approval_id","confirm_registration"} if action=="register" else (
+            {"provider_message_id"} if action=="link_preview" else
+            {"provider_message_id","link_digest","confirm_link"} if action=="link_confirm" else set()))
+        if (action not in {"preview","approve_draft","register","link_preview","link_confirm"} or set(data)!=required|extra
+                or not all(isinstance(data[k],str) and data[k] for k in required)
+                or (action in {"approve_draft","register"} and not isinstance(data.get("review_digest"),str))
+                or (action.startswith("link_") and not isinstance(data.get("provider_message_id"),str))
+                or (action=="link_confirm" and (data.get("confirm_link") is not True
+                                                or not data.get("provider_message_id")
+                                                or not isinstance(data.get("link_digest"),str)))
+                or (action=="register" and (data.get("confirm_registration") is not True
+                                            or not isinstance(data.get("approval_id"),str)))):
+            return _failure("נדרשת בדיקה ואישור רישום מדויקים.", 400)
+        if action.startswith("link_"):
+            from services.business_events.phase2_contact_link import owner_contact_link
+            return _response(owner_contact_link(data))
+        from services.business_events.phase2_registration import owner_route_registration
+        return _response(owner_route_registration(data))
+    except Exception:
+        return _failure("הרישום לא אומת. אין לנסות שוב לפני בדיקת הרשומה.", 503)
+
+
+@bp.post("/owner/opportunity-outreach-draft")
+def owner_opportunity_outreach_draft():
+    """Authenticated source-bound review only. No send action exists here."""
+    try:
+        if not _auth(mutate=True):
+            return _failure("נדרשת התחברות מאומתת.", 401)
+        data = request.get_json(silent=True)
+        required = {"event_id", "opportunity_id", "action"}
+        if (not isinstance(data, dict) or not required.issubset(data)
+                or set(data) - required - {"approval_digest","supersedes_approval_id"}
+                or data["action"] not in {"preview", "approve"}
+                or ("supersedes_approval_id" in data and (data["action"]!="approve"
+                    or not isinstance(data["supersedes_approval_id"],str)
+                    or not re.fullmatch(r"[a-f0-9-]{36}",data["supersedes_approval_id"])))
+                or not all(isinstance(data[k], str) and data[k] for k in required)
+                or (data["action"] == "approve" and not isinstance(data.get("approval_digest"), str))):
+            return _failure("בקשת טיוטה לא תקינה.", 400)
+        from services.integrations.verified_lead_intake import canonical_whatsapp_intake
+        approved = data["action"] == "approve"
+        result = canonical_whatsapp_intake({**data, "reviewed": True,
+            "confirm_first_contact_draft": approved}, first_contact=True,
+            first_contact_approval=approved, phase1_handoff=True)
+        return _response(result)
+    except Exception:
+        return _failure("אימות הטיוטה נכשל. לא נשלחה פנייה.", 503)
+
+
+@bp.post("/owner/opportunity-outreach-transport")
+def owner_opportunity_outreach_transport():
+    """Explicit owner review/send, separate from draft acceptance.
+    Status is a readback of the existing canonical ledger, never a retry.
+    """
+    try:
+        if not _auth(mutate=True):
+            return _failure("נדרשת התחברות מאומתת.", 401)
+        data=request.get_json(silent=True)
+        if not isinstance(data,dict):
+            return _failure("בקשת פנייה לא תקינה.", 400)
+        action=data.get("action")
+        if action=="opportunity_status" and set(data)=={"action","opportunity_id"}:
+            from services.integrations.first_contact_transport import read_candidate_draft_status
+            return _response(read_candidate_draft_status(data["opportunity_id"]))
+        if action=="status" and set(data)=={"action","approval_id"} and isinstance(data.get("approval_id"),str):
+            from services.integrations.first_contact_transport import read_transport_status
+            return _response(read_transport_status(data["approval_id"]))
+        if action=="reconcile" and set(data)=={"action","approval_id"} and isinstance(data.get("approval_id"),str):
+            from services.integrations.verified_lead_intake import canonical_whatsapp_intake
+            return _response(canonical_whatsapp_intake({**data,"reviewed":True},first_contact=True,first_contact_reconcile=True))
+        required={"event_id","opportunity_id","approval_id","consent_provider_message_id","action"}
+        extra={"transport_digest","confirm_send"} if action=="send" else set()
+        if (action not in {"preview","send"} or set(data)!=required|extra
+                or not all(isinstance(data[k],str) and (data[k] or k=="consent_provider_message_id") for k in required)
+                or (action=="send" and (data["confirm_send"] is not True or not isinstance(data["transport_digest"],str)
+                                         or not data["consent_provider_message_id"]))):
+            return _failure("נדרשת בדיקה ואישור שליחה מדויקים.", 400)
+        from services.integrations.verified_lead_intake import canonical_whatsapp_intake
+        return _response(canonical_whatsapp_intake({**data,"reviewed":True},first_contact=True,
+            phase1_handoff=True,first_contact_transport=True))
+    except Exception:
+        return _failure("תוצאת הפנייה לא אומתה. אין לשלוח שוב; יש לבדוק אסמכתה.", 503)
+
+
+@bp.post("/owner/opportunity-response")
+def owner_opportunity_response():
+    """Review latest signed response; optional exact draft, never a send."""
+    try:
+        if not _auth(mutate=True):
+            return _failure("נדרשת התחברות מאומתת.",401)
+        data=request.get_json(silent=True)
+        required={"action","approval_id","provider_message_id"}
+        if (not isinstance(data,dict) or data.get("action") not in {"review","draft","calendar"}
+                or set(data)!=required|({"draft_body"} if data.get("action")=="draft" else
+                                          {"calendar_digest","confirm_calendar"} if data.get("action")=="calendar" else set())
+                or not all(isinstance(data[k],str) and data[k] for k in required)):
+            return _failure("נדרשת אסמכתת תשובה מדויקת.",400)
+        from services.integrations.first_contact_transport import read_transport_status, activated
+        if not activated():
+            return _response({"status":"blocked","reason":"phase2_transport_not_activated","sent_outreach":False})
+        current=read_transport_status(data["approval_id"])
+        if (not current.get("delivery_verified") or current.get("inbound_provider_message_id")!=data["provider_message_id"]
+                or not current.get("lead_id")):
+            return _response({"status":"blocked","reason":"current_verified_reply_required","sent_outreach":False})
+        if data["action"]=="calendar":
+            if data.get("confirm_calendar") is not True or not isinstance(data.get("calendar_digest"),str):
+                return _failure("נדרש אישור מפורש לרישום הפגישה המדויקת.",409)
+            from services.integrations.stage2_progression import sync_agreed_calendar
+            return _response(sync_agreed_calendar(current,data["approval_id"],data["calendar_digest"],
+                recheck=lambda:read_transport_status(data["approval_id"])))
+        from services.integrations.verified_lead_intake import canonical_whatsapp_intake
+        inbound={"reviewed":True,"lead_id":current["lead_id"],"provider_message_id":data["provider_message_id"]}
+        if data["action"]=="review":
+            if current.get("canonical_reply_review_verified"):
+                return _response(current)
+            return _response(canonical_whatsapp_intake({**inbound,
+                "summary":"תיעוד אוטומטי של אסמכתה חתומה"},reply=True))
+        if (not current.get("canonical_reply_review_verified") or not current.get("draft_suggestion")
+                or not isinstance(data.get("draft_body"),str) or not data["draft_body"].strip()
+                or current.get("contact_permission") in {"revoked","review_hold"}):
+            return _response({"status":"blocked","reason":"current_review_and_draft_required","sent_outreach":False})
+        return _response(canonical_whatsapp_intake({**inbound,"draft_body":data["draft_body"]},reply=True,draft=True))
+    except Exception:
+        return _failure("התשובה או הטיוטה לא אומתו. לא נשלחה פנייה.",503)
