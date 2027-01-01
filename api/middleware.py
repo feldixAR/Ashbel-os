@@ -20,6 +20,7 @@ import hmac
 import datetime
 import functools
 import os
+import re
 
 from flask import request, jsonify, g
 
@@ -61,6 +62,37 @@ def require_auth(fn):
             )
             return _error("unauthorized", 401)
 
+        return fn(*args, **kwargs)
+    return wrapper
+
+
+def require_mcp_auth(fn):
+    """Only the existing MCP endpoint accepts its documented Bearer scheme.
+
+    Both headers, when supplied, must independently match the same existing
+    key. A malformed/duplicate or conflicting header cannot be ignored.
+    Other endpoints retain the existing X-API-Key-only middleware.
+    """
+    @functools.wraps(fn)
+    def wrapper(*args, **kwargs):
+        server = _norm_key(os.getenv("OS_API_KEY", ""))
+        raw_key = request.headers.get("X-API-Key")
+        raw_auth = request.headers.get("Authorization")
+        def exact_match(value):
+            # Comma-folded duplicate headers and whitespace/control characters
+            # are invalid; never accept a prefix, alternate or empty key.
+            return (isinstance(value, str) and bool(value)
+                    and not re.search(r"[\s,\x00-\x1f\x7f]", value)
+                    and bool(server)
+                    and hmac.compare_digest(value.encode(), server.encode()))
+        valid_key = exact_match(raw_key) if raw_key is not None else True
+        bearer = re.fullmatch(r"Bearer ([^\s,]+)", raw_auth, re.IGNORECASE) if raw_auth is not None else None
+        valid_auth = exact_match(bearer.group(1)) if bearer else raw_auth is None
+        if (not server or (raw_key is None and raw_auth is None)
+                or not valid_key or not valid_auth):
+            log.warning("[MCP Auth] rejected x_api_key_present=%s authorization_present=%s server_present=%s",
+                        raw_key is not None, raw_auth is not None, bool(server))
+            return _error("unauthorized", 401)
         return fn(*args, **kwargs)
     return wrapper
 

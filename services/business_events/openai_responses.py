@@ -613,8 +613,13 @@ def _verify_public_sources(signals, consulted, domains, deadline, *, reader=None
     return checks
 
 
-def screen_live_opportunities(context, areas, *, timeout=45, axis="all", source_focus=None):
-    """One shared CRM screen; independent, resumable axis receipts under the pilot."""
+def screen_live_opportunities(context, areas, *, timeout=45, axis="all", source_focus=None, allow_paid_discovery=False):
+    """Ordinary public discovery is deterministic and independent of AI access.
+
+    No production caller authorizes paid discovery here. The existing explicit
+    provider adapter remains separately testable; source coverage is never
+    permission to spend. Any later paid action requires a distinct approval.
+    """
     import time
     from datetime import datetime
     from zoneinfo import ZoneInfo
@@ -653,14 +658,19 @@ def screen_live_opportunities(context, areas, *, timeout=45, axis="all", source_
                 admission_denial = "openai_pilot_lifetime_limit"
     except ProviderAccessBlocked as exc:
         admission_denial = str(exc)  # direct evidence reads remain independent
-    if pilot and axis == "all" and source_focus is None:
-        targets = fair_axis_order(areas, today, targets)
+    if axis == "all" and source_focus is None and (not allow_paid_discovery or pilot):
+        try:
+            targets = fair_axis_order(areas, today, targets, same_day=not allow_paid_discovery)
+        except Exception:
+            return {**check,"status":"blocked","reason":"public_research_receipt_unavailable"}
     for target_index, target in enumerate(targets):
         def fetch():
             if source_focus:
                 raise ProviderAccessBlocked("public_research_source_focus_direct_only")
             if admission_denial:
                 raise ProviderAccessBlocked(admission_denial)
+            if not allow_paid_discovery:
+                raise ProviderAccessBlocked("public_research_direct_only")
             remaining = deadline - time.monotonic()
             if remaining <= 1:
                 raise ProviderAccessBlocked("public_research_time_budget_exhausted")
@@ -672,12 +682,12 @@ def screen_live_opportunities(context, areas, *, timeout=45, axis="all", source_
             # A completed receipt is still reusable after the time budget expires.
             research = (research_once(areas, today, fetch, axis=target,
                                       can_fetch=lambda: deadline - time.monotonic() > 1,
-                                      prefer_direct=not admission_denial or bool(source_focus),
+                                      prefer_direct=not allow_paid_discovery or not admission_denial or bool(source_focus),
                                       source_focus=source_focus,
                                       revalidate=lambda: revalidate_previous_sources(
                                           areas, today, target, discover=True, source_focus=source_focus, deadline=min(deadline, time.monotonic() +
                                               max(1, (deadline - time.monotonic()) / (len(targets) - target_index)))))
-                        if pilot or source_focus else fetch())
+                        if not allow_paid_discovery or pilot or source_focus else fetch())
         except (ProviderAccessBlocked, ProviderResponseError) as exc:
             failures[target] = getattr(exc, "reason", None) or str(exc)
             failure_receipts[target] = {"reason": failures[target],
@@ -828,7 +838,7 @@ def screen_live_opportunities(context, areas, *, timeout=45, axis="all", source_
                 "openai_pilot_lifetime_limit", "openai_pilot_durable_budget_unavailable",
                 "openai_pilot_budget_ledger_unverified", "openai_research_not_enabled",
                 "openai_provider_not_configured", "public_research_domains_not_configured",
-                "public_research_direct_evidence_preferred", "public_research_source_focus_direct_only"}:
+                "public_research_direct_evidence_preferred", "public_research_source_focus_direct_only", "public_research_direct_only"}:
             unknown.append(target)
     unknown.extend(a for a in failures if a not in failure_receipts)
     # The initial snapshot is the admission evidence when it denied the job.

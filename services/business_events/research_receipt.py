@@ -25,6 +25,35 @@ def configured_domains(axis, *, include_partner=True):
     return sorted({d.strip().lower() for d in values.split(",") if d.strip()})
 
 
+def public_source_configuration_diagnostic():
+    """Report actual config shape only; never disclose arbitrary env values."""
+    flags = {name: os.getenv(name, "").lower() == "true" for name in (
+        "ASHBEL_OPENAI_PILOT_ENABLED", "ASHBEL_OPENAI_PILOT_RESEARCH_ENABLED",
+        "ASHBEL_AI_SPECIALISTS_ENABLED", "ASHBEL_MANAGEMENT_AI_ENABLED",
+    )}
+    def valid_domain(domain):
+        # ASCII public-DNS-shaped labels only, no credentials/URLs/ports/IPs,
+        # reserved/internal suffixes or accidental arbitrary configuration text.
+        if not isinstance(domain,str) or not 1 <= len(domain) <= 253:
+            return False
+        labels = domain.split(".")
+        suffix = labels[-1]
+        return (len(labels) >= 2 and suffix not in {
+                    "local","localhost","test","invalid","example","internal","onion","lan"}
+                and bool(re.fullmatch(r"(?:[a-z]{2,63}|xn--[a-z0-9-]{2,59})",suffix))
+                and all(re.fullmatch(r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?",label)
+                        for label in labels))
+    axes = {}
+    for axis in ("private_homes","residential_buildings","referral_partners"):
+        raw = configured_domains(axis)
+        valid = [name for name in raw if valid_domain(name)]
+        axes[axis] = {"domains":valid[:50],"valid_domain_count":len(valid),
+                      "invalid_or_nonpublic_shape_count":len(raw)-len(valid),
+                      "omitted_valid_count":max(0,len(valid)-50)}
+    return {"ai_flags":flags,"configured_public_domains_by_axis":axes,
+            "dns_resolution_verified":False,"source_access_verified":False}
+
+
 def _identity(areas, today, axis="all", revision=PROMPT_REVISION, source_focus=None):
     if axis not in AXES:
         raise ValueError("invalid_revenue_axis")
@@ -98,9 +127,21 @@ _DIRECT_CONTINUATION_REASONS = {
     "openai_plan_access_pending", "openai_pilot_durable_budget_unavailable",
     "openai_pilot_budget_ledger_unverified", "openai_research_not_enabled",
     "openai_provider_not_configured", "openai_pilot_model_not_allowed",
-    "public_research_time_budget_exhausted",
+    "public_research_time_budget_exhausted", "public_research_direct_only",
+    "public_research_direct_evidence_preferred",
 }
 _DIRECT_PARTIAL_STATES = {"direct_scan_partial_no_qualified", "focused_scan_partial"}
+_DIRECT_POSITIVE_STATES = {"verified_previous_sources", "verified_direct_sources", "structured_source_scanned"}
+
+
+def _resumable_direct(direct):
+    if not isinstance(direct,dict) or direct.get("continuation_stalled") is True:
+        return False
+    status=direct.get("status")
+    if status not in _DIRECT_PARTIAL_STATES and not (status in _DIRECT_POSITIVE_STATES and direct.get("direct_scan_partial") is True):
+        return False
+    remaining=direct.get("remaining_url_count")
+    return remaining is None or type(remaining) is int and remaining > 0
 
 
 def _direct_continuation_allowed(row, scope):
@@ -111,14 +152,10 @@ def _direct_continuation_allowed(row, scope):
             or data.get("provider_trace")):
         return False
     direct = data.get("direct_revalidation") or {}
-    if (not isinstance(direct, dict) or direct.get("status") not in _DIRECT_PARTIAL_STATES
-            or direct.get("continuation_stalled") is True):
-        return False
-    # Pre-existing receipts did not persist remaining_url_count. Permit one
-    # reconstruction from their exact attempts/hints; thereafter a zero
-    # count is terminal (some sources may still be unavailable).
-    remaining = direct.get("remaining_url_count")
-    return remaining is None or type(remaining) is int and remaining > 0
+    # A partial positive receipt is not complete coverage. Keep its verified
+    # evidence while continuing only unvisited permitted inputs; an attempted
+    # unavailable source with zero remaining URLs is terminal for this scope.
+    return _resumable_direct(direct)
 
 
 def _continue_direct_receipt(ident, scope, generation, previous, revalidate):
@@ -140,8 +177,16 @@ def _continue_direct_receipt(ident, scope, generation, previous, revalidate):
             row = session.get(TaskModel, ident)
             checkpoint = (row.output_data or {}).get("direct_revalidation", {}) if row else {}
         # Unknown interruption must not create a loop of network reads.
-        direct = {**checkpoint, "status": "direct_revalidation_unavailable"}
-    if direct.get("status") in _DIRECT_PARTIAL_STATES:
+        prior = metadata.get("direct_revalidation") or {}
+        if prior.get("status") in _DIRECT_POSITIVE_STATES:
+            # A failed continuation cannot erase earlier verified same-day
+            # signals or turn partial evidence into complete coverage.
+            direct = {**prior, "attempts":checkpoint.get("attempts",prior.get("attempts",[])),
+                      "links":checkpoint.get("links",prior.get("links",[])),
+                      "direct_scan_partial":True,"continuation_stalled":True}
+        else:
+            direct = {**checkpoint, "status": "direct_revalidation_unavailable"}
+    if _resumable_direct(direct):
         old = metadata.get("direct_revalidation") or {}
         def attempted_ids(value):
             return {a.get("id") for a in value.get("attempts", []) if isinstance(a, dict)}
@@ -359,8 +404,12 @@ def _direct_checkpoint(areas, today, axis, attempts, links, source_focus=None):
     with get_session() as session:
         row = session.get(TaskModel, ident)
         if row is not None and row.type == TYPE and row.status == "running" and row.input_data == scope:
+            prior=(row.output_data or {}).get("direct_revalidation") or {}
+            # Keep the already proved receipt during a continuation. A crash
+            # still leaves the claim running and cannot authorize a replay.
             row.output_data = {**(row.output_data or {}), "direct_revalidation": {
-                "status": "direct_revalidation_in_progress", "attempts": list(attempts), "links": list(links)}}
+                **prior, "status": prior.get("status") if prior.get("status") in _DIRECT_POSITIVE_STATES else "direct_revalidation_in_progress",
+                "checkpoint_status":"direct_revalidation_in_progress", "attempts": list(attempts), "links": list(links)}}
 
 
 def _extract_direct_signal(page, url, areas, today, axis):
@@ -526,8 +575,11 @@ def revalidate_previous_sources(areas, today, axis, *, deadline, verify=None, di
                 and current.status == "running" and current.retry_count > 0
                 and (current.output_data or {}).get("reason") in _DIRECT_CONTINUATION_REASONS):
             current_direct = (current.output_data or {}).get("direct_revalidation") or {}
-    if current_direct.get("status") not in _DIRECT_PARTIAL_STATES:
+    if not _resumable_direct(current_direct):
         current_direct = {}
+    retained = None
+    if current_direct.get("status") in _DIRECT_POSITIVE_STATES:
+        retained = _restore_direct(current_direct,"public_research_direct_only",None,None,reused=True)
     # Resume exact same-day attempted identities and observed links first. A
     # failed or uncertain read does not become eligible again in this run.
     for item in current_direct.get("attempts", []):
@@ -618,6 +670,22 @@ def revalidate_previous_sources(areas, today, axis, *, deadline, verify=None, di
                 if isinstance(item,dict) and item.get("id") in history]
     links = [{"url":url,"parent":parent} for url,parent in hints.items()] if current_direct else []
     validated, lineage, checks, consulted, new_digests = [], {}, {}, set(), []
+    if retained:
+        # Exact receipt scope already binds the local day and allowlist.
+        # Still verify date and URL for each retained signal before restoring.
+        for signal in retained["signals"]:
+            d=_signal_digest(signal); check=retained["source_checks"][d]
+            try:
+                stamp=dt.datetime.fromisoformat(check.get("checked_at", ""))
+                if stamp.tzinfo is None or stamp.astimezone(ZoneInfo("Asia/Jerusalem")).date()!=today or not permitted(signal["source_url"]):
+                    raise ValueError("retained_current_source_unverified")
+            except (ValueError,TypeError):
+                raise ProviderAccessBlocked("public_research_receipt_unverified") from None
+            validated.append(signal);lineage[d]=retained["direct_source_lineage"][d];checks[d]=check
+            if d in retained["direct_discovery_digests"]:
+                new_digests.append(d)
+            known[_source_identity(signal)]=material_evidence_signature(signal)
+        consulted.update(retained["consulted_urls"])
     ident, _ = _identity(areas, today, axis, source_focus=source_focus)
     # Reserve direct discovery capacity only for configured domains (the
     # public reader rejects private DNS); old callers can use revalidation only.
@@ -643,11 +711,13 @@ def revalidate_previous_sources(areas, today, axis, *, deadline, verify=None, di
             attempts.append({"id": key, "status": status})
         _direct_checkpoint(areas, today, axis, attempts, links, source_focus)
     shared_reader = reader or (_public_page_reader(domains, deadline) if discover else None)
-    structured = []
+    structured = list(retained.get("structured_sources",[])) if retained else []
+    if any(b.get("observed_date")!=today.isoformat() for b in structured):
+        raise ProviderAccessBlocked("public_research_receipt_unverified")
     structured_failure = current_direct.get("structured_source_failure")
     from skills.bonim_public_map import ROOT, scan
     if (discover and axis == "private_homes" and permitted(ROOT) and shared_reader is not None
-            and hasattr(shared_reader, "bonim_feed") and not structured_failure):
+            and hasattr(shared_reader, "bonim_feed") and not structured_failure and not structured):
         try:
             page = shared_reader(ROOT)
             feed = page.get("public_map_feed") if page else None
@@ -711,11 +781,13 @@ def revalidate_previous_sources(areas, today, axis, *, deadline, verify=None, di
         if not eligible(key):
             continue
         signal, urls, origin = candidates[key]
+        if any(_source_identity(s)==_source_identity(signal) for s in validated):
+            continue
         checkpoint(key, "attempted")
         ok = validate(signal, urls, origin, actual_reader=shared_reader)
         checkpoint(key, "verified" if ok else "unverified")
 
-    direct_read = any(a["status"] == "no_qualified_direct_evidence" for a in attempts)
+    direct_read = bool(validated or structured) or any(a["status"] == "no_qualified_direct_evidence" for a in attempts)
     related_sources = set(current_direct.get("related_sources_for_permission_review", []))
     alum_coverage=list(current_direct.get("alum_tender_coverage", []))
     if direct_slot and deadline - time.monotonic() > 1:
@@ -839,7 +911,7 @@ def material_evidence_signature(signal):
     return hashlib.sha256(json.dumps(values, ensure_ascii=False).encode()).hexdigest()
 
 
-def fair_axis_order(areas, today, rotated):
+def fair_axis_order(areas, today, rotated, *, same_day=False):
     """Use exact existing receipt claims, not a second scheduler or queue.
 
     An axis skipped due to exhausted wall time has no claim. Prefer the
@@ -849,7 +921,19 @@ def fair_axis_order(areas, today, rotated):
     from services.storage.db import get_session
     from services.storage.models.task import TaskModel
     last = {axis: 8 for axis in rotated}
+    current = {axis:0 for axis in rotated}
     with get_session() as db:
+        if same_day:
+            # If a prior bounded pass never reached an axis, give it the
+            # first window instead of repeatedly starting on yesterday's tie.
+            for axis in rotated:
+                ident, scope = _identity(areas, today, axis)
+                row = db.get(TaskModel, ident)
+                if row is not None and row.type == TYPE and row.input_data == scope:
+                    data = row.output_data or {}
+                    direct = data.get("direct_revalidation") or {}
+                    if row.status == "running" or row.status == "done" or direct.get("attempts") or direct.get("structured_sources"):
+                        current[axis] = 1 if _resumable_direct(direct) else 2
         for days in range(1, 8):
             for axis in rotated:
                 if last[axis] != 8:
@@ -867,10 +951,10 @@ def fair_axis_order(areas, today, rotated):
                                 "openai_pilot_durable_budget_unavailable",
                                 "openai_pilot_budget_ledger_unverified", "openai_provider_not_configured",
                                 "openai_research_not_enabled", "public_research_domains_not_configured",
-                                "public_research_time_budget_exhausted"}):
+                                "public_research_time_budget_exhausted", "public_research_direct_only"}):
                         continue
                     last[axis] = days
-    return tuple(sorted(rotated, key=lambda axis: -last[axis]))
+    return tuple(sorted(rotated, key=lambda axis: (current[axis],-last[axis])))
 
 
 def recently_reviewed(areas, today, *, axis="all"):

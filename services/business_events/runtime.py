@@ -621,12 +621,17 @@ def process_event(event_id, context=None, clock=None):
                                and context.get("as_of_date_il") == event["source_event_id"].removeprefix("daily-plan:"))
         owner_discovery = (event.get("source_ref") == "ashbelos:owner-console"
                            and event_scope == "prospecting")
+        # The owner's approved source allowlist, not paid AI admission,
+        # enables deterministic read-only source collection. Preserve the
+        # existing scope/area gates and permit a legacy configured scan flag.
+        from services.business_events.research_receipt import configured_domains
+        discovery_enabled = bool(configured_domains("all")) or os.getenv("ASHBEL_OPENAI_PILOT_RESEARCH_ENABLED", "").lower() == "true"
         if project_discovery and not auditor.get("passed"):
             public_research = {"status": "blocked", "reason": "management_audit_rejected"}
-        elif project_discovery and os.getenv("ASHBEL_OPENAI_PILOT_RESEARCH_ENABLED", "").lower() != "true":
+        elif project_discovery and not discovery_enabled:
             public_research = {"status": "blocked", "reason": "public_research_disabled"}
         if (auditor.get("passed") and (scheduled_discovery or owner_discovery or project_discovery)
-                and os.getenv("ASHBEL_OPENAI_PILOT_RESEARCH_ENABLED", "").lower() == "true"):
+                and discovery_enabled):
             try:
                 from services.business_events.openai_responses import screen_live_opportunities
                 from routing.model_router import bounded_timeout
@@ -808,8 +813,22 @@ def process_event(event_id, context=None, clock=None):
                 phase1_qualified = any(row.get("phase1_decision") == "QUALIFIED" for row in
                                        ((public_research or {}).get("candidates") or []))
                 ai_roles = list(dict.fromkeys([*selected_roles, "sales", "finance"])) if phase1_qualified else selected_roles
-                if focused_public_scan and not phase1_qualified:
-                    ai_specialists = {"status": "not_applicable", "reason": "direct_source_focus_no_professional_decision", "specialists": {}}
+                # A normal discovery event may not spend on restating empty,
+                # blocked or already independently audited data. Collection
+                # precedes paid brainstorming. A permanently inaccessible
+                # source (remaining=0) must not starve a verified candidate.
+                background_discovery = (scheduled_discovery or project_discovery) and discovery_enabled
+                from services.business_events.owner_decisions import phase1_approval_packet
+                exact_packet = phase1_approval_packet(public_research or {}, context) if phase1_qualified else None
+                coverage = ((public_research or {}).get("revenue_axis_coverage") or {}).values()
+                unvisited = any(type(c.get("remaining_url_count")) is int and c["remaining_url_count"] > 0
+                                for c in coverage if isinstance(c,dict))
+                if (background_discovery or focused_public_scan) and not phase1_qualified:
+                    ai_specialists = {"status": "not_applicable", "reason": "direct_collection_no_new_qualified_material", "specialists": {}}
+                elif background_discovery and not exact_packet:
+                    ai_specialists = {"status": "not_applicable", "reason": "direct_collection_no_bounded_qa_packet", "specialists": {}}
+                elif background_discovery and unvisited:
+                    ai_specialists = {"status": "not_applicable", "reason": "direct_collection_pending_unvisited_sources", "specialists": {}}
                 else:
                     ai_specialists = run_for_owner_review(event, ai_context, ai_roles, trace_id)
             except Exception as exc:

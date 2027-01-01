@@ -12,7 +12,7 @@ import json
 import logging
 
 from flask import Blueprint, request, jsonify
-from api.middleware import require_auth
+from api.middleware import require_mcp_auth
 
 log = logging.getLogger(__name__)
 bp  = Blueprint("mcp", __name__)
@@ -44,14 +44,14 @@ def _rpc(req_id, result=None, error=None):
 
 
 @bp.route("/mcp", methods=["POST"])
-@require_auth
+@require_mcp_auth
 def mcp():
     body   = request.get_json(silent=True) or {}
     method = body.get("method", "")
     rid    = body.get("id")
     params = body.get("params") or {}
 
-    # initialize — no auth required (handshake)
+    # initialize — authenticated handshake
     if method == "initialize":
         return _rpc(rid, {
             "protocolVersion": "2025-03-26",

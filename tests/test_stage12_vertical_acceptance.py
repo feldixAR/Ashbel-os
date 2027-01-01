@@ -392,3 +392,15 @@ def test_friday_prior_qa_reuse_requires_exact_current_material(setup,material_ch
             assert 'תנאי התקנה חדשים' in row['scope_evidence'] and not row['ready_for_approval'] and not row.get('phase1_qa_reused')
         else:
             assert row['ready_for_approval'] and row['phase1_qa_reused'] and row['phase1_qa_task_id']==rows[axis]['phase1_qa_task_id'],(axis,row.get('phase1_missing_gates'),row.get('phase1_qa_material_sha256')==rows[axis].get('phase1_qa_material_sha256'))
+
+
+def test_daily_direct_empty_skips_models_even_when_model_enabled(setup,monkeypatch):
+    f=setup(dt.date(2026,12,31))
+    monkeypatch.delenv('ASHBEL_OPENAI_PILOT_RESEARCH_ENABLED',raising=False)
+    for page in f['pages'].values():
+        page['text']='מידע כללי ללא ראיה עסקית';page['headings']=['מידע']
+    first=run_scheduled_once('daily_plan',rs._job_daily_plan,now=f['fixed'])
+    event=runtime.get_event(first['event_id']);out=event['output']
+    assert out['public_opportunity_research']['candidates']==[]
+    assert f['read_pages'].called and f['model_calls']==[] and f['forbidden'].call_count==0
+    assert out['ai_specialists']['reason']=='direct_collection_no_new_qualified_material'

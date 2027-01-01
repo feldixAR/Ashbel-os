@@ -152,7 +152,7 @@ class PublicOpportunityTest(unittest.TestCase):
         day = dt.datetime.now(dt.timezone.utc).astimezone(__import__("zoneinfo").ZoneInfo("Asia/Jerusalem")).date()
         receipt["signals"] = [{**SIGNAL, "published_date": day.isoformat(), "observed_date": day.isoformat()}]
         with patch("services.business_events.openai_responses.research_public_opportunities", return_value=receipt):
-            result = screen_live_opportunities(context(), AREA)
+            result = screen_live_opportunities(context(), AREA, allow_paid_discovery=True)
         self.assertEqual(result["status"], "screened_read_only")
         self.assertEqual(result["verified_new_leads"], 0)
         self.assertFalse(result["crm_written"])
@@ -211,7 +211,7 @@ class PublicOpportunityTest(unittest.TestCase):
             r = test.post("/api/lead_ops/discover",
                           json={"mode": "authorized_research", "areas": AREA}, headers=auth)
             self.assertEqual(r.status_code, 503)
-            self.assertEqual(r.json["reason"], "openai_research_access_not_authorized")
+            self.assertEqual(r.json["reason"], "public_research_direct_only")
 
 
 def test_three_revenue_channels_remain_unverified_and_never_send():
@@ -344,7 +344,7 @@ def test_axis_failure_never_masquerades_as_evidence_screened(monkeypatch):
                 "consulted_urls": {SIGNAL["source_url"]}, "search_calls": 1,
                 "provider_trace": {"provider_response_id": "fixture"}}
     monkeypatch.setattr("services.business_events.openai_responses.research_public_opportunities", research)
-    r = screen_live_opportunities(context(), AREA)
+    r = screen_live_opportunities(context(), AREA, allow_paid_discovery=True)
     assert set(axes) == {"private_homes", "residential_buildings", "referral_partners"}
     assert r["revenue_axis_coverage"]["referral_partners"]["status"] == "research_blocked"
     assert r["revenue_axis_coverage"]["residential_buildings"]["candidate_count"] == 1
@@ -462,7 +462,7 @@ class ResearchFailureReceiptTest(unittest.TestCase):
                 "openai_research_tool_missing_or_excess")
         with patch.dict("os.environ", {"ASHBEL_OPENAI_PILOT_ENABLED": "false"}), \
              patch("services.business_events.openai_responses.research_public_opportunities", side_effect=blocked):
-            result = screen_live_opportunities(context(), AREA)
+            result = screen_live_opportunities(context(), AREA, allow_paid_discovery=True)
             self.assertEqual(result["status"], "blocked")
             self.assertEqual(len(axes), 3)
             for axis in axes:
@@ -474,7 +474,7 @@ class ResearchFailureReceiptTest(unittest.TestCase):
             self.assertFalse(result["crm_written"])
             self.assertFalse(result["sent_outreach"])
             axes.clear()
-            single = screen_live_opportunities(context(), AREA, axis="referral_partners")
+            single = screen_live_opportunities(context(), AREA, axis="referral_partners", allow_paid_discovery=True)
             self.assertEqual(axes, ["referral_partners"])
             self.assertEqual(single["revenue_axis_coverage"]["residential_buildings"]["status"],
                              "not_searched_in_this_batch")

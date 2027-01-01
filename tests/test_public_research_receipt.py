@@ -468,3 +468,78 @@ except ProviderAccessBlocked: pass
         out,err=child.communicate(timeout=25)
         assert child.returncode==0,err
     assert runs.read_text().splitlines()==["direct"]
+
+
+def test_ordinary_screen_is_direct_even_if_ai_is_disabled_or_available(monkeypatch):
+    """Direct source collection is independent of paid admission; no fallback."""
+    from datetime import datetime
+    from zoneinfo import ZoneInfo
+    from services.business_events import openai_responses,openai_pilot
+    from tests.test_public_opportunities import context
+    create_all_tables()
+    today=datetime.now(ZoneInfo('Asia/Jerusalem')).date()
+    for i,enabled in enumerate(('false','true')):
+        monkeypatch.setenv('ASHBEL_OPENAI_PILOT_ENABLED',enabled)
+        monkeypatch.setenv('ASHBEL_SPECIALIST_PROVIDER','openai')
+        monkeypatch.setenv('ASHBEL_OPENAI_SPECIALIST_MODEL',openai_pilot.MODEL)
+        domain=f'direct-first-{i}.test'
+        monkeypatch.setenv('ASHBEL_OPPORTUNITY_ALLOWED_DOMAINS',domain)
+        monkeypatch.setattr(openai_pilot,'budget_snapshot',lambda:{'status':'verified_guard_ledger'})
+        monkeypatch.setattr(openai_pilot,'authorize',lambda *_:None)
+        provider=Mock(side_effect=AssertionError('ordinary provider discovery forbidden'))
+        monkeypatch.setattr(openai_responses,'research_public_opportunities',provider)
+        reader=Mock(return_value={'headings':['פרויקטים'],'text':'ידיעות כלליות ללא ביקוש','links':[]})
+        monkeypatch.setattr(openai_responses,'_public_page_reader',lambda *args:reader)
+        result=openai_responses.screen_live_opportunities(context(),['פתח תקווה'])
+        assert 'verified_new_leads' in result and not result['verified_new_leads'] and reader.called
+        assert result['research']['search_calls']==0
+        assert all(a['status']=='direct_sources_checked_no_qualified' for a in result['revenue_axis_coverage'].values())
+        assert not any(a['new_discovery_completed'] for a in result['revenue_axis_coverage'].values())
+        provider.assert_not_called()
+
+
+def test_positive_partial_resumes_unvisited_and_preserves_verified_candidate(monkeypatch):
+    import time
+    from datetime import datetime,timezone
+    from services.business_events.research_receipt import revalidate_previous_sources,_signal_digest
+    create_all_tables()
+    monkeypatch.setenv('ASHBEL_OPPORTUNITY_ALLOWED_DOMAINS','positive-continuation.test')
+    root='https://positive-continuation.test/';new_url=root+'new';day=date(2035,1,1);areas=['פתח תקווה'];axis='private_homes'
+    clock=[100.0];calls=[]
+    def read(url):
+        calls.append(url);clock[0]+=2
+        if url not in {root,new_url}: return None
+        name='פרויקט בית ראשון' if url==root else 'פרויקט בית שני'
+        return {'headings':[name],'text':f'{name} פתח תקווה בית פרטי בשלב שלד דרושים חלונות אלומיניום. פורסם {day.isoformat()}. פנייה עסקית.',
+                'links':[(new_url,'פרויקט חדש')] if url==root else []}
+    def verify(signals,consulted,domains,deadline):
+        return {_signal_digest(s):{'status':'verified_current_page','source_url':s['source_url'],
+            'checked_at':datetime.combine(day,datetime.min.time(),timezone.utc).isoformat()} for s in signals}
+    def run(window):
+        return revalidate_previous_sources(areas,day,axis,deadline=clock[0]+window,discover=True,reader=read,verify=verify)
+    provider=Mock(side_effect=AssertionError('provider must never be invoked'))
+    with monkeypatch.context() as mp:
+        mp.setattr(time,'monotonic',lambda:clock[0])
+        first=research_once(areas,day,provider,axis=axis,revalidate=lambda:run(2),prefer_direct=True)
+        assert first['direct_scan_partial'] and first['remaining_url_count']==2 and len(first['signals'])==1
+        assert calls==[root]
+        second=research_once(areas,day,provider,axis=axis,revalidate=lambda:run(10),prefer_direct=True)
+        assert second['remaining_url_count']==0
+        assert {s['source_url'] for s in second['signals']}=={root,new_url}
+        assert second['source_checks'][_signal_digest(first['signals'][0])]==first['source_checks'][_signal_digest(first['signals'][0])]
+        assert calls.count(root)==1 and calls.count(new_url)==1
+        before=list(calls)
+        assert research_once(areas,day,provider,axis=axis,revalidate=lambda:run(10),prefer_direct=True)['reused']
+        assert calls==before
+    provider.assert_not_called()
+
+
+def test_direct_axis_not_reached_yet_precedes_a_partial_axis(monkeypatch):
+    from services.business_events.research_receipt import fair_axis_order
+    create_all_tables()
+    monkeypatch.setenv('ASHBEL_OPPORTUNITY_ALLOWED_DOMAINS','fair-direct.test')
+    day=date(2035,1,1);areas=['פתח תקווה'];axes=('private_homes','residential_buildings','referral_partners')
+    denied=Mock(side_effect=ProviderAccessBlocked('public_research_direct_only'))
+    with pytest.raises(ProviderAccessBlocked):
+        research_once(areas,day,denied,axis=axes[0],revalidate=lambda:{'status':'direct_scan_partial_no_qualified','remaining_url_count':1,'attempts':[{'id':'b'*64,'status':'no_qualified_direct_evidence'}]})
+    assert fair_axis_order(areas,day,axes,same_day=True)==(axes[1],axes[2],axes[0])

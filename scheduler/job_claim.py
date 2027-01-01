@@ -231,7 +231,7 @@ def log_daily_aggregate(slot, *, project_event_id=None):
                    'public_research_time_budget_exhausted', 'direct_sources_checked_no_qualified',
                    'direct_scan_partial_no_qualified', 'non_workday', 'prospecting_request_expired',
                    'public_research_areas_not_configured', 'public_research_requested_area_outside_configured_scope',
-                   'public_research_source_focus_direct_only', 'public_task_projection_unverified',
+                   'public_research_source_focus_direct_only', 'public_research_direct_only', 'public_research_receipt_unavailable', 'public_task_projection_unverified',
                    'management_audit_rejected', 'public_research_disabled'}
         def code(v, allowed):
             return v if isinstance(v,str) and v in allowed else ('unclassified' if v else None)

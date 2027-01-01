@@ -153,6 +153,12 @@ def create_app() -> Flask:
                         json.dumps(quota_explanation_snapshot(),sort_keys=True))
         except Exception:
             log.warning("[App] openai_pilot_quota_canary unavailable")
+        try:
+            from services.business_events.research_receipt import public_source_configuration_diagnostic
+            log.warning("[App] public_source_configuration_canary %s",
+                        json.dumps(public_source_configuration_diagnostic(),sort_keys=True))
+        except Exception:
+            log.warning("[App] public_source_configuration_canary unavailable")
 
     # The existing owner chatbot already has its own private reply route;
     # scheduled/customer Telegram sends remain independently disabled.

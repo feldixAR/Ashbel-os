@@ -78,7 +78,7 @@ def test_axis_budget_fair_across_simulated_cycles(monkeypatch):
     monkeypatch.setattr(research,"research_public_opportunities",fetch)
     for offset in range(3):
         day[0]=TODAY+timedelta(days=offset); clock[0]=0
-        research.screen_live_opportunities(context(),AREA,timeout=45)
+        research.screen_live_opportunities(context(),AREA,timeout=45,allow_paid_discovery=True)
     assert set(first)=={"private_homes","residential_buildings","referral_partners"}
 
 
