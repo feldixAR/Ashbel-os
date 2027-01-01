@@ -247,7 +247,7 @@ def test_scheduler_blocks_before_crm_if_live_policy_unavailable(monkeypatch):
          patch("scheduler.management_review.run_management_review") as review, \
          patch("events.event_bus.event_bus.publish") as publish, \
          patch("scheduler.revenue_scheduler._record_last_run"):
-        assert _job_daily_plan() == {"status": "blocked", "reason": "governing_spec_unavailable"}
+        assert _job_daily_plan() == {"status": "blocked", "reason": "governing_spec_unavailable", "preexecution_blocked": True}
     policy.assert_called_once_with()
     read.assert_not_called()
     review.assert_not_called()
@@ -382,7 +382,7 @@ def test_scheduled_review_reads_policy_before_crm_and_blocks_if_unavailable(monk
          patch("services.integrations.business_source.load_business_context") as load, \
          patch("scheduler.revenue_scheduler._record_last_run"):
         result = _job_daily_plan()
-    assert result == {"status": "blocked", "reason": "governing_spec_unavailable"}
+    assert result == {"status": "blocked", "reason": "governing_spec_unavailable", "preexecution_blocked": True}
     load.assert_not_called()
 
 

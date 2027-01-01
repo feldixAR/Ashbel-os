@@ -72,7 +72,7 @@ class TestProjectFirstScheduler(unittest.TestCase):
         poll = Mock(return_value={"source_health": "read_ok", "results": []})
         with patch.dict(sys.modules, {
             "services.business_events.runtime": module("services.business_events.runtime", enabled=lambda: True, poll_source_and_process=poll),
-            "scheduler.job_claim": module("scheduler.job_claim", full_followup_due=lambda: False),
+            "scheduler.job_claim": module("scheduler.job_claim", full_followup_due=lambda: False, recover_daily_plan_if_due=Mock()),
         }):
             self.assertEqual(rs._job_followup(), poll.return_value)
         poll.assert_called_once_with(request_only=True)

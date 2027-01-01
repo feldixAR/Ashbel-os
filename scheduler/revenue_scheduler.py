@@ -47,13 +47,26 @@ def _job_followup():
         from services.business_events.runtime import enabled, poll_source_and_process
         if not enabled():
             return {"status": "blocked", "reason": "business_events_disabled"}
-        from scheduler.job_claim import full_followup_due
+        from scheduler.job_claim import full_followup_due, recover_daily_plan_if_due
+        # Same daily occurrence, single durable winner. Do not wait until
+        # tomorrow after a proven pre-event policy block or missed cron.
+        recover_daily_plan_if_due(_job_daily_plan, _daily_recovery_ready)
         return poll_source_and_process(request_only=not full_followup_due())
     except Exception as exc:
         log.warning("[Scheduler] followup blocked: %s", type(exc).__name__)
         return {"status": "failed", "reason": "followup_failed"}
     finally:
         _record_last_run("followup")
+
+
+def _daily_recovery_ready():
+    from services.integrations.business_source import enabled as source_enabled
+    from services.business_events.runtime import enabled as events_enabled
+    from services.integrations.governing_spec import load_governing_spec
+    if not (source_enabled() and events_enabled()):
+        return False
+    spec = load_governing_spec()
+    return spec.get('health') == 'read_ok' and bool(spec.get('revision'))
 
 
 def _job_daily_plan():
@@ -72,7 +85,7 @@ def _job_daily_plan():
         # Policy precedes reading and interpreting CRM, not a stale prompt.
         spec = load_governing_spec()
         if spec.get("health") != "read_ok" or not spec.get("revision"):
-            return {"status": "blocked", "reason": "governing_spec_unavailable"}
+            return {"status": "blocked", "reason": "governing_spec_unavailable", "preexecution_blocked": True}
         source_context = {**load_business_context(), "governing_spec": spec}
         result = run_management_review(source_context)
         if result.get("status") == "blocked":
