@@ -100,6 +100,36 @@ def test_real_authlib_oauth_pkce_owner_consent_and_mcp_only(app):
     assert client.post("/api/mcp",base_url=ORIGIN,headers=headers,json={"method":"tools/list"}).status_code==401
 
 
+@pytest.mark.parametrize("locales", ["en-US", "he-IL en-US"])
+def test_chatgpt_optional_ui_locales_do_not_change_oauth_scope(app,locales):
+    client,flags=app
+    flags.setenv("ASHBEL_MCP_OAUTH_OFFLINE_ENABLED","true")
+    flags.setenv("ASHBEL_SUBSCRIPTION_ORCHESTRATOR_ENABLED","true")
+    actual_client="https://chatgpt.com/oauth/client.json"
+    flags.setattr(mcp_oauth,"_client_metadata",lambda c:{"client_id":c} if c==actual_client else None)
+    changes={"client_id":actual_client,"scope":mcp_oauth.OFFLINE+" "+mcp_oauth.READ+" "+mcp_oauth.SUBMIT,
+             "ui_locales":locales}
+    url="/oauth/authorize?"+urlencode(auth_args(**changes))
+    assert client.get(url,base_url=ORIGIN).status_code==200
+    assert client.post(url,base_url=ORIGIN,data={"csrf":"x","decision":"approve"}).status_code==401
+    csrf=login(client)
+    code=issue_code(client,csrf,**changes)
+    reply=exchange(client,code,client_id=actual_client)
+    assert reply.status_code==200,reply.get_data(as_text=True)
+    assert set(reply.json["scope"].split())==set(changes["scope"].split())
+    assert reply.json.get("refresh_token")
+
+
+@pytest.mark.parametrize("extra", ["ui_locales=", "ui_locales=en-US&ui_locales=he-IL", "ui_locales=en_US",
+    "ui_locales=en-US%0Ahe", "ui_locales="+"a"*129, "ui_locales=en-US&unknown=1"])
+def test_invalid_ui_locales_or_extra_arg_is_rejected_before_consent(app,extra):
+    client,_=app
+    url="/oauth/authorize?"+urlencode(auth_args())+"&"+extra
+    for method in (client.get,client.post):
+        result=method(url,base_url=ORIGIN)
+        assert result.status_code==400 and not result.headers.get("Location")
+
+
 @pytest.mark.parametrize("bad", [{"redirect_uri":"https://evil.invalid/callback"},{"client_id":"https://evil.invalid/client.json"},
     {"resource":"https://evil.invalid/mcp"},{"code_challenge_method":"plain"},{"scope":mcp_oauth.READ+" "+mcp_oauth.SUBMIT}])
 def test_no_redirect_or_privilege_escalation(app,bad):

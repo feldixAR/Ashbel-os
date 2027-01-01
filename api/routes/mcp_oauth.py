@@ -395,7 +395,14 @@ def _server():
 def _authorization_args():
     expected={"response_type","client_id","redirect_uri","scope","state","resource","code_challenge","code_challenge_method"}
     args=request.args
-    if set(args)!=expected or any(len(args.getlist(k))!=1 for k in expected):return False
+    # ChatGPT includes the standard optional OIDC UI locale preference even
+    # when the authorization server renders its own fixed-language consent.
+    # Validate one bounded sequence of language tags, then ignore it for auth.
+    if not expected<=set(args)<=expected|{"ui_locales"} or any(len(args.getlist(k))!=1 for k in args):return False
+    locales=args.get("ui_locales")
+    if locales is not None and (len(locales)>128 or not re.fullmatch(
+            r"[A-Za-z]{1,8}(?:-[A-Za-z0-9]{1,8})*(?: [A-Za-z]{1,8}(?:-[A-Za-z0-9]{1,8})*)*",locales)):
+        return False
     scopes=args["scope"].split()
     return (args["response_type"]=="code" and args["client_id"] in PUBLIC_CLIENTS and args["redirect_uri"]==CALLBACK
             and args["resource"]==resource() and args["code_challenge_method"]=="S256"
