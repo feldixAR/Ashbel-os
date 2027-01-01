@@ -26,6 +26,7 @@ def _err(message: str, status: int = 400):
 @bp.route("/claude/preview", methods=["POST"])
 @require_auth
 def preview():
+    return _err("Retired provider integration; use the existing owner console", 410)
     body = request.get_json(silent=True) or {}
 
     instruction = (body.get("instruction") or "").strip()
@@ -44,6 +45,7 @@ def preview():
 @bp.route("/claude/dispatch", methods=["POST"])
 @require_auth
 def dispatch():
+    return _err("Retired provider integration; use the existing owner console", 410)
     body = request.get_json(silent=True) or {}
     sensitive = body.get("sensitive") is True
 

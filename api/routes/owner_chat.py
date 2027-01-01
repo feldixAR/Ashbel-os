@@ -1612,13 +1612,13 @@ def _web_evidence(response, status, source, context):
                "specialists": []}
         public_research = out.get("public_opportunity_research")
         if public_research is not None:
+            from services.business_events.owner_decisions import project_candidate
             run["public_opportunity_research"] = {
                 "status": public_research.get("status"), "reason": public_research.get("reason"),
                 "research": public_research.get("research"),
+                "source_performance":public_research.get("source_performance"),
                 "screened_candidates": len(public_research.get("candidates", [])),
-                "candidates": [{k: row.get(k) for k in ("opportunity_id", "project_name", "city", "revenue_axis",
-                    "source_url", "phase1_decision", "next_action", "evidence_status", "ready_for_approval", "phase1_qa_task_id")} |
-                    ({"approval_draft": row.get("approval_draft")} if row.get("ready_for_approval") else {})
+                "candidates": [project_candidate(row)
                     for row in public_research.get("candidates", []) if row.get("opportunity_id")],
                 "owner_rejected_count": public_research.get("owner_rejected_count", 0),
                 "revenue_axis_coverage": public_research.get("revenue_axis_coverage", {}),

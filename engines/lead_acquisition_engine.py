@@ -375,7 +375,8 @@ def review_public_opportunities(context, signals, areas, *, today=None, consulte
             city = field(signal, "city", 40)
             stage = field(signal, "project_stage", 80)
             excerpt = field(signal, "evidence_text", 1200)
-            if key(city) not in allowed:
+            from skills.bonim_public_map import _city, service_area_keys
+            if _city(city) not in service_area_keys(areas):
                 raise ValueError("outside_selected_areas")
             if re.search(r"[\w.+-]+@[\w.-]+\.[A-Za-z]{2,}|(?:\+?972|0)[-\s]?\d(?:[-\s]?\d){7,9}", excerpt + " " + name):
                 raise ValueError("contact_data_not_allowed")
@@ -470,7 +471,8 @@ def review_public_opportunities(context, signals, areas, *, today=None, consulte
             if route_verified:
                 contact = {**contact, "status": "independently_verified_business_route",
                            "permission_verified": bool(check.get("public_invitation_evidence")),
-                           "public_invitation_evidence": check.get("public_invitation_evidence"), "can_send": False}
+                           "public_invitation_evidence": check.get("public_invitation_evidence"),
+                           "decision_maker":check.get("public_decision_role"), "can_send": False}
             # Verification is scoped to public current evidence, not commercial
             # availability/consent. A verified dated RFQ gets a concrete
             # internal proposal task, never CRM creation or external submission.
@@ -590,6 +592,33 @@ def review_public_opportunities(context, signals, areas, *, today=None, consulte
                                  else "not_searched_in_this_batch" if axis != "all" and name != axis
                                  else "no_qualified_evidence_in_batch"}
                 for name in axes}
+    from urllib.parse import urlsplit
+    sources = {}
+    for row in qualified:
+        host=urlsplit(row.get("source_url") or "").hostname
+        if not host:
+            continue
+        source=sources.setdefault((row["revenue_axis"],host),{"screened":0,"verified_current":0,"internal_review_ready":0})
+        source["screened"]+=1
+        source["verified_current"]+=row.get("evidence_status")=="source_verified_candidate"
+        source["internal_review_ready"]+=bool(row.get("internal_review_ready"))
+    # Exact source-linked CRM records are measurements of recorded status,
+    # not evidence of revenue, conversion cohort denominator or realized profit.
+    recorded={}
+    verified_linked={}
+    for row in records:
+        host=urlsplit(row.get("source_url") or "").hostname
+        if host and row.get("external_source_key"):
+            bucket=recorded.setdefault(host,{})
+            status=str(row.get("status") or "unknown")
+            bucket[status]=bucket.get(status,0)+1
+            verification=str(row.get("source_verification_status") or "")
+            if ("אסמכתת הודעה חתומה" in verification or "אסמכתת Gmail" in verification
+                or verification in {"מקור אומת","אימות מקור הושלם","verified_current_page"}):
+                item=verified_linked.setdefault(host,{"verified_rows":0,"recorded_proposals":0,"recorded_signed":0})
+                item["verified_rows"]+=1
+                item["recorded_proposals"]+=status=="הצעה נשלחה"
+                item["recorded_signed"]+=status=="עסקה נחתמה"
     return {"status": "screened_read_only", "revenue_axis_coverage": coverage,
             "canonical_snapshot_sha256": context["snapshot_sha256"],
             "source_revision": spec["revision"], "crm_records_checked": len(records),
@@ -597,7 +626,11 @@ def review_public_opportunities(context, signals, areas, *, today=None, consulte
             "source_performance": {"status": "not_verified",
                 "reason": "source_specific_qualified_to_collected_profit_cohorts_not_verified",
                 "allocation_basis": "evidence_fit_recency_and_documented_commercial_scenario_only",
-                "actual_conversion": None, "actual_profit": None},
+                "actual_conversion": None, "actual_profit": None,
+                "current_source_funnel":[{"axis":key[0],"source":key[1],**value} for key,value in sorted(sources.items())],
+                "recorded_linked_crm_statuses":recorded,
+                "verified_source_linked_stage_counts":verified_linked,
+                "conversion_profit_blocker":"No verified same-cohort timestamps, contract/payment receipts and net costs per source; reconcile canonical records before ranking on realized returns"},
             "candidates": sorted(qualified, key=lambda a: (not a.get("draft_eligible"), a["category"] != "rfq_needs_verification", not a["first_building_fit"], -a["score"])),
             "verified_new_leads": 0, "verified_open_rfqs": sum(c["verified_public_rfq"] for c in qualified),
             "outreach_authorized": False, "crm_written": False, "sent_outreach": False}

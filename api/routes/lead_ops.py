@@ -95,35 +95,12 @@ def discover_leads():
     data    = request.get_json(silent=True) or {}
     if not isinstance(data, dict):
         return jsonify({"success": False, "error": "invalid discovery request"}), 400
-    mode = data.get("mode", "legacy")
+    mode = data.get("mode", "source_evidence")
     if mode in ("source_evidence", "authorized_research"):
         # No call-site provides a paid OpenAI transport while authorization
         # is pending. This route never enables legacy persistence.
         return _source_evidence_discovery(data, mode)
-    if mode != "legacy":
-        return jsonify({"success": False, "error": "unsupported discovery mode"}), 400
-    goal    = data.get("goal") or ""
-    signals = data.get("signals") or []
-
-    if not goal:
-        return jsonify({"success": False, "error": "goal required"}), 400
-
-    try:
-        from engines.lead_acquisition_engine import run_acquisition
-        result = run_acquisition(goal=goal, signals=signals)
-        return jsonify({
-            "success":          True,
-            "session_id":       result.session_id,
-            "total_discovered": result.total_discovered,
-            "new_leads":        result.new_leads,
-            "duplicates":       result.duplicates,
-            "work_queue":       result.work_queue,
-            "discovery_plan":   result.discovery_plan,
-            "errors":           result.errors,
-        })
-    except Exception as e:
-        log.error(f"[lead_ops/discover] {e}", exc_info=True)
-        return jsonify({"success": False, "error": str(e)}), 500
+    return jsonify({"success": False, "error": "Legacy discovery disabled; use source_evidence"}), 410
 
 
 @bp.route("/lead_ops/inbound", methods=["POST"])
@@ -140,15 +117,7 @@ def process_inbound():
                                            draft=data.get("mode") == "canonical_whatsapp_reply_draft")
         success=result["status"] in ("verified","draft_ready")
         return jsonify({"success": success, **result}), 200 if success else 409
-    if not data.get("name") and not data.get("phone"):
-        return jsonify({"success": False, "error": "name or phone required"}), 400
-    try:
-        from engines.lead_acquisition_engine import process_inbound as _process
-        lead_id = _process(lead_data=data)
-        return jsonify({"success": True, "lead_id": lead_id})
-    except Exception as e:
-        log.error(f"[lead_ops/inbound] {e}", exc_info=True)
-        return jsonify({"success": False, "error": str(e)}), 500
+    return jsonify({"success": False, "error": "Legacy inbound disabled; use verified intake"}), 410
 
 
 @bp.route("/lead_ops/website", methods=["POST"])

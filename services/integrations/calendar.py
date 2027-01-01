@@ -60,6 +60,62 @@ def _calendar_authorization() -> tuple[str, str]:
 
 
 
+def read_owner_day(day, *, opener=None):
+    """Read the already authorized calendar for the Israel day; no create/update."""
+    try:
+        date = datetime.date.fromisoformat(day)
+        zone = ZoneInfo("Asia/Jerusalem")
+        start = datetime.datetime.combine(date, datetime.time.min, tzinfo=zone)
+        end = start + datetime.timedelta(days=1)
+        bearer, calendar_id = _calendar_authorization()
+        base = "https://www.googleapis.com/calendar/v3/calendars/" + urllib.parse.quote(calendar_id, safe="") + "/events"
+        open_url = opener or urllib.request.urlopen
+        query = {"timeMin":start.isoformat(),"timeMax":end.isoformat(),"singleEvents":"true",
+                 "orderBy":"startTime","showDeleted":"false","fields":"nextPageToken,items(id,summary,start,end,status)",
+                 "maxResults":"250"}
+        events = []
+        seen = set()
+        pages = set()
+        while True:
+            req = urllib.request.Request(base+"?"+urllib.parse.urlencode(query),
+                                         headers={"Authorization":"Bearer "+bearer,"Accept":"application/json"})
+            with open_url(req,timeout=8) as response:
+                if response.status != 200:
+                    raise ValueError("calendar_read_unavailable")
+                raw = response.read(500001)
+                if len(raw)>500000:
+                    raise ValueError("calendar_read_too_large")
+                data=json.loads(raw)
+            if not isinstance(data.get("items"),list):
+                raise ValueError("calendar_response_unverified")
+            for item in data["items"]:
+                ident=item.get("id")
+                if not ident or ident in seen:
+                    raise ValueError("calendar_identity_unverified")
+                seen.add(ident)
+                if item.get("status")=="cancelled":
+                    continue
+                first=(item.get("start") or {}).get("dateTime") or (item.get("start") or {}).get("date")
+                last=(item.get("end") or {}).get("dateTime") or (item.get("end") or {}).get("date")
+                if not first or not last:
+                    raise ValueError("calendar_date_unverified")
+                events.append({"event_id":ident,"title":str(item.get("summary") or "אירוע ללא כותרת")[:180],
+                               "start":first,"end":last,"all_day":"date" in item.get("start",{})})
+            page=data.get("nextPageToken")
+            if not page:
+                break
+            if page in pages or len(pages)>=4:
+                raise ValueError("calendar_coverage_partial")
+            pages.add(page)
+            query["pageToken"]=page
+        return {"status":"read_ok","date":day,"events":events,"calendar_written":False}
+    except urllib.error.HTTPError as exc:
+        return {"status":"permission_not_verified" if exc.code in (401,403,404) else "unavailable",
+                "date":day,"events":[],"calendar_written":False}
+    except Exception:
+        return {"status":"unavailable","date":day,"events":[],"calendar_written":False}
+
+
 @dataclass
 class CalendarEvent:
     title:       str

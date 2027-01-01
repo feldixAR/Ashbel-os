@@ -5,6 +5,7 @@ log = logging.getLogger(__name__)
 bp = Blueprint("outreach", __name__)
 
 @bp.route("/outreach/queue", methods=["GET"])
+@require_auth
 def get_outreach_queue():
     try:
         from engines.outreach_engine import build_outreach_queue, prioritize_daily
@@ -15,6 +16,7 @@ def get_outreach_queue():
         return jsonify({"success": False, "error": str(e)}), 500
 
 @bp.route("/outreach/summary", methods=["GET"])
+@require_auth
 def get_daily_summary():
     try:
         from engines.outreach_engine import daily_outreach_summary
@@ -64,6 +66,7 @@ def update_status(outreach_id):
         return jsonify({"success": False, "error": str(e)}), 500
 
 @bp.route("/outreach/pipeline", methods=["GET"])
+@require_auth
 def get_pipeline():
     try:
         from services.storage.repositories.outreach_repo import OutreachRepository

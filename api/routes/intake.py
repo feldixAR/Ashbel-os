@@ -79,6 +79,7 @@ def upload():
 @require_auth
 @log_request
 def commit():
+    return _error("Legacy local CRM writes disabled; use verified canonical intake", 410)
     """Commit approved records only after formal import approval."""
     data = request.get_json(silent=True) or {}
     records = data.get("records", [])

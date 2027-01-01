@@ -12,6 +12,7 @@ import json
 import logging
 
 from flask import Blueprint, request, jsonify
+from api.middleware import require_auth
 
 log = logging.getLogger(__name__)
 bp  = Blueprint("mcp", __name__)
@@ -43,6 +44,7 @@ def _rpc(req_id, result=None, error=None):
 
 
 @bp.route("/mcp", methods=["POST"])
+@require_auth
 def mcp():
     body   = request.get_json(silent=True) or {}
     method = body.get("method", "")

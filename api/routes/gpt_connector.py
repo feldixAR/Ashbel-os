@@ -133,6 +133,7 @@ def get_claude_task(task_id: str):
 @bp.route("/gpt/tasks/<task_id>/review", methods=["POST"])
 @require_auth
 def save_review_notes(task_id: str):
+    return _err("Retired provider integration; use the existing owner console", 410)
     body = request.get_json(silent=True) or {}
     notes = (body.get("notes") or "").strip()
     if not notes:
@@ -155,6 +156,7 @@ def save_review_notes(task_id: str):
 @bp.route("/gpt/tasks/<task_id>/redispatch", methods=["POST"])
 @require_auth
 def approve_review_and_redispatch(task_id: str):
+    return _err("Retired provider integration; use the existing owner console", 410)
     """
     Requires:
       - existing task with saved review_notes (enforces prior review step)

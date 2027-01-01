@@ -41,6 +41,7 @@ def list_leads():
 @require_auth
 @log_request
 def create_lead():
+    return _error("Legacy local CRM writes disabled; use verified canonical intake", 410)
     body = request.get_json(silent=True) or {}
     name = (body.get("name") or "").strip()
 
@@ -74,6 +75,7 @@ def create_lead():
 @require_auth
 @log_request
 def update_lead(lead_id: str):
+    return _error("Legacy local CRM writes disabled; use verified canonical intake", 410)
     body   = request.get_json(silent=True) or {}
     repo   = __import__("services.storage.repositories.lead_repo",
                          fromlist=["LeadRepository"]).LeadRepository()

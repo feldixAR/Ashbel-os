@@ -55,60 +55,38 @@ def test_intake_upload_is_dry_run_preview(client):
     assert data["records"][0]["ready_for_proposal"] is True
 
 
-def test_intake_commit_requires_then_honors_approval(client):
-    upload = client.post(
-        "/api/intake/upload",
-        headers=H,
-        data={"file": (io.BytesIO(_csv_bytes("0501000002")), "approval.csv")},
-        content_type="multipart/form-data",
-    ).get_json()["data"]
-    record = upload["records"][0]
-
-    pending = client.post("/api/intake/commit", headers=H, json={
-        "source_file": upload["source_file"],
-        "import_run_id": upload["import_run_id"],
-        "records": [record],
-    })
-    assert pending.status_code == 202
-    approval_id = pending.get_json()["data"]["approval_id"]
-
-    approved = client.post(f"/api/approvals/{approval_id}", headers=H, json={"action": "approve"})
-    assert approved.status_code == 200
-
-    committed = client.post("/api/intake/commit", headers=H, json={
-        "source_file": upload["source_file"],
-        "import_run_id": upload["import_run_id"],
-        "approval_id": approval_id,
-        "records": [record],
-    })
-    assert committed.status_code == 200
-    data = committed.get_json()["data"]
-    assert data["created"] == 1
-    assert data["sent_outreach"] is False
-    assert data["lead_ids"]
-    lead_id = data["lead_ids"][0]
-
-    reports = client.get("/api/intake/reports", headers=H).get_json()["data"]["reports"]
-    assert reports[0]["status"] == "committed"
-    assert reports[0]["approval_id"] == approval_id
-
-    activities = client.get(f"/api/crm/leads/{lead_id}/activities", headers=H).get_json()["data"]["activities"]
-    assert any("outreach_sent=false" in (a.get("notes") or "") for a in activities)
-
-    queue = client.get("/api/daily_revenue_queue", headers=H).get_json()
-    assert any(row["lead_id"] == lead_id for row in queue["queue"])
+def test_retired_local_import_commit_cannot_be_reactivated_by_approval(client,monkeypatch):
+    from services.storage.repositories.lead_repo import LeadRepository
+    from services.storage.repositories.approval_repo import ApprovalRepository
+    from engines import lead_acquisition_engine
+    from unittest.mock import Mock
+    upload=client.post("/api/intake/upload",headers=H,
+        data={"file":(io.BytesIO(_csv_bytes("0501000002")),"approval.csv")},
+        content_type="multipart/form-data").get_json()["data"]
+    assert upload["dry_run"]
+    repo=LeadRepository()
+    before={row.id for row in repo.list_all()}
+    writer=Mock(side_effect=AssertionError("retired local write"))
+    monkeypatch.setattr(lead_acquisition_engine,"process_inbound",writer)
+    body={"source_file":upload["source_file"],"import_run_id":upload["import_run_id"],"records":upload["records"]}
+    assert client.post("/api/intake/commit",headers=H,json=body).status_code==410
+    approval=ApprovalRepository().create("lead_import",body,2)
+    ApprovalRepository().resolve(approval.id,"approved")
+    body["approval_id"]=approval.id
+    assert client.post("/api/intake/commit",headers=H,json=body).status_code==410
+    assert {row.id for row in repo.list_all()}==before
+    writer.assert_not_called()
 
 
-def test_lead_status_change_writes_activity(client):
-    created = client.post("/api/leads", headers=H, json={
-        "name": "Status Activity Lead",
-        "phone": "0501999999",
-        "city": "Ariel",
-    }).get_json()["data"]["lead"]
-    r = client.patch(f"/api/leads/{created['id']}", headers=H, json={"status": "hot"})
-    assert r.status_code == 200
-    activities = client.get(f"/api/crm/leads/{created['id']}/activities", headers=H).get_json()["data"]["activities"]
-    assert any(a["subject"] == "Lead status changed" for a in activities)
+def test_legacy_lead_create_and_status_change_blocked_preserving_history(client):
+    from services.storage.repositories.lead_repo import LeadRepository
+    repo=LeadRepository()
+    record=repo.create(name="Fixture historical lead",phone="0501999999",city="Ariel")
+    assert client.post("/api/leads",headers=H,json={"name":"new fixture","phone":"0501888888"}).status_code==410
+    assert client.patch(f"/api/leads/{record.id}",headers=H,json={"status":"hot"}).status_code==410
+    assert repo.get_by_id(record.id).status=="new"
+    assert repo.find_by_phone("0501888888") is None
+    assert client.get("/api/leads",headers=H).status_code==200
 
 
 def test_csv_docx_xlsx_parsers_supported(tmp_path):

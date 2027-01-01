@@ -93,7 +93,7 @@ def enabled():
     return os.getenv("ASHBEL_AI_SPECIALISTS_ENABLED", "false").lower() == "true"
 
 
-def _invoke_model(name, system, prompt, max_tokens=360, timeout=7, *, structured=False, draft_review=False, revision_review=False, question_review=False, ceo_synthesis=False, revision_has_question=None, ceo_owner_roles=None, ceo_candidate_indices=None, ceo_dependency=None):
+def _invoke_model(name, system, prompt, max_tokens=360, timeout=7, *, structured=False, draft_review=False, revision_review=False, question_review=False, ceo_synthesis=False, revision_has_question=None, ceo_owner_roles=None, ceo_candidate_indices=None, ceo_dependency=None, phase1_review=False):
     provider = os.getenv("ASHBEL_SPECIALIST_PROVIDER", "anthropic").strip().lower()
     if provider not in {"anthropic", "openai"}:
         raise ValueError("unsupported_specialist_provider")
@@ -150,6 +150,13 @@ def _invoke_model(name, system, prompt, max_tokens=360, timeout=7, *, structured
                     for key in ("owner_role", "next_action", "followup"):
                         options["output_schema"]["properties"][key] = {
                             "type": "string", "enum": [ceo_dependency[key]]}
+    if phase1_review and structured:
+        schema=options["output_schema"]
+        options["output_schema"]={**schema,
+            "properties":{**schema["properties"],"candidate_verdicts":{"type":"array","items":{
+                "type":"object","properties":{"index":{"type":"integer"},"passed":{"type":"boolean"},"reason":{"type":"string"}},
+                "required":["index","passed","reason"],"additionalProperties":False}}},
+            "required":[*schema["required"],"candidate_verdicts"]}
     from routing.fallback_policy import FALLBACK_RESPONSE
     if provider == "openai":
         from services.business_events.openai_responses import invoke
@@ -991,7 +998,7 @@ def _independent_qa(source, answers, *, timeout=6, structured=False):
                         "Never approve a bid or commitment, or infer a partner agreement. "
                         "Reject any missing, contradictory or unsupported material screen or commercial/legal fact "
                         "or implied permission to send. Passing approves only the internal draft for specific owner approval. "
-                        "No contact, commitment, profit recognition or legal guarantee.")
+                        "No contact, commitment, profit recognition or legal guarantee. Return candidate_verdicts, one object per candidate in packet order, zero-based index, passed boolean, short reason. Top-level passed is the independent general advice verdict, not the aggregate candidate verdict.")
     if source.get("crm_prospecting") is not None:
         instruction += (" Require the draft to cover each selected CRM index and its actual source exactly once. "
                         "Check each candidate history, stage, verified vs missing facts, fit, unknown economics, "
@@ -1044,8 +1051,8 @@ def _independent_qa(source, answers, *, timeout=6, structured=False):
             instruction += (" In compact evidence tables, columns name each field and each rows array is one full record in that order; read all values. Transport metadata is checked separately. The CEO draft and digest are unchanged.")
         raw = _invoke_model(
             "claude_sonnet", instruction, prompt,
-            max_tokens=OWNER_QA_TOKENS if structured else 190, timeout=timeout,
-            **({"structured": True, "draft_review": review_draft} if structured else {}),
+            max_tokens=(max(OWNER_QA_TOKENS, 420) if source.get("phase1_approval_packet") else OWNER_QA_TOKENS if structured else 190), timeout=timeout,
+            **({"structured": True, "draft_review": review_draft, **({"phase1_review":True} if source.get("phase1_approval_packet") else {})} if structured else {}),
         )
         trace = _provider_trace(raw, "claude_sonnet")
         fence = chr(96) * 3
@@ -1063,7 +1070,30 @@ def _independent_qa(source, answers, *, timeout=6, structured=False):
             checked = {"ceo_passed": result["ceo_passed"], "ceo_reason": result["ceo_reason"],
                        "ceo_draft_sha256": source["ceo_draft_sha256"]}
         if source.get("phase1_approval_packet"):
-            checked["phase1_packet_sha256"] = source["phase1_approval_packet"]["sha256"]
+            packet = source["phase1_approval_packet"]
+            candidates = packet["packet"]["candidates"]
+            items = result.get("candidate_verdicts")
+            # Single candidate verdict can be safely bound to the sole identity.
+            # Never interpret a multi-opportunity aggregate as individual rejection.
+            if items is None and len(candidates)==1:
+                items=[{"index":0,"passed":result["passed"],"reason":result["reason"]}]
+            if not isinstance(items,list) or len(items)!=len(candidates):
+                raise ValueError("missing_candidate_verdicts")
+            verdicts={}
+            for verdict in items:
+                if (not isinstance(verdict,dict) or type(verdict.get("index")) is not int
+                        or not 0<=verdict["index"]<len(candidates) or type(verdict.get("passed")) is not bool
+                        or not isinstance(verdict.get("reason"),str) or not verdict["reason"].strip()
+                        or len(verdict["reason"])>180):
+                    raise ValueError("invalid_candidate_verdict")
+                row=candidates[verdict["index"]]
+                ident=row["opportunity_id"]
+                if ident in verdicts:
+                    raise ValueError("duplicate_candidate_verdict")
+                verdicts[ident]={"material_sha256":row["phase1_qa_material_sha256"],
+                                 "passed":verdict["passed"],"reason":verdict["reason"]}
+            checked["phase1_candidate_verdicts"]=verdicts
+            checked["phase1_packet_sha256"] = packet["sha256"]
         return {"passed": result["passed"], "reason": result["reason"],
                 **checked, **trace, "status": "provider_checked"}
     except Exception as exc:

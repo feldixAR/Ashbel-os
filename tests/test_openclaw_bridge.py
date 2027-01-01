@@ -35,99 +35,58 @@ def test_openclaw_status_requires_auth(client):
     assert r.status_code == 401
 
 
-# ── 2. OpenClaw intent → preview_pending ─────────────────────────────────────
-
-def test_openclaw_intent_missing_instruction(client):
-    r = client.post("/api/openclaw/intent", headers=H,
-                    data=json.dumps({}))
-    assert r.status_code == 400
-    assert "instruction" in r.get_json()["error"]
-
-
-def test_openclaw_intent_returns_preview_pending(client):
-    r = client.post("/api/openclaw/intent", headers=H,
-                    data=json.dumps({"instruction": "list active leads"}))
-    g = r.get_json()
-    # preview may fail (no ANTHROPIC_API_KEY in test) → status failed, not 400 gate
-    assert r.status_code in (200, 400)
-    assert g.get("task_id") is not None or g.get("error") is not None
+# Legacy provider is retired: review-approved payloads still never invoke
+# preview, dispatch, provider, notification or create a historic task.
+@pytest.mark.parametrize("path,payload", [
+    ("/api/openclaw/intent", {}),
+    ("/api/openclaw/intent", {"instruction":"list active leads"}),
+    ("/api/claude/dispatch", {"instruction":"list leads","approved":True}),
+    ("/api/claude/dispatch", {"sensitive":True,"task_id":"completed"}),
+    ("/api/claude/dispatch", {"sensitive":True,"instruction":"preview"}),
+    ("/api/claude/preview", {"instruction":"describe next steps"}),
+    ("/api/gpt/tasks/old/redispatch", {"approved":True}),
+])
+def test_retired_provider_routes_never_dispatch_or_create_task(client,monkeypatch,path,payload):
+    from engines import claude_dispatch
+    from services.storage.repositories.claude_task_repo import ClaudeTaskRepository
+    from unittest.mock import Mock
+    repo=ClaudeTaskRepository()
+    before=repo.get_latest()
+    fail=Mock(side_effect=AssertionError("legacy provider or mutation invoked"))
+    for name in ("preview","dispatch","_call_claude_api","_call_claude_preview","_notify_telegram"):
+        monkeypatch.setattr(claude_dispatch,name,fail)
+    result=client.post(path,headers=H,json=payload)
+    assert result.status_code==410 and not result.get_json()["success"]
+    after=repo.get_latest()
+    assert (before.id if before else None)==(after.id if after else None)
+    fail.assert_not_called()
 
 
 def test_openclaw_status_404_for_unknown(client):
-    r = client.get("/api/openclaw/status/no-such-id", headers=H)
-    assert r.status_code == 404
+    assert client.get("/api/openclaw/status/no-such-id",headers=H).status_code==404
 
 
-# ── 3. orchestration_source tagged correctly ──────────────────────────────────
-
-def test_orchestration_source_on_direct_dispatch(client):
-    r = client.post("/api/claude/dispatch", headers=H,
-                    data=json.dumps({"instruction": "list leads", "approved": True}))
-    g = r.get_json()
-    assert g["status"] in ("completed", "failed", "dispatched")
-    # orchestration_source is None for direct calls (not openclaw)
-    assert g.get("orchestration_source") is None
-
-
-# ── 4. Sensitive dispatch still blocked without preview ───────────────────────
-
-def test_sensitive_dispatch_blocked_without_preview(client):
-    r = client.post("/api/claude/dispatch", headers=H,
-                    data=json.dumps({"sensitive": True, "instruction": "do something dangerous"}))
-    assert r.status_code == 400
-    assert "task_id" in r.get_json()["error"]
+@pytest.mark.parametrize("method,params", [
+    ("initialize",{"protocolVersion":"2025-03-26","capabilities":{}}),
+    ("tools/list",{}),
+    ("tools/call",{"name":"get_latest_claude_task","arguments":{}}),
+])
+def test_mcp_auth_required_for_historical_tasks(client,method,params):
+    envelope={"jsonrpc":"2.0","id":1,"method":method,"params":params}
+    assert client.post("/api/mcp",headers=H_BARE,json=envelope).status_code==401
+    response=client.post("/api/mcp",headers=H,json=envelope)
+    assert response.status_code==200
+    assert response.get_json()["result"]
 
 
-def test_sensitive_dispatch_blocked_wrong_status(client):
-    # Create a completed task, then try to dispatch it as sensitive
+def test_authenticated_historical_provider_record_preserved(client):
     from services.storage.repositories.claude_task_repo import ClaudeTaskRepository
-    repo = ClaudeTaskRepository()
-    t = repo.create(instruction="x", approved=True, sensitive=True, status="completed")
-    r = client.post("/api/claude/dispatch", headers=H,
-                    data=json.dumps({"sensitive": True, "task_id": t.id}))
-    assert r.status_code == 400
-    assert "preview_pending" in r.get_json()["error"]
-
-
-# ── 5. MCP endpoint remains auth-free ────────────────────────────────────────
-
-def test_mcp_initialize_no_auth(client):
-    r = client.post("/api/mcp", headers=H_BARE,
-                    data=json.dumps({"jsonrpc": "2.0", "id": 1,
-                                     "method": "initialize",
-                                     "params": {"protocolVersion": "2025-03-26",
-                                                "capabilities": {}}}))
-    assert r.status_code == 200
-    assert r.get_json()["result"]["protocolVersion"] == "2025-03-26"
-
-
-def test_mcp_tools_list_no_auth(client):
-    r = client.post("/api/mcp", headers=H_BARE,
-                    data=json.dumps({"jsonrpc": "2.0", "id": 2, "method": "tools/list"}))
-    assert r.status_code == 200
-    tools = r.get_json()["result"]["tools"]
-    assert any(t["name"] == "get_latest_claude_task" for t in tools)
-
-
-# ── 6. Telegram notification fails silently ───────────────────────────────────
-
-def test_telegram_failure_does_not_break_dispatch(client):
-    """Telegram tokens not set in test env — dispatch must still complete."""
-    os.environ.pop("TELEGRAM_BOT_TOKEN", None)
-    os.environ.pop("TELEGRAM_CHAT_ID", None)
-    r = client.post("/api/claude/dispatch", headers=H,
-                    data=json.dumps({"instruction": "count leads", "approved": True}))
-    g = r.get_json()
-    assert g["status"] in ("completed", "failed")  # not 500 from Telegram
-
-
-# ── 7. Fallback: AshbelOS routes remain available without OpenClaw ────────────
-
-def test_direct_preview_available_as_fallback(client):
-    r = client.post("/api/claude/preview", headers=H,
-                    data=json.dumps({"instruction": "describe next steps"}))
-    g = r.get_json()
-    assert g.get("task_id") is not None
+    task=ClaudeTaskRepository().create(instruction="fixture historical",approved=True,
+                                      sensitive=True,status="completed")
+    result=client.get(f"/api/claude/tasks/{task.id}",headers=H)
+    assert result.status_code==200
+    assert result.get_json()["task_id"]==task.id
+    assert client.get(f"/api/claude/tasks/{task.id}",headers=H_BARE).status_code==401
 
 
 def test_daily_revenue_queue_auth_enforced(client):

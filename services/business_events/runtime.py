@@ -663,7 +663,7 @@ def process_event(event_id, context=None, clock=None):
         # provider invocation (including separate QA) has a durable task trace.
         ai_specialists = {'status': 'blocked_native_qa', 'specialists': {}}
         reused_ready = []
-        if public_research and public_research.get("status") == "screened_read_only":
+        if auditor.get("passed") and public_research and public_research.get("status") == "screened_read_only":
             from services.business_events.owner_decisions import phase1_reuse_and_prioritize
             reused_ready = phase1_reuse_and_prioritize(public_research, context, event_id)
         if auditor.get('passed'):

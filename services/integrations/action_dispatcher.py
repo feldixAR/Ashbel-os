@@ -23,58 +23,14 @@ class ActionDispatcher:
         Route an approved draft to the correct integration.
         Returns result dict with success, mode, link, etc.
         """
-        if action_type == "whatsapp_draft":
-            return self._dispatch_whatsapp(payload, lead_id)
-        if action_type == "calendar_draft":
-            return self._dispatch_calendar(payload, lead_id)
-        if action_type == "reminder":
-            return self._dispatch_reminder(payload, lead_id)
-        return {"success": False, "error": f"unknown action_type: {action_type}"}
+        return {"success": False, "mode": "retired", "sent_outreach": False,
+                "error": "Use canonical approval workflow"}
 
     # ── WhatsApp ──────────────────────────────────────────────────────────────
 
     def _dispatch_whatsapp(self, payload: Dict, lead_id: str) -> Dict:
-        from services.integrations.whatsapp import whatsapp_service, WhatsAppMessage
-        from services.integrations.contacts import contacts_service
-
-        to_name  = payload.get("contact_name", "")
-        to_phone = payload.get("phone", "")
-        body     = payload.get("draft_message", "")
-
-        # Resolve phone if missing
-        if not to_phone and to_name:
-            contact = contacts_service.resolve(to_name)
-            if contact and contact.phone:
-                to_phone = contact.phone
-                lead_id  = lead_id or (contact.lead_id or "")
-
-        if not to_phone:
-            # Fallback: return deep link without phone
-            deep_link = f"https://wa.me/?text={__import__('urllib.parse', fromlist=['quote']).parse.quote(body)}"
-            return {
-                "success":   True,
-                "mode":      "deeplink_no_phone",
-                "deep_link": deep_link,
-                "note":      f"לא נמצא טלפון עבור {to_name} — פתח WhatsApp ידנית",
-            }
-
-        msg    = WhatsAppMessage(to_phone=to_phone, to_name=to_name,
-                                 body=body, lead_id=lead_id)
-        result = whatsapp_service.send(msg)
-
-        # Log to lead history if we have lead_id
-        if lead_id:
-            self._log_to_lead(lead_id, f"WhatsApp נשלח: {body[:60]}")
-
-        return {
-            "success":    result.success,
-            "mode":       result.mode,
-            "message_id": result.message_id,
-            "deep_link":  result.deep_link,
-            "to_name":    to_name,
-            "to_phone":   to_phone,
-            "error":      result.error,
-        }
+        return {"success": False, "mode": "retired", "sent_outreach": False,
+                "error": "Stage 1 does not authorize outbound contact"}
 
     # ── Calendar ──────────────────────────────────────────────────────────────
 

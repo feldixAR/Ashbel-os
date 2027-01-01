@@ -1,9 +1,11 @@
 from flask import Blueprint, request, jsonify
 import logging
+from api.middleware import require_auth
 log = logging.getLogger(__name__)
 bp = Blueprint("learning", __name__)
 
 @bp.route("/learning/performance", methods=["GET"])
+@require_auth
 def get_performance():
     try:
         from engines.learning_engine import measure_outreach_performance
@@ -12,6 +14,7 @@ def get_performance():
     except Exception as e: return jsonify({"success":False,"error":str(e)}),500
 
 @bp.route("/learning/ab", methods=["GET"])
+@require_auth
 def get_ab_analysis():
     try:
         from engines.learning_engine import run_ab_analysis
@@ -20,6 +23,7 @@ def get_ab_analysis():
     except Exception as e: return jsonify({"success":False,"error":str(e)}),500
 
 @bp.route("/learning/resources", methods=["GET"])
+@require_auth
 def get_resource_plan():
     try:
         from engines.learning_engine import allocate_resources
@@ -28,6 +32,7 @@ def get_resource_plan():
     except Exception as e: return jsonify({"success":False,"error":str(e)}),500
 
 @bp.route("/learning/bottlenecks", methods=["GET"])
+@require_auth
 def get_bottlenecks():
     try:
         from engines.learning_engine import detect_bottlenecks_deep
@@ -35,7 +40,9 @@ def get_bottlenecks():
     except Exception as e: return jsonify({"success":False,"error":str(e)}),500
 
 @bp.route("/learning/improve", methods=["POST"])
+@require_auth
 def run_improvements():
+    return jsonify({"success": False, "error": "Retired legacy learning mutation"}), 410
     try:
         from engines.learning_engine import auto_improve_agents
         r=auto_improve_agents()
@@ -43,7 +50,9 @@ def run_improvements():
     except Exception as e: return jsonify({"success":False,"error":str(e)}),500
 
 @bp.route("/learning/reply", methods=["POST"])
+@require_auth
 def record_reply():
+    return jsonify({"success": False, "error": "Retired legacy learning mutation"}), 410
     try:
         data=request.get_json() or {}
         from engines.learning_engine import record_reply
@@ -52,7 +61,9 @@ def record_reply():
     except Exception as e: return jsonify({"success":False,"error":str(e)}),500
 
 @bp.route("/learning/cycle", methods=["POST"])
+@require_auth
 def run_learning_cycle():
+    return jsonify({"success": False, "error": "Retired legacy learning mutation"}), 410
     try:
         from engines.learning_engine import full_learning_cycle
         result=full_learning_cycle()
@@ -62,6 +73,7 @@ def run_learning_cycle():
         return jsonify({"success":False,"error":str(e)}),500
 
 @bp.route("/learning/roi", methods=["GET"])
+@require_auth
 def get_roi_report():
     try:
         from engines.learning_engine import build_roi_report
@@ -70,6 +82,7 @@ def get_roi_report():
 
 
 @bp.route("/snapshot", methods=["GET"])
+@require_auth
 def learning_snapshot():
     """
     Return current learned patterns for operator visibility.

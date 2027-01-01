@@ -382,7 +382,7 @@ def test_scheduled_discovery_collects_existing_source_evidence_without_candidate
     def invoke(model, system, payload, **kw):
         if "independent QA" in system:
             assert "phase1_approval_packet" in payload
-            return Answer(json.dumps({"passed":True,"reason":"בדיקת תרחיש מבודד"}))
+            return Answer(json.dumps({"passed":True,"reason":"בדיקת תרחיש מבודד","candidate_verdicts":[{"index":i,"passed":True,"reason":"fixture"} for i in range(1 if missing_prices else 3)]}))
         role = "sales" if "specialist for sales." in system else "finance"
         return Answer(json.dumps({"role":role,"assessment":"בירור ראשוני בלבד","next_action":"אמת מפרט ותנאי תשלום",
                                   "missing":[],"evidence_refs":["'תור עבודה'!A2:H2"]},ensure_ascii=False))
@@ -515,7 +515,7 @@ def test_five_workdays_pending_qa_continuation_reuse_rejection_and_material_chan
                 actual_model="fixture"
                 stop_reason="completed"
             passed=i!=2
-            monkeypatch.setattr(ai_specialists,"_invoke_model",lambda *a,**k:Answer(json.dumps({"passed":passed,"reason":"fixture"})))
+            monkeypatch.setattr(ai_specialists,"_invoke_model",lambda *a,**k:Answer(json.dumps({"passed":passed,"reason":"fixture","candidate_verdicts":[{"index":i,"passed":passed,"reason":"fixture"} for i in range(len(selections))]})))
             qa=ai_specialists._traced_qa({"id":eid,"source_ref":"fixture"},eid,
                  {"phase1_approval_packet":packet,"source_fingerprint":ctx["snapshot_sha256"]},{"sales":{"assessment":"fixture"}})
             ai={"status":"qa_verified_advice_only" if passed else "unverified","qa":qa,"source_fingerprint":ctx["snapshot_sha256"]}

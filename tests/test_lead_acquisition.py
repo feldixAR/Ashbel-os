@@ -467,14 +467,16 @@ class TestLeadAcquisitionEngine(unittest.TestCase):
         self.assertEqual(result.duplicates, 0)
         self.assertGreater(len(result.work_queue), 0)
 
-    def test_process_inbound(self):
+    def test_process_inbound_cannot_write_legacy_local_crm(self):
         from engines.lead_acquisition_engine import process_inbound
         lead_id = process_inbound(
             lead_data={"name": "רחל כהן", "phone": "052-5555555",
                        "city": "ירושלים", "message": "מעוניינת בחלונות לבית"},
         )
         self.assertIsInstance(lead_id, str)
-        self.assertGreater(len(lead_id), 0)
+        self.assertEqual(lead_id,"")
+        from services.storage.repositories.lead_repo import LeadRepository
+        self.assertIsNone(LeadRepository().find_by_phone("052-5555555"))
 
     def test_website_analysis(self):
         from engines.lead_acquisition_engine import run_website_analysis

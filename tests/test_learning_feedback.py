@@ -219,7 +219,8 @@ class TestLearningSnapshotEndpoint(unittest.TestCase):
         record_template_outcome("first_contact", "snapshot body", "reply")
 
         client = _app().test_client()
-        r = client.get("/api/learning/snapshot")
+        self.assertEqual(client.get("/api/learning/snapshot").status_code,401)
+        r = client.get("/api/learning/snapshot",headers={"X-API-Key":"test"})
         self.assertEqual(r.status_code, 200)
         d = r.get_json()
         self.assertTrue(d.get("success"))
@@ -233,7 +234,8 @@ class TestLearningSnapshotEndpoint(unittest.TestCase):
         promote_model("snapshot_task", "claude_opus", reason="endpoint test")
 
         client = _app().test_client()
-        r = client.get("/api/learning/snapshot")
+        self.assertEqual(client.get("/api/learning/snapshot").status_code,401)
+        r = client.get("/api/learning/snapshot",headers={"X-API-Key":"test"})
         self.assertEqual(r.status_code, 200)
         d = r.get_json()
         overrides = d.get("snapshot", {}).get("model_overrides", {})

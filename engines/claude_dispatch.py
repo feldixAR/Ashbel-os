@@ -233,52 +233,11 @@ def _notify_telegram(task_id: str, summary: str) -> None:
 
 
 def _call_claude_api(task) -> dict:
-    """Real Anthropic call for execution. Swap body only for filesystem SDK."""
-    import anthropic
-
-    api_key = os.getenv("ANTHROPIC_API_KEY", "").strip()
-    if not api_key:
-        raise RuntimeError("ANTHROPIC_API_KEY env var is not set")
-
-    client = anthropic.Anthropic(api_key=api_key)
-    log.info(f"[Dispatch] calling Anthropic API for task {task.id[:8]}")
-    message = client.messages.create(
-        model="claude-opus-4-6",
-        max_tokens=2048,
-        system=_SYSTEM_PROMPT,
-        messages=[{"role": "user", "content": _build_user_message(task)}],
-    )
-    return _parse_response(message.content[0].text.strip())
+    raise RuntimeError("Legacy provider disabled; OpenAI-only policy")
 
 
 def _call_claude_preview(task) -> dict:
-    """Real Anthropic call for preview planning only — no execution."""
-    import anthropic
-
-    api_key = os.getenv("ANTHROPIC_API_KEY", "").strip()
-    if not api_key:
-        raise RuntimeError("ANTHROPIC_API_KEY env var is not set")
-
-    client = anthropic.Anthropic(api_key=api_key)
-    log.info(f"[Preview] calling Anthropic API for task {task.id[:8]}")
-    message = client.messages.create(
-        model="claude-opus-4-6",
-        max_tokens=1024,
-        system=_PREVIEW_SYSTEM_PROMPT,
-        messages=[{"role": "user", "content": _build_user_message(task)}],
-    )
-    raw = message.content[0].text.strip()
-    try:
-        text = raw
-        if text.startswith("```"):
-            text = text.split("```", 2)[1]
-            if text.startswith("json"):
-                text = text[4:]
-            text = text.rsplit("```", 1)[0].strip()
-        data = json.loads(text)
-        return {"preview_plan": str(data.get("preview_plan", raw))}
-    except (json.JSONDecodeError, KeyError, TypeError):
-        return {"preview_plan": raw}
+    raise RuntimeError("Legacy provider disabled; OpenAI-only policy")
 
 
 # ── Helpers ───────────────────────────────────────────────────────────────────

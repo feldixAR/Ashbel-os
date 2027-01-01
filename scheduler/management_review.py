@@ -353,7 +353,8 @@ def read_daily_management_result(*, runtime=None, clock=None):
     if not isinstance(research, dict):
         return result
     result.update(research_status=research.get("status") or "unverified",
-                  research_reason=research.get("reason"))
+                  research_reason=research.get("reason"),
+                  source_performance=research.get("source_performance"))
     coverage = research.get("revenue_axis_coverage") or {}
     if not isinstance(coverage, dict):
         coverage = {}
@@ -374,10 +375,10 @@ def read_daily_management_result(*, runtime=None, clock=None):
         result[key] = count if type(count) is int and count >= 0 else None
     # Expose internal tasks only as recorded candidates, not contacts or leads.
     if result["qa_passed"] and research.get("status") == "screened_read_only":
+        from services.business_events.owner_decisions import project_candidate
         result["candidates"] = [
-            {k: str(row.get(k) or "")[:350] for k in
-             ("project_name", "city", "project_stage", "source_url", "next_action")}
-            for row in (research.get("candidates") or [])[:12] if isinstance(row, dict)
+            project_candidate(row)
+            for row in (research.get("candidates") or []) if isinstance(row, dict)
         ]
     return result
 

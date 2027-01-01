@@ -157,8 +157,14 @@ def _read_values(spreadsheet_id: str, *, project_probe=False) -> dict:
     if before is None or not before.get("version") or not before.get("modifiedTime"):
         second_metadata, second_values = scan()
         return assemble_content_verified_snapshot(metadata, values, second_metadata, second_values)
-    after = get(drive_url, {"fields": "version,modifiedTime", "supportsAllDrives": "true"},
-                "drive_version_after", drive_token)
+    try:
+        after = get(drive_url, {"fields": "version,modifiedTime", "supportsAllDrives": "true"},
+                    "drive_version_after", drive_token)
+    except SourceReadError as exc:
+        if exc.code not in {"HTTP_401", "HTTP_403", "HTTP_404"}:
+            raise
+        second_metadata, second_values = scan()
+        return assemble_content_verified_snapshot(metadata, values, second_metadata, second_values)
     return assemble_snapshot(metadata, values, before, after)
 
 

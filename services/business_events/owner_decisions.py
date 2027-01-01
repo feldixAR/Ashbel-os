@@ -28,6 +28,59 @@ def marketing_plan(context):
             "outreach_authorized": False, "spend_authorized": False}
 
 
+def owner_tasks(context):
+    """Separate internal task dates from real calendar appointments."""
+    from datetime import date
+    groups={"today":[],"overdue":[],"pending":[],"new":[]}
+    try:
+        day=date.fromisoformat(context.get("as_of_date_il"))
+    except (TypeError,ValueError):
+        return groups
+    seen=set()
+    for row in [*(context.get("actions") or []),*(context.get("lead_followups") or [])]:
+        evidence=row.get("evidence") or {}
+        if evidence.get("snapshot_sha256") != context.get("snapshot_sha256"):
+            continue
+        ref=evidence.get("range")
+        if not isinstance(ref,str) or not ref or ref in seen or row.get("disposition")=="completed":
+            continue
+        seen.add(ref)
+        due=row.get("due_date")
+        try:
+            deadline=date.fromisoformat(due)
+        except (ValueError,TypeError):
+            deadline=None
+        group="overdue" if deadline and deadline<day else "today" if deadline==day else "pending"
+        if not deadline and row.get("status") in ("חדש","new"):
+            group="new"
+        groups[group].append({"ref":ref,"subject":_public_text(row.get("subject") or "לא אומת",100),
+            "next_action":_public_text(row.get("action") or "לא אומת",200),
+            "status":_public_text(row.get("status") or "לא אומת",100),
+            "owner":_public_text(row.get("owner") or "לא אומת",80),
+            "due_date":deadline.isoformat() if deadline else None})
+    return groups
+
+
+def project_candidate(row):
+    """One owner-visible decision projection shared by chat and scheduled overview."""
+    fields=("opportunity_id","project_name","city","revenue_axis","source_url","phase1_decision","next_action",
+            "evidence_status","ready_for_approval","phase1_qa_task_id","project_stage","published_date",
+            "source_checked_at","scope_evidence","phase1_missing_gates","likelihood","likelihood_reason",
+            "observed_date","deadline","demand_status","contact_identity_status","phase1_qa_reason")
+    projected={k:row.get(k) for k in fields}
+    route=row.get("contact_route") or {}
+    projected["contact_route"]={k:route.get(k) for k in ("status","source_url","permission_verified","public_invitation_evidence","decision_maker")}
+    task=row.get("internal_task") or {}
+    projected["internal_task"]={k:task.get(k) for k in ("owner","internal_due","deadline","next_action")}
+    projected["likelihood"]=projected.get("likelihood") or "לא אומתה הסתברות סגירה"
+    projected["likelihood_reason"]=projected.get("likelihood_reason") or (
+        "ראיה נוכחית ונבדקה טיוטה; סיכויי סגירה טרם נמדדו" if row.get("ready_for_approval")
+        else "חסרות ראיות לקידום; סיכויי סגירה טרם נמדדו")
+    if row.get("ready_for_approval"):
+        projected["approval_draft"]=row.get("approval_draft")
+    return projected
+
+
 def overview(context, spec):
     source = context.get("dashboard_metrics") or {}
     review = context.get("lead_review") or {}
@@ -96,7 +149,7 @@ def overview(context, spec):
                 experiment=experiment,
                 measure="לתעד מקור, פניות עם תוכנית, הצעות, סגירות ורווח אחרי עלות שיווק וזמן עבודה. אם אין פנייה מתאימה בשבוע, לעצור ולשנות מסר. אין נתוני המרה מאומתים להשוואת ערוצים.",
                 draft=draft,
-                date=context.get("as_of_date_il"), revision=spec["revision"])
+                date=context.get("as_of_date_il"), revision=spec["revision"], tasks=owner_tasks(context))
 
 
 def goal_progress(context, spec, priorities):
@@ -403,7 +456,7 @@ def phase1_collect_evidence(candidate, context, pricing):
         gap("sales" if axis == "referral_partners" else "engineering", "documented_product_or_partner_scope")
     tender = bool(candidate.get("verified_public_rfq"))
     if tender:
-        if (re.search(r"אין לפנות|אין לקבל מסמכים|הגשת הצעות בלבד|ללא אפשרות בירור", scope)
+        if (re.search(r"אין לפנות|אין לקבל מסמכים|הגשת הצעות בלבד|ללא אפשרות בירור|אינה עומדת בתנאי הסף|אינה רשומה|המועד האחרון חלף", scope)
                 or not re.search(r"מוזמנים לפנות|לבירורים|לקבלת מסמכים|לקבלת מסמכי|בקשת מסמכים", scope)):
             gap("sales", "tender_inquiry_restricted")
         else:
@@ -424,7 +477,7 @@ def phase1_collect_evidence(candidate, context, pricing):
             or not re.fullmatch(r"'תור עבודה'!A[1-9]\d*:H[1-9]\d*", evidence.get("range", ""))
             or not evidence.get("source_reference")
             or evidence.get("note_sha256") != hashlib.sha256(note.encode()).hexdigest()
-            or re.search(r"לא אומת|לא זמין|לא כשיר|חסר|ממתין|לא כולל התקנה|התקנה אינה כלולה|ללא התקנה|ייצור בלבד", note)):
+            or re.search(r"לא אומת|לא זמין|לא כשיר|חסר|ממתין|לא כולל התקנה|התקנה אינה כלולה|ללא התקנה|ייצור בלבד|(?:כל )?הקיבולת תפוסה|אין קיבולת פנויה|אין צוות התקנה|אין אפשרות לקבל מקדמה|תשלום רק \d+ יום לאחר מסירה", note)):
             continue
         relevant = (re.search(r"בתים פרטיים|בית פרטי", note) if axis == "private_homes"
                     else re.search(r"בנייני מגורים|דירות", note) if axis == "residential_buildings"
@@ -445,7 +498,7 @@ def phase1_collect_evidence(candidate, context, pricing):
         records.append({"ref": evidence["range"], "note_sha256": evidence["note_sha256"],
                         "source_reference": _public_text(evidence["source_reference"], 180),
                         "scope_and_terms": _public_text(note, 600)})
-    if context.get("capacity_state") != "confirmed" or context.get("marketing_paused") or not records:
+    if context.get("capacity_state") != "confirmed" or not records:
         gap("procurement", "verified_relevant_supplier_capacity")
         gap("operations", "installation_scope_and_capacity")
     # References can establish a reason to investigate, not net profitability.
@@ -463,7 +516,7 @@ def phase1_collect_evidence(candidate, context, pricing):
     supply = [r for r in portfolio if r.get("price_type") in {"הצעת ספק כוללת", "הצעת קבלן כוללת", "אור זיו — ייצור בלבד לפי הבעלים"}]
     baseline = bool(customer and supply and scope_ok)
     if axis == "referral_partners":
-        if re.search(r"(?:חובה|נדרש|יש לשלם).{0,30}(?:דמי הצטרפות|תשלום מראש|עמלה מראש)", scope):
+        if re.search(r"(?:חובה|נדרש|יש לשלם).{0,30}(?:דמי הצטרפות|תשלום מראש|עמלה מראש)|יש לשלם מראש", scope) and not re.search(r"אין (?:חובה|צורך|דרישה) לשלם", scope):
             gap("sales", "referral_upfront_commitment")
         else:
             deferred.append("referral_terms_before_any_agreement")
@@ -587,7 +640,8 @@ def phase1_reuse_and_prioritize(research, context, event_id):
                         or (task.input_data.get("phase1_material_digests") or {}).get(ident)!=key[1]
                         or qa.get("phase1_packet_sha256")!=digest or qa.get("status")!="provider_checked"
                         or qa.get("provider")!="openai" or not qa.get("provider_response_id")
-                        or qa.get("passed") is not (outcome=="approved")):
+                        or (qa.get("phase1_candidate_verdicts") or {}).get(ident,{}).get("material_sha256")!=key[1]
+                        or (qa.get("phase1_candidate_verdicts") or {}).get(ident,{}).get("passed") is not (outcome=="approved")):
                     continue
                 receipts[key]={"phase1_qa_task_id":tid,"phase1_qa_source_event_id":original,
                                "phase1_qa_packet_sha256":digest,"phase1_qa_outcome":outcome,"phase1_qa_reused":True}
@@ -674,18 +728,30 @@ def apply_phase1_qa(research, context, ai, event_id):
                     row["opportunity_id"]:row["phase1_qa_material_sha256"] for row in packet["packet"]["candidates"]}
                 or task.output_data!=qa):
             return []
-    identities={r["opportunity_id"] for r in packet["packet"]["candidates"]}
+    identities={r["opportunity_id"]:r["phase1_qa_material_sha256"] for r in packet["packet"]["candidates"]}
+    verdicts=qa.get("phase1_candidate_verdicts") or {}
+    if set(verdicts)!=set(identities) or any(
+        not isinstance(verdicts[i],dict) or verdicts[i].get("material_sha256")!=d
+        or type(verdicts[i].get("passed")) is not bool
+        or not verdicts[i].get("reason") for i,d in identities.items()):
+        return []
     ready=[]
     for candidate in research["candidates"]:
         if candidate.get("opportunity_id") not in identities:
             if candidate.get("phase1_decision") == "QUALIFIED":
                 candidate["phase1_missing_gates"] = ["qa_batch_capacity_pending"]
             continue
-        candidate.update(phase1_qa_material_sha256=phase1_material_digest(candidate,(context.get("governing_spec") or {}).get("revision")),
+        verdict=verdicts[candidate["opportunity_id"]]
+        passed=verdict["passed"]
+        # General advice failure blocks local promotion but is not a material veto of a good candidate.
+        if passed and not qa["passed"]:
+            candidate.update(phase1_missing_gates=["professional_qa_general_review_pending"])
+            continue
+        candidate.update(phase1_qa_reason=verdict["reason"],phase1_qa_material_sha256=phase1_material_digest(candidate,(context.get("governing_spec") or {}).get("revision")),
                          phase1_qa_source_event_id=event_id, phase1_qa_packet_sha256=packet["sha256"],
-                         phase1_qa_outcome="approved" if qa["passed"] else "rejected", phase1_qa_task_id=qa["task_id"],
+                         phase1_qa_outcome="approved" if passed else "rejected", phase1_qa_task_id=qa["task_id"],
                          phase1_qa_reused=False)
-        if qa["passed"]:
+        if passed:
             candidate.update(phase1_decision="READY_FOR_APPROVAL",ready_for_approval=True,
                              approval_required=True,phase1_missing_gates=[],outreach_authorized=False)
             ready.append(candidate["opportunity_id"])

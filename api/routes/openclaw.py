@@ -37,6 +37,7 @@ def _err(message: str, status: int = 400):
 @bp.route("/openclaw/intent", methods=["POST"])
 @require_auth
 def submit_intent():
+    return _err("Retired provider integration; use the existing owner console", 410)
     """
     OpenClaw submits an intent. AshbelOS creates a preview and returns the plan.
     Execution requires a separate explicit approval call.

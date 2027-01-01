@@ -364,6 +364,7 @@ def research_public_opportunities(areas, today, *, client_factory=None, timeout=
 def _public_page_reader(domains, deadline):
     """Bounded allowlisted direct HTTPS reader shared by discovery and verification."""
     import ipaddress
+    import re
     import socket
     import time
     import unicodedata
@@ -448,21 +449,25 @@ def _public_page_reader(domains, deadline):
             return None
         parser = VisibleText()
         parser.feed(body)
-        links = []
+        links, related_sources = [], []
         for href, label in parser.links:
             try:
                 link = public_opportunity_url(urljoin(url, href))
-                if urlsplit(link).hostname == host and link != url and label.strip():
-                    links.append((link, norm(label)))
+                if link != url and label.strip():
+                    linked_host=urlsplit(link).hostname
+                    if linked_host == host or any(linked_host==d or linked_host.endswith("."+d) for d in domains):
+                        links.append((link,norm(label)))
+                    elif re.search(r"מכרז|רכש|ספק|פרויקט|בניי|אדריכל|פיקוח|שותפ|tender|vendor|project|architect|construction",label,re.I):
+                        # Domain only; no unauthorized access, query, or contact data.
+                        related_sources.append(linked_host)
             except (ValueError, TypeError):
                 continue
         pages[url] = {"text": norm(" ".join(parser.parts)),
                       "headings": [norm(h) for h in parser.headings],
-                      "links": links}
+                      "links": links, "related_source_domains": sorted(set(related_sources))}
         # Only the expressly loaded public map feed of this known source.
         # No script execution or generalized hidden endpoint probing.
         if url == "https://www.bonim-beisrael.com/":
-            import re
             feeds = set(re.findall(r"var\s+CSV_URL\s*=\s*['\"]([^'\"]+)['\"]", body))
             if len(feeds) == 1:
                 try:
@@ -545,6 +550,9 @@ def _verify_public_sources(signals, consulted, domains, deadline, *, reader=None
                 evidence = norm(signal.get("contact_evidence"))
                 if contact_page and evidence and evidence in contact_page and name in contact_page:
                     checks[digest].update(contact_route_verified=True, contact_page_url=contact_url)
+                    role=re.search(r"(?:מנהל(?:ת)?(?: מחלקת)? רכש|אחראי(?:ת)? רכש|רכז(?:ת)? מכרזים|procurement manager|purchasing manager|tender coordinator)",evidence,re.I)
+                    if role:
+                        checks[digest]["public_decision_role"]=role.group(0)
                     # Public invitation must explicitly allow the kind of inquiry;
                     # a public contact page alone is never permission.
                     invitation = re.search(
@@ -642,7 +650,8 @@ def screen_live_opportunities(context, areas, *, timeout=45, axis="all", source_
             continue
         direct_only = research.get("method") in {"direct_revalidation", "direct_discovery", "direct_structured_scan"}
         direct_new = research.get("method") == "direct_discovery"
-        structured_sources.extend(research.get("structured_sources", []))
+        if not (source_focus and research.get("reused")):
+            structured_sources.extend(research.get("structured_sources", []))
         if direct_only:
             failures[target] = research["discovery_blocked_reason"]
             failure_receipts[target] = {"reason": failures[target],
@@ -663,11 +672,13 @@ def screen_live_opportunities(context, areas, *, timeout=45, axis="all", source_
                             **({"direct_source_lineage": research["direct_source_lineage"],
                                 "direct_discovery_digests": research.get("direct_discovery_digests", []),
                                 "direct_attempts": research.get("direct_attempts", []),
+                                "related_sources_for_permission_review": research.get("related_sources_for_permission_review",[]),
                                 "structured_source_coverage": [{k: b[k] for k in ("source_url", "status", "counts", "area_coverage", "source_sha256", "material_changed", "observed_date")} for b in research.get("structured_sources", [])]}
                                if direct_only else {})}
         kinds = {"private_homes": {"private_home"}, "residential_buildings": {"residential_project", "aluminum_rfq"},
                  "referral_partners": {"referral_partner"}}
-        signals.extend(s for s in research["signals"] if s.get("kind") in kinds[target])
+        if not (source_focus and research.get("reused")):
+            signals.extend(s for s in research["signals"] if s.get("kind") in kinds[target])
         consulted.update(research["consulted_urls"])
         checks.update(research.get("source_checks") or {})
     # An all-failed screen is still evidence of which axes were blocked,
@@ -677,6 +688,18 @@ def screen_live_opportunities(context, areas, *, timeout=45, axis="all", source_
               if receipts else {**check, "status": "blocked",
                                 "reason": next(iter(failures.values()), "public_research_unavailable"),
                                 "axis_failures": failures})
+    if source_focus and not receipts and failures and all(
+            failure_receipts.get(t,{}).get("direct_revalidation_status")=="focused_no_new_material_evidence"
+            for t in targets):
+        result={**check,"status":"screened_read_only","reason":"focused_no_new_material_evidence"}
+        for t in targets:
+            result["revenue_axis_coverage"][t].update(status="focused_no_new_material_evidence",candidate_count=0)
+    elif source_focus and not receipts:
+        result["reason"] = ("focused_scan_partial" if any(
+            r.get("direct_revalidation_status")=="focused_scan_partial" for r in failure_receipts.values())
+            else "focused_source_unavailable")
+    if source_focus and receipts and all(r["receipt_reused"] for r in receipts.values()):
+        result["reason"]="focused_receipt_reused_no_new_scan"
     # A durable owner rejection suppresses recurrence across fresh source rows,
     # changed fingerprints and daily runs; a source change never reopens it.
     if result.get("status") == "screened_read_only":
@@ -697,6 +720,12 @@ def screen_live_opportunities(context, areas, *, timeout=45, axis="all", source_
         for target, coverage in result.get("revenue_axis_coverage", {}).items():
             coverage["candidate_count"] = sum(c["revenue_axis"] == target for c in retained)
     for target, reason in failures.items():
+        if failure_receipts.get(target,{}).get("direct_revalidation_status")=="focused_no_new_material_evidence":
+            continue
+        if source_focus and (receipts.get(target) or {}).get("receipt_reused"):
+            result["revenue_axis_coverage"][target].update(status="focused_receipt_reused_no_new_scan",
+                                                          candidate_count=0,new_discovery_completed=False)
+            continue
         method = (receipts.get(target) or {}).get("method")
         result["revenue_axis_coverage"][target].update(
             status=("structured_source_scanned" if method == "direct_structured_scan" else

@@ -344,7 +344,8 @@ def owner_overview():
         result = overview(load_business_context(), load_governing_spec())
         # Reuse the persisted event; no model, source research, write or new scheduler.
         from services.business_events.openai_pilot import budget_snapshot
-        return _response({**result, "daily_management_result": read_daily_management_result(),
+        from services.integrations.calendar import read_owner_day
+        return _response({**result, "calendar": read_owner_day(result["date"]), "daily_management_result": read_daily_management_result(),
                           "pilot_budget": budget_snapshot()})
     except Exception:
         return _failure("לא ניתן לאמת את נתוני ההנהלה או את סעיף 10ג. נסה לרענן.", 503)

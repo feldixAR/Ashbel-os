@@ -27,6 +27,19 @@ def _city(value):
     return aliases.get(key, key)
 
 
+def service_area_keys(areas):
+    """Shared owner-configured region membership and spelling normalization."""
+    area_keys = {_city(a): a for a in areas}
+    # Source-region group only when the owner configured that explicit region.
+    regions = {"שומרון": "אריאל|בית אריה|כפר תפוח|תפוח|יקיר|לשם|עלי זהב|עץ אפרים|צופים|רבבה|שערי תקווה|פדואל|נופים|רחלים|קרני שומרון|אלפי מנשה|קדומים|אבני חפץ|אלון מורה|הר ברכה|חיננית|טל מנשה|מבוא דותן",
+               "השרון": "כפר סבא|רעננה|הרצליה|נתניה|כוכב יאיר|צור יגאל",
+               "גוש דן": "תל אביב|בני ברק|גבעתיים|רמת גן|פתח תקווה|אור יהודה|בת ים|ראשון לציון"}
+    for region, cities in regions.items():
+        if _city(region) in area_keys:
+            area_keys.update({_city(c): c for c in cities.split("|")})
+    return area_keys
+
+
 def scan(raw, feed_url, areas, today, previous=None):
     """Scan every row of the directly advertised bounded CSV; return only
     sanitized material facts and stable marketplace IDs. Source age and CRM
@@ -37,14 +50,7 @@ def scan(raw, feed_url, areas, today, previous=None):
     counts = Counter()
     rows = {}
     duplicate_ids = set()
-    area_keys = {_city(a): a for a in areas}
-    # Source-region group only when the owner configured that explicit region.
-    regions = {"שומרון": "אריאל|בית אריה|כפר תפוח|תפוח|יקיר|לשם|עלי זהב|עץ אפרים|צופים|רבבה|שערי תקווה|פדואל|נופים|רחלים|קרני שומרון|אלפי מנשה|קדומים|אבני חפץ|אלון מורה|הר ברכה|חיננית|טל מנשה|מבוא דותן",
-               "השרון": "כפר סבא|רעננה|הרצליה|נתניה|כוכב יאיר|צור יגאל",
-               "גוש דן": "תל אביב|בני ברק|גבעתיים|רמת גן|פתח תקווה|אור יהודה|בת ים|ראשון לציון"}
-    for region, cities in regions.items():
-        if _city(region) in area_keys:
-            area_keys.update({_city(c): c for c in cities.split("|")})
+    area_keys = service_area_keys(areas)
     for row in reader:
         counts["rows_read"] += 1
         ident = (row.get("id") or "").strip()

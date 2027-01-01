@@ -233,7 +233,8 @@ def _restore_direct(data, reason, trace, searched_at, *, reused):
             "partial_tool_receipt": False, "direct_revalidation_status": data["status"],
             "direct_source_lineage": data.get("source_lineage", {}),
             "direct_discovery_digests": data.get("new_source_digests", []),
-            "direct_attempts": data.get("attempts", [])}
+            "direct_attempts": data.get("attempts", []),
+            "related_sources_for_permission_review":data.get("related_sources_for_permission_review",[])}
 
 
 def _signal_digest(signal):
@@ -287,10 +288,27 @@ def _extract_direct_signal(page, url, areas, today, axis):
     private = re.search(r"[\w.+-]+@[\w.-]+\.[A-Za-z]{2,}|(?:\+?972|0)[-\s]?\d(?:[-\s]?\d){7,9}", excerpt)
     if private:
         excerpt = excerpt[:private.start()].rstrip()
-    cities = [city for city in areas if re.search(r"(?<![א-תA-Za-z])(?:[בלמו])?" + re.escape(city) + r"(?![א-תA-Za-z])", excerpt, re.I)]
-    if len(cities) != 1:
+    from skills.bonim_public_map import service_area_keys, _city
+    # Preserve the actually displayed place in evidence, while matching
+    # configured aliases/regions using the same membership as the CSV feed.
+    allowed = service_area_keys(areas)
+    names = set(allowed.values()) | set(areas)
+    names |= {"תל אביב", "מודיעין", "צור יגאל", "כוכב יאיר", "פתח תקוה", "שערי תקוה", "שהם", "הרצליה פיתוח", "מכבים רעות"}
+    found = {}
+    for label in sorted(names, key=len, reverse=True):
+        key = _city(label)
+        if key not in allowed:
+            continue
+        match = re.search(r"(?<![א-תA-Za-z])(?:[בלמו])?(" + re.escape(label) + r")(?![א-תA-Za-z])", excerpt, re.I)
+        if match:
+            found.setdefault(key, match.group(1))
+    # A region label plus its documented member is not two distinct cities.
+    region_keys = {_city(a) for a in areas if a in ("שומרון", "השרון", "גוש דן")}
+    if len(found)>1 and any(k not in region_keys for k in found):
+        found = {k:v for k,v in found.items() if k not in region_keys}
+    if len(found) != 1:
         return None
-    city = cities[0]
+    city = next(iter(found.values()))
     def first(pattern):
         match = re.search(pattern, excerpt, re.I)
         return match.group(0) if match else ""
@@ -390,18 +408,21 @@ def revalidate_previous_sources(areas, today, axis, *, deadline, verify=None, di
             return url if host and any(host == d or host.endswith("." + d) for d in domains) else None
         except (ValueError, TypeError):
             return None
-    candidates, history, hints, known, scopes = {}, {}, {}, set(), {}
+    from skills.bonim_public_map import _city, service_area_keys
+    allowed_cities = service_area_keys(areas)
+    candidates, history, hints, known, scopes = {}, {}, {}, {}, {}
     previous_structured = None
     for days in range(0, 8):
         for candidate_axis in (axis, "all"):
             for revision in (PROMPT_REVISION, "three-revenue-channels-v3"):
-                if days == 0 and candidate_axis == axis and revision == PROMPT_REVISION:
+                if days == 0 and candidate_axis == axis and revision == PROMPT_REVISION and not source_focus:
                     continue
                 ident, scope = _identity(areas, today - dt.timedelta(days=days), candidate_axis, revision)
                 scopes[ident] = scope
                 if source_focus and candidate_axis == axis:
                     ident, scope = _identity(areas, today - dt.timedelta(days=days), axis, revision, source_focus=source_focus)
-                    scopes[ident] = scope
+                    if days or revision != PROMPT_REVISION:
+                        scopes[ident] = scope
     with get_session() as session:
         rows = session.execute(select(TaskModel).where(
             TaskModel.id.in_(tuple(scopes)), TaskModel.type == TYPE,
@@ -440,7 +461,7 @@ def revalidate_previous_sources(areas, today, axis, *, deadline, verify=None, di
             for raw in prior["signals"]:
                 if (not isinstance(raw, dict) or set(raw) != set(PUBLIC_RESEARCH_FIELDS)
                         or any(not isinstance(value, str) for value in raw.values())
-                        or raw["kind"] not in kinds[axis] or raw["city"] not in areas or not _public_signal(raw)):
+                        or raw["kind"] not in kinds[axis] or _city(raw["city"]) not in allowed_cities or not _public_signal(raw)):
                     continue
                 url = permitted(raw["source_url"])
                 if not url or url not in prior["consulted_urls"]:
@@ -452,7 +473,7 @@ def revalidate_previous_sources(areas, today, axis, *, deadline, verify=None, di
                             or raw["deadline"] and dt.date.fromisoformat(raw["deadline"]) <= today):
                         continue
                     identity = _source_identity(raw)
-                    known.add(identity)
+                    known.setdefault(identity,material_evidence_signature(raw))
                     sig_id = _signal_digest({"identity": identity, "material": material_evidence_signature(raw)})
                     if prior.get("method") in {"direct_revalidation", "direct_discovery", "direct_structured_scan"}:
                         origin = prior["direct_source_lineage"].get(_signal_digest(raw))
@@ -503,7 +524,10 @@ def revalidate_previous_sources(areas, today, axis, *, deadline, verify=None, di
             if raw is None:
                 structured_failure = "public_map_feed_unavailable"
             else:
-                structured.append(scan(raw, feed, areas, today, previous_structured))
+                batch=scan(raw, feed, areas, today, previous_structured)
+                if source_focus:
+                    batch["candidates"]=[r for r in batch["candidates"] if r.get("material_changed")]
+                structured.append(batch)
                 consulted.update((ROOT, feed))
         except (ValueError, TypeError, OSError):
             structured_failure = "public_map_feed_invalid"
@@ -519,6 +543,8 @@ def revalidate_previous_sources(areas, today, axis, *, deadline, verify=None, di
         except (ValueError, TypeError):
             current = False
         if check.get("status") != "verified_current_page" or check.get("source_url") != signal["source_url"] or not current:
+            return False
+        if source_focus and not new:
             return False
         if any(_source_identity(s) == _source_identity(signal) for s in validated):
             return False
@@ -544,6 +570,7 @@ def revalidate_previous_sources(areas, today, axis, *, deadline, verify=None, di
         checkpoint(key, "verified" if ok else "unverified")
 
     direct_read = False
+    related_sources = set()
     if direct_slot and deadline - time.monotonic() > 1:
         # Only roots from the exact approved allowlist and same-host URLs
         # observed on those pages previously; no broad scraping or new host.
@@ -551,7 +578,9 @@ def revalidate_previous_sources(areas, today, axis, *, deadline, verify=None, di
                    if not any(urlsplit(url).hostname == host or urlsplit(url).hostname.endswith("." + host) for host in social)]
         def url_key(url):
             return _signal_digest({"direct_url": url})
-        options = sorted(options, key=lambda url: (rank(url_key(url)), url not in hints))
+        from collections import Counter
+        verified_yield = Counter(urlsplit(key[2]).hostname for key in known)
+        options = sorted(options, key=lambda url: (rank(url_key(url)), -verified_yield[urlsplit(url).hostname], url not in hints))
         visited = set()
         for url in options:
             if deadline - time.monotonic() <= 1:
@@ -568,8 +597,9 @@ def revalidate_previous_sources(areas, today, axis, *, deadline, verify=None, di
                 checkpoint(key, "unavailable")
                 continue
             direct_read = True
+            related_sources.update(d for d in page.get("related_source_domains",[]) if isinstance(d,str) and re.fullmatch(r"[a-z0-9.-]+",d))
             for link, label in page.get("links", []):
-                if (permitted(link) and urlsplit(link).hostname == urlsplit(url).hostname
+                if (permitted(link) and (not source_focus or urlsplit(link).hostname == urlsplit(url).hostname)
                         and re.search(r"מכרז|רכש|ספק|פרויקט|בניי|אדריכל|פיקוח|שותפ|tender|vendor|project|architect|construction" +
                                       (r"|אודות|שירותים|about|services" if axis == "referral_partners" else ""), label, re.I)):
                     hint = {"url": link, "parent": url}
@@ -582,7 +612,7 @@ def revalidate_previous_sources(areas, today, axis, *, deadline, verify=None, di
             if signal:
                 origin = {"source_receipt_id": ident, "source_day": today.isoformat(),
                           "origin_direct_url": url, "origin_page_sha256": hashlib.sha256(page["text"].encode()).hexdigest()}
-                ok = validate(signal, {url}, origin, new=_source_identity(signal) not in known, actual_reader=shared_reader)
+                ok = validate(signal, {url}, origin, new=material_evidence_signature(signal) != known.get(_source_identity(signal)), actual_reader=shared_reader)
             checkpoint(key, "verified" if ok else "no_qualified_direct_evidence")
         remaining_urls = [url for url in options if url not in visited and eligible(url_key(url))]
     else:
@@ -592,9 +622,14 @@ def revalidate_previous_sources(areas, today, axis, *, deadline, verify=None, di
               else "previous_sources_not_currently_verified" if candidates
               else "direct_sources_no_qualified_evidence" if direct_read
               else "direct_sources_unavailable" if direct_slot else "no_previous_source_evidence")
+    if source_focus and not validated and not structured and direct_read:
+        status = ("focused_scan_partial" if remaining_urls or any(a["status"]=="unavailable" for a in attempts)
+                  else "focused_no_new_material_evidence")
     result = {"status": status}
     if remaining_urls:
         result["direct_scan_partial"] = True
+    if related_sources:
+        result["related_sources_for_permission_review"] = sorted(related_sources)
     if attempts or links:
         result.update(attempts=attempts, links=links)
     if structured_failure:
@@ -689,11 +724,17 @@ def recently_reviewed(areas, today, *, axis="all"):
 def research_axis_for_question(question):
     """Select a single explicit revenue channel; ambiguous/multi stays all."""
     q = question if isinstance(question, str) else ""
+    patterns = {
+        "private_homes": r"בתים פרטיי?ם|בתיים פרטיים|בית פרטי|וילות|וילה|בניי?ה פרטית|בתים צמודי קרקע",
+        "residential_buildings": r"בניינים|בנינים|בנייני|בניני|בניין|בנין|בניי?ה רוויה|קבלן אלומיניום לבניין",
+        "referral_partners": r"שותפי[יי]? הפני[הו]|שותף הפניה|מפקח(?:ים|י) |מפקחים|אדריכל(?:ים|ות)|מעצבים|חברות ניהול פרויקטים",
+    }
     matches = []
-    if re.search(r"בתי[ם]? פרטיי[ם]?|בית פרטי|וילות|וילה|בנייה פרטית", q):
-        matches.append("private_homes")
-    if re.search(r"בנייני? מגורים|בניין מגורים|קבלן אלומיניום לבניין|בנייה רוויה", q):
-        matches.append("residential_buildings")
-    if re.search(r"שותפי? הפני[הו]|שותף הפניה|מפקחים|אדריכלים|מעצבים|חברות ניהול פרויקטים", q):
-        matches.append("referral_partners")
+    for axis, pattern in patterns.items():
+        for match in re.finditer(pattern, q):
+            preceding = q[max(0,match.start()-12):match.start()]
+            if re.search(r"(?:לא|בלי|ללא)\s*$", preceding):
+                continue
+            matches.append(axis)
+            break
     return matches[0] if len(matches) == 1 else "all"
