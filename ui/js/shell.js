@@ -305,6 +305,24 @@ const Shell = (() => {
               add(evidence,'p',finding.role+' · '+(finding.assessment || 'לא אומת'));
               if (finding.open_questions?.length) add(evidence,'small',finding.open_questions.join(' · '));
             }
+            const deliberation=candidate.subscription_review;
+            if(deliberation) {
+              const panel=add(evidence,'details');panel.open=true;
+              add(panel,'summary','סיעור מוחות במנוי ChatGPT/Work');
+              if(deliberation.status==='awaiting_subscription_review') add(panel,'p','ממתין להפעלת הסוכנים — טרם התקבלה ביקורת.');
+              else if(deliberation.status==='subscription_agent_attested') {
+                add(panel,'small','אסמכתה שהוגשה ממסלול המנוי; אימות ביצוע עצמאי בפלטפורמה לא הוכח בשרת.');
+                add(panel,'small','משימת סיעור: '+deliberation.task_id);
+                const phaseNames={initial:'חוות דעת',peer:'תגובה לעמיתים',ceo:'הכרעת מנכ״ל',qa:'בקרת איכות'};
+                for(const a of deliberation.artifacts || []) {
+                  add(panel,'h4',(phaseNames[a.phase] || a.phase)+' · '+a.role);
+                  add(panel,'p',a.text);
+                  if(a.peer_finding) add(panel,'small',a.peer_finding.reason);
+                  if(a.determination) add(panel,'small',(a.determination.passed?'עבר: ':'לא עבר: ')+a.determination.reason);
+                  add(panel,'small','אסמכתה: '+a.task_ref);
+                }
+              } else add(panel,'p','אסמכתת סקירה לא אומתה — מעוכב.');
+            }
             for (const [role,gaps] of Object.entries(commercial.open_questions || {})) {
               if (gaps.length) add(evidence,'p',role+': '+gaps.join(' · '));
             }
@@ -656,6 +674,21 @@ const Shell = (() => {
         dayAgenda(data);
         dailyManagement(data);
         if (data.project_prospecting_result) dailyManagement(data,true);
+        if (data.general_subscription_reviews?.length) {
+          const panel=add(body,'details');panel.open=true;
+          add(panel,'summary','דיון מנכ״ל ומומחי מנוי');
+          for(const item of data.general_subscription_reviews) {
+            add(panel,'p',item.question || item.scope);
+            add(panel,'small','מומחים: '+(item.roles?.initial || []).join(', '));
+            if(item.status==='awaiting_subscription_review')
+              add(panel,'small','ממתין לתוצרי מומחים, תגובות עמיתים, מנכ״ל ובקרת QA — טרם בוצע דיון.');
+            else {
+              add(panel,'small','עדות מאומתת של מתאם המנוי; לא אימות ספק עצמאי, ללא ביצוע חיצוני.');
+              if(item.review?.passed) add(panel,'p',item.review.ceo_advice);
+              else add(panel,'p','הביקורת לא אישרה את ההמלצה: '+(item.review?.qa_reason || 'לא אומת'));
+            }
+          }
+        }
         if (data.rejected_opportunities?.length) { const history=add(body,'details'); add(history,'summary','מועמדויות שנדחו — פתיחה מחדש'); candidateCards(history,data.rejected_opportunities,null); }
         add(body,'small','מדדי יעד, כספים וגבייה בלשונית כספים.');
       }

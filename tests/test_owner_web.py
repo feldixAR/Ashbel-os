@@ -287,7 +287,7 @@ def test_owner_openai_plan_with_live_sized_policy_and_provider_receipt(monkeypat
     monkeypatch.setenv("OPENAI_API_KEY", "fixture-only-key")
     monkeypatch.setenv("ASHBEL_OPENAI_SPECIALIST_MODEL", "fixture-openai-model")
     invoke = openai_responses.invoke_owner
-    with pytest.raises(ProviderAccessBlocked, match="openai_plan_access_pending"):
+    with pytest.raises(ProviderAccessBlocked, match="subscription_only_no_inference_api"):
         invoke("policy", "input", max_tokens=1200, timeout=1,
                output_schema=owner_chat._OWNER_PLAN_SCHEMA)
 

@@ -172,7 +172,11 @@ def build_dashboard() -> DashboardData:
                 __import__("os").environ.get("WHATSAPP_ACCESS_TOKEN")
             ),
             "ai_configured": bool(
-                __import__("os").environ.get("ANTHROPIC_API_KEY")
+                __import__("os").environ.get("ASHBEL_OPENAI_PILOT_ENABLED", "").lower() == "true"
+                and __import__("os").environ.get("ASHBEL_SPECIALIST_PROVIDER", "").lower() == "openai"
+                and __import__("os").environ.get("OPENAI_API_KEY")
+                and __import__("os").environ.get("ASHBEL_OPENAI_SPECIALIST_MODEL")
+                and __import__("os").environ.get("ASHBEL_OPENAI_QA_MODEL")
             ),
         }
 

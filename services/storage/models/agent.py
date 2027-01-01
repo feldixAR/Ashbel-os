@@ -18,7 +18,7 @@ class AgentModel(Base, TimestampMixin):
     role              = Column(String(120),  nullable=False)
     department        = Column(String(80),   nullable=False, index=True)
     active_version    = Column(Integer,      nullable=False, default=1)
-    model_preference  = Column(String(60),   nullable=False, default="claude_haiku")
+    model_preference  = Column(String(60),   nullable=False, default="review_required")
     risk_tolerance    = Column(Integer,      nullable=False, default=2)
     capabilities      = Column(JSON,         nullable=False, default=list)
     active            = Column(Boolean,      nullable=False, default=True, index=True)

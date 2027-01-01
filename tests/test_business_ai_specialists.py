@@ -101,7 +101,7 @@ def test_model_task_trace_is_persisted_only_after_valid_response(monkeypatch):
     create_all_tables()
     payload = ai._payload(event(), context())
     def model(name, system, prompt, **kwargs):
-        assert name == "claude_haiku"
+        assert name == "specialist_review"
         return json.dumps({
             "role": "sales", "assessment": "ממתינים לבחירת פרופילים",
             "next_action": "לברר פנימית האם יש החלטה",
@@ -112,7 +112,7 @@ def test_model_task_trace_is_persisted_only_after_valid_response(monkeypatch):
     assert output["status"] == "completed_advice_only"
     with get_session() as session:
         task = session.get(TaskModel, output["task_id"])
-        assert task.status == "done" and task.model_used == "claude_haiku"
+        assert task.status == "done" and task.model_used == "specialist_review"
         assert task.trace_id == "trace-special"
         assert task.output_data["external_execution"] is False
 
@@ -460,7 +460,7 @@ def test_prospecting_ceo_includes_all_axis_decisions_and_peer_questions(monkeypa
     phases = []
     def invoke(name, system, prompt, **kw):
         payload = json.loads(prompt)
-        if name == "claude_sonnet":
+        if name == "independent_qa":
             phases.append("qa")
             assert "do not infer a one-sentence limit" in system
             assert "never to the CEO draft" in system

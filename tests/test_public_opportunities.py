@@ -138,26 +138,23 @@ class PublicOpportunityTest(unittest.TestCase):
                                         consulted_urls={"https://example.test/other"})
         self.assertEqual(r["rejected"][0]["reason"], "source_not_consulted")
 
-    def test_pilot_screen_live_opportunities_never_promotes_candidates(self):
+    def test_direct_screen_never_promotes_unverified_candidates_or_uses_paid_search(self):
         from services.business_events.openai_responses import screen_live_opportunities
-        receipt = {"signals": [SIGNAL], "consulted_urls": {SIGNAL["source_url"]},
-                   "search_calls": 1, "provider_trace": {"provider_response_id": "fixture"}}
-        with patch("services.business_events.openai_responses.research_public_opportunities",
-                   return_value=receipt) as search:
-            blocked = screen_live_opportunities({**context(), "health": "blocked"}, AREA)
-            self.assertEqual(blocked["status"], "blocked")
+        from services.business_events import research_receipt as ledger
+        day=dt.datetime.now(dt.timezone.utc).astimezone(__import__("zoneinfo").ZoneInfo("Asia/Jerusalem")).date()
+        signal={**SIGNAL,"published_date":day.isoformat(),"observed_date":day.isoformat()}
+        def direct(areas,today,fetch,*,axis,prefer_direct,**kwargs):
+            self.assertTrue(prefer_direct)
+            return {"signals":[signal] if axis=="residential_buildings" else [],"consulted_urls":{SIGNAL["source_url"]},"search_calls":0,
+                "method":"direct_discovery","provider_trace":None,"discovery_blocked_reason":"public_research_direct_evidence_preferred",
+                "direct_revalidation_status":"verified_direct_sources","direct_source_lineage":{},"source_checks":{}}
+        with patch.object(ledger,"fair_axis_order",side_effect=lambda _a,_d,targets,**kw:targets),patch.object(ledger,"research_once",side_effect=direct),patch("services.business_events.openai_responses.research_public_opportunities") as search:
+            self.assertEqual(screen_live_opportunities({**context(),"health":"blocked"},AREA)["status"],"blocked")
+            result=screen_live_opportunities(context(),AREA,allow_paid_discovery=True)
             search.assert_not_called()
-        # Use an offline clock matching the fixture's publication date.
-        import datetime as dt
-        day = dt.datetime.now(dt.timezone.utc).astimezone(__import__("zoneinfo").ZoneInfo("Asia/Jerusalem")).date()
-        receipt["signals"] = [{**SIGNAL, "published_date": day.isoformat(), "observed_date": day.isoformat()}]
-        with patch("services.business_events.openai_responses.research_public_opportunities", return_value=receipt):
-            result = screen_live_opportunities(context(), AREA, allow_paid_discovery=True)
-        self.assertEqual(result["status"], "screened_read_only")
-        self.assertEqual(result["verified_new_leads"], 0)
-        self.assertFalse(result["crm_written"])
-        self.assertFalse(result["sent_outreach"])
-        self.assertEqual(result["research"]["provider_trace"]["provider_response_id"], "fixture")
+        self.assertEqual(result["status"],"screened_read_only")
+        self.assertEqual(result["verified_new_leads"],0)
+        self.assertFalse(result["crm_written"]);self.assertFalse(result["sent_outreach"])
 
     def test_provider_annotations_require_completed_search_and_allowed_source(self):
         factory = MagicMock()
@@ -331,23 +328,22 @@ def test_undated_partner_requires_independent_current_page():
 
 def test_axis_failure_never_masquerades_as_evidence_screened(monkeypatch):
     from services.business_events.openai_responses import screen_live_opportunities
-    monkeypatch.delenv("ASHBEL_OPENAI_PILOT_ENABLED", raising=False)
-    import datetime as dt
-    day = dt.datetime.now(dt.timezone.utc).astimezone(__import__("zoneinfo").ZoneInfo("Asia/Jerusalem")).date()
-    signal = {**SIGNAL, "published_date": day.isoformat(), "observed_date": day.isoformat()}
-    axes = []
-    def research(areas, today, *, axis, **kwargs):
-        axes.append(axis)
-        if axis == "referral_partners":
-            raise ProviderAccessBlocked("fixture_partner_blocked")
-        return {"signals": [signal] if axis == "residential_buildings" else [],
-                "consulted_urls": {SIGNAL["source_url"]}, "search_calls": 1,
-                "provider_trace": {"provider_response_id": "fixture"}}
-    monkeypatch.setattr("services.business_events.openai_responses.research_public_opportunities", research)
-    r = screen_live_opportunities(context(), AREA, allow_paid_discovery=True)
-    assert set(axes) == {"private_homes", "residential_buildings", "referral_partners"}
-    assert r["revenue_axis_coverage"]["referral_partners"]["status"] == "research_blocked"
-    assert r["revenue_axis_coverage"]["residential_buildings"]["candidate_count"] == 1
+    from services.business_events import research_receipt as ledger
+    day=dt.datetime.now(dt.timezone.utc).astimezone(__import__("zoneinfo").ZoneInfo("Asia/Jerusalem")).date()
+    signal={**SIGNAL,"published_date":day.isoformat(),"observed_date":day.isoformat()}
+    axes=[]
+    def collect(areas,today,fetch,*,axis,prefer_direct,**kwargs):
+        assert prefer_direct;axes.append(axis)
+        if axis=="referral_partners":raise ProviderAccessBlocked("fixture_partner_blocked")
+        return {"signals":[signal] if axis=="residential_buildings" else [],"consulted_urls":{SIGNAL["source_url"]},"search_calls":0,
+                "method":"direct_discovery","provider_trace":None,"discovery_blocked_reason":"public_research_direct_evidence_preferred","direct_source_lineage":{},"source_checks":{}}
+    monkeypatch.setattr(ledger,"fair_axis_order",lambda _a,_d,targets,**kw:targets)
+    monkeypatch.setattr(ledger,"research_once",collect)
+    with patch("services.business_events.openai_responses.research_public_opportunities") as paid:
+        r=screen_live_opportunities(context(),AREA,allow_paid_discovery=True);paid.assert_not_called()
+    assert set(axes)=={"private_homes","residential_buildings","referral_partners"}
+    assert r["revenue_axis_coverage"]["referral_partners"]["status"]=="research_blocked"
+    assert r["revenue_axis_coverage"]["residential_buildings"]["candidate_count"]==1
     assert not r["sent_outreach"]
 
 
@@ -454,30 +450,23 @@ class ResearchFailureReceiptTest(unittest.TestCase):
 
     def test_all_axes_blocked_keeps_axis_coverage_and_error_receipts(self):
         from services.business_events.openai_responses import screen_live_opportunities
-        axes = []
-        def blocked(areas, today, *, axis, **kwargs):
-            axes.append(axis)
-            raise ProviderResponseError({"provider_response_id": "fixture_" + axis,
-                "research_tool_receipt": {"search_calls": 0, "count_status": "missing"}},
-                "openai_research_tool_missing_or_excess")
-        with patch.dict("os.environ", {"ASHBEL_OPENAI_PILOT_ENABLED": "false"}), \
-             patch("services.business_events.openai_responses.research_public_opportunities", side_effect=blocked):
-            result = screen_live_opportunities(context(), AREA, allow_paid_discovery=True)
-            self.assertEqual(result["status"], "blocked")
-            self.assertEqual(len(axes), 3)
+        from services.business_events import research_receipt as ledger
+        axes=[]
+        def blocked(areas,today,fetch,*,axis,prefer_direct,**kwargs):
+            self.assertTrue(prefer_direct);axes.append(axis)
+            exc=ProviderAccessBlocked("direct_sources_unavailable");exc.direct_attempt_count=12;exc.remaining_url_count=0;raise exc
+        with patch.object(ledger,"fair_axis_order",side_effect=lambda _a,_d,targets,**kw:targets),patch.object(ledger,"research_once",side_effect=blocked),patch("services.business_events.openai_responses.research_public_opportunities") as paid:
+            result=screen_live_opportunities(context(),AREA,allow_paid_discovery=True)
+            self.assertEqual(result["status"],"blocked");self.assertEqual(len(axes),3)
             for axis in axes:
-                self.assertEqual(result["revenue_axis_coverage"][axis]["status"], "research_blocked")
-                self.assertEqual(result["research"]["axis_failure_receipts"][axis]["provider_trace"]
-                                 ["provider_response_id"], "fixture_" + axis)
-            self.assertEqual(result["candidates"], [])
-            self.assertEqual(result["verified_new_leads"], 0)
-            self.assertFalse(result["crm_written"])
-            self.assertFalse(result["sent_outreach"])
-            axes.clear()
-            single = screen_live_opportunities(context(), AREA, axis="referral_partners", allow_paid_discovery=True)
-            self.assertEqual(axes, ["referral_partners"])
-            self.assertEqual(single["revenue_axis_coverage"]["residential_buildings"]["status"],
-                             "not_searched_in_this_batch")
+                self.assertEqual(result["revenue_axis_coverage"][axis]["status"],"research_blocked")
+                self.assertEqual(result["research"]["axis_failure_receipts"][axis]["direct_attempt_count"],12)
+            self.assertEqual(result["candidates"],[]);self.assertEqual(result["verified_new_leads"],0)
+            self.assertFalse(result["crm_written"]);self.assertFalse(result["sent_outreach"])
+            axes.clear();single=screen_live_opportunities(context(),AREA,axis="referral_partners",allow_paid_discovery=True)
+            self.assertEqual(axes,["referral_partners"])
+            self.assertEqual(single["revenue_axis_coverage"]["residential_buildings"]["status"],"not_searched_in_this_batch")
+            paid.assert_not_called()
 
     def test_durable_failed_scope_replays_metadata_never_fetches_again(self):
         import sys

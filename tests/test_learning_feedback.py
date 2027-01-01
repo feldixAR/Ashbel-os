@@ -140,8 +140,8 @@ class TestModelRoutingFeedbackLoop(unittest.TestCase):
         promote_model("feedback_task_x", "claude_haiku", reason="test select_model")
         model = model_router._select_model("feedback_task_x", "balanced")
         self.assertIsInstance(model, ModelConfig)
-        self.assertEqual(model.key, "claude_haiku",
-                         "promote_model must change the model selected by _select_model")
+        self.assertEqual(model.key, "review_required",
+                         "historical override must not activate a retired provider")
 
     def test_no_override_falls_back_to_task_type_mapping(self):
         from routing.model_router import model_router

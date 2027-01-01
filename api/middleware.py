@@ -78,6 +78,34 @@ def require_mcp_auth(fn):
         server = _norm_key(os.getenv("OS_API_KEY", ""))
         raw_key = request.headers.get("X-API-Key")
         raw_auth = request.headers.get("Authorization")
+        from api.routes import mcp_oauth
+        if mcp_oauth.enabled() and raw_key is None:
+            match=re.fullmatch(r"Bearer ([^\s,]+)",raw_auth or "",re.IGNORECASE)
+            scopes=mcp_oauth.token_scopes(match.group(1)) if match else None
+            if scopes:
+                body=request.get_json(silent=True) or {}
+                method=body.get("method") if isinstance(body,dict) else None
+                if method=="tools/call":
+                    params=body.get("params") or {}
+                    name=params.get("name") if isinstance(params,dict) else None
+                    if name not in {"get_pending_subscription_review","submit_subscription_review"}:
+                        return mcp_oauth.challenge(mcp_oauth.READ,"insufficient_scope",403)
+                    if name=="submit_subscription_review" and mcp_oauth.SUBMIT not in scopes:
+                        return mcp_oauth.challenge(mcp_oauth.SUBMIT,"insufficient_scope",403)
+                g.ashbel_mcp_oauth_scopes=scopes
+                result=fn(*args,**kwargs)
+                if method=="tools/list":
+                    payload=result.get_json() if hasattr(result,"get_json") else None
+                    if isinstance(payload,dict) and isinstance(payload.get("result"),dict):
+                        allowed={"get_pending_subscription_review"}|({"submit_subscription_review"} if mcp_oauth.SUBMIT in scopes else set())
+                        payload["result"]["tools"]=[t for t in payload["result"].get("tools",[]) if t.get("name") in allowed]
+                        return jsonify(payload)
+                    return _error("oauth_tool_list_unverified",503)
+                return result
+            # Existing owner/server secret remains supported for authorized
+            # local clients; missing or invalid OAuth receives discovery.
+            if not match or not server or not hmac.compare_digest(match.group(1).encode(),server.encode()):
+                return mcp_oauth.challenge()
         def exact_match(value):
             # Comma-folded duplicate headers and whitespace/control characters
             # are invalid; never accept a prefix, alternate or empty key.

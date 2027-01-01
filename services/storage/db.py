@@ -222,12 +222,12 @@ def _run_column_migrations() -> None:
     "UPDATE leads SET status='hot'         WHERE status='\u05de\u05ea\u05e2\u05d9\u05d9\u05df'",
     "UPDATE leads SET status='closed_won'  WHERE status='\u05e1\u05d2\u05d5\u05e8_\u05d6\u05db\u05d4'",
     "UPDATE leads SET status='closed_lost' WHERE status='\u05e1\u05d2\u05d5\u05e8_\u05d4\u05e4\u05e1\u05d9\u05d3'",
-    # Claude bridge — sensitive action flow
+    # Preserve historical provider audit schema; no active dispatch
         "ALTER TABLE claude_tasks ADD COLUMN IF NOT EXISTS sensitive     BOOLEAN DEFAULT FALSE",
         "ALTER TABLE claude_tasks ADD COLUMN IF NOT EXISTS preview_plan  TEXT",
         # GPT connector — review layer
         "ALTER TABLE claude_tasks ADD COLUMN IF NOT EXISTS review_notes          TEXT",
-        # OpenClaw audit tagging
+        # Historical orchestration provenance
         "ALTER TABLE claude_tasks ADD COLUMN IF NOT EXISTS orchestration_source  VARCHAR(60)",
     ]
     try:

@@ -332,6 +332,32 @@ def send_message(identifier):
         return _failure("תוצאת הפעולה טרם אומתה. אין לשלוח שוב; יש לבדוק את הרשומה הקיימת.", 503)
 
 
+@bp.get("/owner/subscription-review")
+def owner_subscription_review_pending():
+    if not _auth():
+        return _failure("נדרשת התחברות מאומתת.",401)
+    from services.business_events.subscription_review import pending_packets
+    return _response(pending_packets())
+
+
+@bp.post("/owner/subscription-review")
+def owner_subscription_review_submit():
+    if not _auth(mutate=True):
+        return _failure("נדרשת התחברות מאומתת.",401)
+    data=request.get_json(silent=True)
+    if (not isinstance(data,dict) or set(data)!={"task_id","receipt","confirm_independent_subscription_review"}
+            or data.get("confirm_independent_subscription_review") is not True
+            or not isinstance(data.get("task_id"),str)):
+        return _failure("נדרש אישור מפורש לאחר בדיקת עבודת סוכני המנוי.",400)
+    from services.business_events.subscription_review import submit_review
+    try:
+        return _response(submit_review(data["task_id"],data["receipt"],attested_by="authenticated_owner",confirmed=True))
+    except ValueError as exc:
+        return _failure(str(exc),409)
+    except Exception:
+        return _failure("אסמכתת הביקורת לא אומתה.",503)
+
+
 @bp.get("/owner/overview")
 def owner_overview():
     """No writes, conversation mutation or model invocation on dashboard reads."""
@@ -342,13 +368,16 @@ def owner_overview():
         from services.integrations.governing_spec import load_governing_spec
         from services.business_events.owner_decisions import overview, rejected_opportunities, outstanding_public_tasks
         from scheduler.management_review import read_daily_management_result, read_project_prospecting_result
+        from services.business_events.general_subscription_review import owner_overview_reviews
         context=load_business_context()
-        result = overview(context, load_governing_spec(),outstanding=outstanding_public_tasks(context.get("as_of_date_il")))
+        policy=load_governing_spec()
+        result = overview(context, policy,outstanding=outstanding_public_tasks(context.get("as_of_date_il")))
         # Reuse the persisted event; no model, source research, write or new scheduler.
         from services.business_events.openai_pilot import budget_snapshot
         from services.integrations.calendar import read_owner_day
         return _response({**result, "rejected_opportunities":rejected_opportunities(), "calendar": read_owner_day(result["date"]), "daily_management_result": read_daily_management_result(),
-                          "project_prospecting_result": read_project_prospecting_result(), "pilot_budget": budget_snapshot()})
+                          "project_prospecting_result": read_project_prospecting_result(), "pilot_budget": budget_snapshot(),
+                          "general_subscription_reviews":owner_overview_reviews(context,policy)})
     except Exception:
         return _failure("לא ניתן לאמת את נתוני ההנהלה או את סעיף 10ג. נסה לרענן.", 503)
 

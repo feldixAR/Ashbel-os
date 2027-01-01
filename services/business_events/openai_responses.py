@@ -1,8 +1,7 @@
-"""Optional Responses API provider for existing specialist and QA roles.
+"""Deterministic source collection and historical offline response contracts.
 
-No new scheduler, write permission or fallback. Live inference requires the
-explicitly approved pilot gate, the existing encrypted key, and durable
-pre-call lifetime reservation. Tests inject a fake client, never bill.
+Governing spec 1.21 retires live Railway inference permanently in this release.
+Only explicit test-client injection can exercise former response contracts.
 """
 import os
 from contextlib import contextmanager
@@ -58,13 +57,9 @@ def _client(model, key, timeout, client_factory, *, research=False):
         with client_factory(api_key=key, max_retries=0, timeout=timeout) as client:
             yield client, None, {}
         return
-    from services.business_events import openai_pilot
-    openai_pilot.authorize(model)
-    from openai import OpenAI
-    ident = openai_pilot.reserve(model, research=research)
-    with OpenAI(api_key=key, base_url="https://api.openai.com/v1", max_retries=0,
-                timeout=timeout) as client:
-        yield client, ident, {"reasoning": {"effort": "none"}, "service_tier": "default"}
+    # Governing spec 1.21: never construct a live inference transport in Railway.
+    # Historical provider contracts remain testable only via explicit offline injection.
+    raise ProviderAccessBlocked("subscription_only_no_inference_api")
 
 
 def _settle(ident, response):
@@ -74,15 +69,13 @@ def _settle(ident, response):
 
 
 def invoke(role, system, prompt, *, max_tokens, timeout, client_factory=None, output_schema=None):
-    # Existing role aliases are retained for the legacy provider; OpenAI model
-    # identifiers must be configured explicitly, never guessed or silently changed.
-    is_qa = role == "claude_sonnet"
+    # Roles describe review responsibility, not a provider model. Configured
+    # OpenAI model identifiers must be explicit and receipt-bound.
+    is_qa = role == "independent_qa"
     is_owner = role == "owner_ceo"
     if client_factory is None:
         # Keep the original fail-closed behavior before any key/model lookup.
-        if (os.getenv("ASHBEL_OPENAI_PILOT_ENABLED", "").lower() != "true"
-                or os.getenv("ASHBEL_SPECIALIST_PROVIDER", "").lower() != "openai"):
-            raise ProviderAccessBlocked("openai_plan_access_pending")
+        raise ProviderAccessBlocked("subscription_only_no_inference_api")
     model = os.getenv("ASHBEL_OPENAI_QA_MODEL" if is_qa else
                       "ASHBEL_OPENAI_SPECIALIST_MODEL", "").strip()
     key = os.getenv("OPENAI_API_KEY", "").strip()
@@ -160,8 +153,7 @@ def research_public_opportunities(areas, today, *, client_factory=None, timeout=
     if axis not in AXES:
         raise ValueError("invalid_revenue_axis")
     if client_factory is None:
-        from services.business_events.openai_pilot import authorize
-        authorize(os.getenv("ASHBEL_OPENAI_SPECIALIST_MODEL", "").strip())
+        raise ProviderAccessBlocked("subscription_only_no_inference_api")
     if (os.getenv("ASHBEL_AI_SPECIALISTS_ENABLED", "").lower() != "true"
             or os.getenv("ASHBEL_SPECIALIST_PROVIDER", "").lower() != "openai"):
         raise ProviderAccessBlocked("openai_research_not_enabled")
@@ -646,7 +638,9 @@ def screen_live_opportunities(context, areas, *, timeout=45, axis="all", source_
     receipts, signals, consulted, failures, checks = {}, [], set(), {}, {}
     failure_receipts = {}
     structured_sources = []
-    pilot = os.getenv("ASHBEL_OPENAI_PILOT_ENABLED", "").lower() == "true"
+    # Do not allow an obsolete environment flag or parameter to select paid discovery.
+    pilot = False
+    allow_paid_discovery = False
     admission_denial, guard = None, None
     try:
         if pilot:

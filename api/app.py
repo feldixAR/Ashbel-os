@@ -61,17 +61,10 @@ def create_app() -> Flask:
     from api.routes.revenue_queue import bp as revenue_queue_bp
     app.register_blueprint(revenue_queue_bp, url_prefix='/api')
 
-    from api.routes.claude_dispatch import bp as claude_dispatch_bp
-    app.register_blueprint(claude_dispatch_bp, url_prefix='/api')
-
-    from api.routes.gpt_connector import bp as gpt_connector_bp
-    app.register_blueprint(gpt_connector_bp, url_prefix='/api')
-
     from api.routes.mcp import bp as mcp_bp
     app.register_blueprint(mcp_bp, url_prefix='/api')
-
-    from api.routes.openclaw import bp as openclaw_bp
-    app.register_blueprint(openclaw_bp, url_prefix='/api')
+    from api.routes.mcp_oauth import bp as mcp_oauth_bp
+    app.register_blueprint(mcp_oauth_bp)
 
     from api.routes.telegram import bp as telegram_bp
     app.register_blueprint(telegram_bp, url_prefix='/api')

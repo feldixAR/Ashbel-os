@@ -172,6 +172,31 @@ def project_candidate(row, *, event_id=None, council=None):
                 if record:
                     projected["council_findings"].append({"role":role,"round":phase,"assessment":record.get("assessment"),
                         "open_questions":record.get("open_questions"),"peer_questions":record.get("peer_questions")})
+    # Read the existing attestation, never infer model execution from its label.
+    if row.get("phase1_qa_mode")=="subscription_agent_attested" and projected.get("phase1_qa_task_id"):
+        try:
+            from services.storage.db import get_session
+            from services.storage.models.task import TaskModel
+            from services.business_events.subscription_review import verified_subscription_task
+            with get_session() as session:
+                proof=session.get(TaskModel,projected["phase1_qa_task_id"])
+                valid=verified_subscription_task(proof,ident,row.get("phase1_qa_material_sha256"),row.get("phase1_qa_packet_sha256"),row.get("phase1_qa_source_event_id"),row.get("phase1_qa_outcome")=="approved")
+                if not valid:
+                    raise ValueError("subscription_receipt_unverified")
+                out=proof.output_data
+                artifacts=[]
+                for a in out["receipt"]["artifacts"]:
+                    if ident not in a["candidate_ids"]: continue
+                    artifacts.append({"phase":a["phase"],"role":a["role"],"task_ref":a["task_ref"],"sha256":a["sha256"],"text":a["text"],
+                        "peer_finding":a["peer_findings"].get(ident),"determination":a["candidate_determinations"].get(ident)})
+                projected["subscription_review"]={"status":"subscription_agent_attested","task_id":proof.id,"receipt_sha256":out["receipt_sha256"],
+                    "platform_execution_independently_verified":False,"artifacts":artifacts}
+        except (ValueError,KeyError,TypeError):
+            projected["subscription_review"]={"status":"subscription_receipt_unverified","artifacts":[]}
+            projected.update(ready_for_approval=False,phase1_decision="HOLD")
+            projected.pop("approval_draft",None)
+    elif row.get("phase1_decision")=="QUALIFIED":
+        projected["subscription_review"]={"status":"awaiting_subscription_review","artifacts":[]}
     return projected
 
 
@@ -724,7 +749,7 @@ def phase1_material_digest(candidate, spec_revision):
     import hashlib
     import json
     keys = ("opportunity_id", "project_name", "city", "revenue_axis", "source_url", "scope_evidence",
-            "project_stage", "recorded_units", "deadline", "contact_route", "approval_draft", "owner_decision")
+            "project_stage", "recorded_units", "deadline", "contact_route", "approval_draft", "owner_decision", "verified_public_rfq")
     commercial = dict(candidate.get("commercial_evidence") or {})
     for key in ("snapshot_sha256", "pricing_snapshot_sha256", "reconciled_quotes"):
         commercial.pop(key, None)
@@ -791,16 +816,20 @@ def phase1_reuse_and_prioritize(research, context, event_id):
                     continue
                 task=session.get(TaskModel,tid)
                 qa=(task.output_data or {}) if task else {}
-                if (not task or task.type!="business_event_ai_qa" or task.status!="done"
-                        or task.input_data.get("event_id")!=original or task.input_data.get("phase1_packet_sha256")!=digest
-                        or (task.input_data.get("phase1_material_digests") or {}).get(ident)!=key[1]
-                        or qa.get("phase1_packet_sha256")!=digest or qa.get("status")!="provider_checked"
-                        or qa.get("provider")!="openai" or not qa.get("provider_response_id")
-                        or (qa.get("phase1_candidate_verdicts") or {}).get(ident,{}).get("material_sha256")!=key[1]
-                        or (qa.get("phase1_candidate_verdicts") or {}).get(ident,{}).get("passed") is not (outcome=="approved")):
+                from services.business_events.subscription_review import verified_subscription_task, MODE
+                subscription_ok=verified_subscription_task(task,ident,key[1],digest,original,outcome=="approved")
+                legacy_ok=(task and task.type=="business_event_ai_qa" and task.status=="done"
+                        and task.input_data.get("event_id")==original and task.input_data.get("phase1_packet_sha256")==digest
+                        and (task.input_data.get("phase1_material_digests") or {}).get(ident)==key[1]
+                        and qa.get("phase1_packet_sha256")==digest and qa.get("status")=="provider_checked"
+                        and qa.get("provider")=="openai" and qa.get("provider_response_id")
+                        and (qa.get("phase1_candidate_verdicts") or {}).get(ident,{}).get("material_sha256")==key[1]
+                        and (qa.get("phase1_candidate_verdicts") or {}).get(ident,{}).get("passed") is (outcome=="approved"))
+                if not (subscription_ok or legacy_ok):
                     continue
                 receipts[key]={"phase1_qa_task_id":tid,"phase1_qa_source_event_id":original,
-                               "phase1_qa_packet_sha256":digest,"phase1_qa_outcome":outcome,"phase1_qa_reused":True}
+                               "phase1_qa_packet_sha256":digest,"phase1_qa_outcome":outcome,"phase1_qa_reused":True,
+                               **({"phase1_qa_mode":MODE} if subscription_ok else {})}
     ready=[]
     for key, candidate in wanted.items():
         previous=receipts.get(key)
@@ -840,7 +869,7 @@ def phase1_approval_packet(research, context):
             continue
         eligible.append({**{k:row.get(k) for k in ("opportunity_id", "project_name", "city", "revenue_axis", "source_url",
             "source_sha256", "source_checked_at", "scope_evidence", "contact_route", "commercial_evidence", "approval_draft",
-            "phase1_pending_since")}, "commercial_evidence":compact_commercial(row["commercial_evidence"]), "phase1_qa_material_sha256":phase1_material_digest(row,(context.get("governing_spec") or {}).get("revision"))})
+            "phase1_pending_since", "verified_public_rfq")}, "commercial_evidence":compact_commercial(row["commercial_evidence"]), "phase1_qa_material_sha256":phase1_material_digest(row,(context.get("governing_spec") or {}).get("revision"))})
     if not eligible:
         return None
     # One existing QA budget. Rotate channel priority by the business date,

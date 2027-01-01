@@ -50,14 +50,18 @@ def verified_candidate(event, ident, context, policy, task, decision, *, today=N
     qa, inputs = (task or {}).get("output_data") or {}, (task or {}).get("input_data") or {}
     packet = row.get("phase1_qa_packet_sha256")
     verdict = (qa.get("phase1_candidate_verdicts") or {}).get(ident, {})
-    if (not packet or not task or task.get("id") != row.get("phase1_qa_task_id")
-            or task.get("type") != "business_event_ai_qa" or task.get("status") != "done"
-            or inputs.get("event_id") != row.get("phase1_qa_source_event_id")
-            or inputs.get("phase1_packet_sha256") != packet
-            or (inputs.get("phase1_material_digests") or {}).get(ident) != digest
-            or qa.get("phase1_packet_sha256") != packet or qa.get("status") != "provider_checked"
-            or qa.get("provider") != "openai" or not qa.get("provider_response_id")
-            or verdict.get("material_sha256") != digest or verdict.get("passed") is not True):
+    from services.business_events.subscription_review import verified_subscription_task, MODE
+    subscription_ok=verified_subscription_task(task,ident,digest,packet,row.get("phase1_qa_source_event_id"),True)
+    legacy_ok=(task and task.get("type")=="business_event_ai_qa" and task.get("status")=="done"
+            and inputs.get("event_id")==row.get("phase1_qa_source_event_id")
+            and inputs.get("phase1_packet_sha256")==packet
+            and (inputs.get("phase1_material_digests") or {}).get(ident)==digest
+            and qa.get("phase1_packet_sha256")==packet and qa.get("status")=="provider_checked"
+            and qa.get("provider")=="openai" and qa.get("provider_response_id")
+            and verdict.get("material_sha256")==digest and verdict.get("passed") is True)
+    if (not packet or not task or task.get("id")!=row.get("phase1_qa_task_id")
+            or not (subscription_ok or legacy_ok)
+            or (subscription_ok and row.get("phase1_qa_mode")!=MODE)):
         raise ValueError("phase1_qa_receipt_unverified")
     return {"event_id": event["id"], "opportunity_id": ident, "material_sha256": digest,
             "qa_task_id": task["id"], "source_url": row["source_url"], "city": row["city"],

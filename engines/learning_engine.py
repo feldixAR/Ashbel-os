@@ -203,7 +203,7 @@ def auto_improve_agents() -> ImprovementReport:
             if total<5: continue
             rate=success/total
             if rate<0.6:
-                old_model=MemoryStore.get_agent(agent_id,"model","claude_haiku")
+                old_model=MemoryStore.get_agent(agent_id,"model","review_required")
                 # Model changes require the approved OpenAI policy; advice only.
                 routing_updates[agent_id]="review_required"
                 improvements.append(AgentImprovement(agent_name=name,metric="success_rate",old_value=round(rate*100,1),new_value=0,action_taken=f"בקש בדיקת איכות למודל {old_model}; ללא שינוי ניתוב"))

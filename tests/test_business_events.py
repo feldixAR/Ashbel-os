@@ -450,7 +450,8 @@ def test_daily_management_review_uses_durable_event_and_no_owner_spoof(monkeypat
     assert stored["source"] == "scheduled_management"
     assert stored["source_ref"] == "synthetic"
     assert stored["output"]["independent_auditor"]["passed"]
-    assert stored["output"]["ai_specialists"]["status"] == "disabled"
+    assert stored["output"]["ai_specialists"]["status"] == "not_applicable"
+    assert stored["output"]["ai_specialists"]["reason"] == "subscription_review_no_exact_phase1_packet"
     assert set(stored["output"]["departments"]) == {
         "sales", "finance", "pmo", "knowledge", "engineering",
         "procurement", "pricing", "operations", "strategy"}
@@ -557,7 +558,8 @@ def test_management_full_role_coverage_with_hot_return_supplier_and_marketing_ho
     assert out["departments"]["marketing"]["missing"] == ["marketing_release"]
     assert out["ceo_decision"]["priority_items"][0]["subject"] == "synthetic hot return"
     assert out["independent_auditor"]["passed"]
-    assert out["ai_specialists"]["status"] == "disabled" and not out["external_execution"]
+    assert out["ai_specialists"]["status"] == "not_applicable" and not out["external_execution"]
+    assert out["ai_specialists"]["reason"] == "subscription_review_no_exact_phase1_packet"
     with get_session() as s:
         tasks = s.query(TaskModel).filter_by(trace_id=result["trace_id"]).all()
         assert {t.action for t in tasks} == set(ROLES)
@@ -622,7 +624,8 @@ def test_existing_poll_consumes_explicit_project_review_once_with_persisted_role
     out = stored["output"]
     assert stored["source_event_id"] == f"project-review:{rid}"
     assert out["independent_auditor"]["passed"] and not out["external_execution"]
-    assert out["ai_specialists"]["reason"] == "project_review_model_budget_not_authorized"
+    assert out["ai_specialists"]["reason"] == "subscription_review_no_exact_phase1_packet"
+    assert out["ai_specialists"]["railway_inference_calls"] == 0
     assert writes[0]["project_request_id"] == rid
     assert writes[0]["trace_id"] == outcome["trace_id"]
     with get_session() as session:
@@ -864,13 +867,12 @@ def test_owner_specialist_provider_receipts_and_bounded_latency(monkeypatch):
     from services.business_events import ai_specialists as specialists
     from services.storage.models.base import new_uuid
 
-    # The historical alias routes through the tested call boundary; the actual
-    # live legacy transport is denied separately by the access regression.
-    monkeypatch.setenv("ASHBEL_SPECIALIST_PROVIDER", "anthropic")
+    # Offline fixture of the supported provider adapter; no SDK/network call.
+    monkeypatch.setenv("ASHBEL_SPECIALIST_PROVIDER", "openai")
     calls = []
     formats = []
 
-    def fake_receipt(model, system, prompt, max_tokens, **options):
+    def fake_receipt(role, system, prompt, max_tokens, **options):
         calls.append(options["timeout"])
         formats.append((max_tokens, {"type": "json_schema",
                                      "schema": options["output_schema"]}))
@@ -881,14 +883,14 @@ def test_owner_specialist_provider_receipts_and_bounded_latency(monkeypatch):
                       "missing": ["אישור"], "evidence_index": 1}
             receipt = "fixture-specialist-receipt"
         answer = routing_module.ProviderText(json.dumps(output))
-        answer.actual_model = model.model_id
+        answer.actual_model = "fixture-model"
         answer.provider = "fixture"
         answer.provider_response_id = receipt
         answer.stop_reason = "end_turn"
         answer.measured_usage = {"input_tokens": 10, "output_tokens": 6}
         return answer
 
-    monkeypatch.setattr(routing_module.model_router, "call_model", fake_receipt)
+    monkeypatch.setattr("services.business_events.openai_responses.invoke", fake_receipt)
     event = {"id": new_uuid(), "source_ref": "ashbelos:owner-console"}
     trace_id = new_uuid()
     deadline = time.monotonic() + 90
@@ -950,16 +952,16 @@ def test_truncated_provider_response_never_becomes_verified_advice(monkeypatch):
     from types import SimpleNamespace
     from services.business_events import ai_specialists as specialists
     routing_module = importlib.import_module("routing.model_router")
-    monkeypatch.setenv("ASHBEL_SPECIALIST_PROVIDER", "anthropic")
+    monkeypatch.setenv("ASHBEL_SPECIALIST_PROVIDER", "openai")
     result = routing_module.ProviderText('{"role":"sales"}')
     result.actual_model = "fixture-model"
-    result.provider = "anthropic"
+    result.provider = "fixture"
     result.provider_response_id = "fixture-truncated"
     result.measured_usage = {"output_tokens": 480}
     result.stop_reason = "max_tokens"
-    monkeypatch.setattr(routing_module.model_router, "call_model", Mock(return_value=result))
+    monkeypatch.setattr("services.business_events.openai_responses.invoke", Mock(return_value=result))
     with pytest.raises(specialists.IncompleteProviderOutput) as e:
-        specialists._invoke_model("claude_haiku", "system", "prompt", structured=True)
+        specialists._invoke_model("specialist_review", "system", "prompt", structured=True)
     assert e.value.trace["provider_response_id"] == "fixture-truncated"
     assert e.value.trace["stop_reason"] == "max_tokens"
 
@@ -1052,31 +1054,25 @@ def test_native_coordination_rejects_changed_context_checkpoint():
 
 @pytest.mark.parametrize("verified", [True, False])
 def test_ceo_result_carries_deliberation_handoff_without_claiming_new_decision(monkeypatch, verified):
+    # Historical provider is deliberately unavailable under spec 1.21. A
+    # no-current-material event must not fabricate a model decision, even if
+    # an old provider stub is available. General positive receipt flow is
+    # covered in test_general_subscription_review.py.
     from services.business_events import ai_specialists
-    status = "qa_verified_two_pass" if verified else "unresolved_peer_questions"
-    handoff = {"status": "ready_for_ceo" if verified else "blocked",
-               "revision_task_ids": ["revision1", "revision2"], "qa_task_id": "qa1",
-               "ceo_draft_verified": False}
-    monkeypatch.setattr(ai_specialists, "run_for_owner_review", lambda *args: {
-        "status": "qa_verified_advice_only" if verified else "unverified",
-        "specialists": {"sales": {"status": "completed_advice_only", "next_action": "fixture advice"}},
-        "deliberation": {"status": status, "ceo_handoff": handoff,
-                         "open_questions": [] if verified else ["question1"]},
-    })
-    source = context()
-    event = envelope("deliberation-handoff")
-    event.update(event_type="source.snapshot", source_ref="ashbelos:owner-console",
-                 facts={"review_scope": "portfolio", "snapshot_sha256": source["snapshot_sha256"]})
-    event_id = rt.ingest_event(event)["id"]
-    assert rt.process_event(event_id, context=source)["status"] == "analyzed"
-    output = rt.get_event(event_id)["output"]
-    decision = output["ceo_decision"]
-    assert decision["department_deliberation"] == {
-        "status": status, "handoff": handoff, "source_fingerprint": source["snapshot_sha256"],
-        "open_questions": [] if verified else ["question1"], "new_ceo_model_decision": False}
-    assert ("fixture advice" in decision["review_message"]) is verified
-    assert output["source_writeback"]["status"] == "not_attempted"
-    assert output["external_execution"] is False
+    provider=Mock(return_value={"status":"qa_verified_advice_only" if verified else "unverified"})
+    monkeypatch.setattr(ai_specialists,"run_for_owner_review",provider)
+    source=context()
+    event=envelope("deliberation-handoff")
+    event.update(event_type="source.snapshot",source_ref="ashbelos:owner-console",
+        facts={"review_scope":"portfolio","snapshot_sha256":source["snapshot_sha256"]})
+    eid=rt.ingest_event(event)["id"]
+    assert rt.process_event(eid,context=source)["status"]=="analyzed"
+    out=rt.get_event(eid)["output"]
+    assert out["ai_specialists"]["reason"]=="subscription_review_no_exact_phase1_packet"
+    assert out["ai_specialists"]["railway_inference_calls"]==0
+    assert "department_deliberation" not in out["ceo_decision"]
+    assert out["source_writeback"]["status"]=="not_attempted" and not out["external_execution"]
+    provider.assert_not_called()
 
 
 def test_scheduled_goal_review_persists_once_and_qa_rejects_invented_profit(monkeypatch):
@@ -1380,3 +1376,22 @@ def test_canonical_signed_reply_drives_evidence_bound_internal_action(body, expe
     assert decision["requires_owner_approval"] and not out["external_execution"]
     if expected=="suppress_contact":
         assert context["prospect_records"][0]["contact_permission"]=="בוטלה"
+
+
+def test_general_owner_review_without_subscription_packet_never_invents_model_advice(monkeypatch):
+    """An unverified general context creates no subscription review or invented advice."""
+    from services.business_events import ai_specialists
+    provider=Mock(side_effect=AssertionError("Railway inference prohibited"))
+    monkeypatch.setattr(ai_specialists,"run_for_owner_review",provider)
+    source=context()
+    event=envelope("general-subscription-gap")
+    event.update(event_type="source.snapshot",source_ref="ashbelos:owner-console",
+        facts={"review_scope":"portfolio","snapshot_sha256":source["snapshot_sha256"]})
+    eid=rt.ingest_event(event)["id"]
+    assert rt.process_event(eid,context=source)["status"]=="analyzed"
+    out=rt.get_event(eid)["output"]
+    assert out["independent_auditor"]["passed"] and not out["external_execution"]
+    assert out["ai_specialists"]["reason"]=="subscription_review_no_exact_phase1_packet"
+    assert out["ai_specialists"]["railway_inference_calls"]==0
+    assert "department_deliberation" not in out["ceo_decision"]
+    provider.assert_not_called()

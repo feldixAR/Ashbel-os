@@ -133,17 +133,13 @@ See `docs/TELEGRAM.md` for full multi-modal flow.
 
 ---
 
-## External Bridges (Orchestration Only)
+## Subscription-agent bridge
 
 | Method | Path | Auth | Purpose |
 |--------|------|------|---------|
-| POST | `/api/claude/preview` | Yes | Historical bridge preview; not authorization to enable provider |
-| POST | `/api/claude/dispatch` | Yes | Historical disabled provider route; do not invoke |
-| GET | `/api/claude/tasks/<id>` | Yes | Historical route; verify active contract |
-| GET/POST | `/api/gpt/*` | Yes | GPT connector — review, redispatch |
-| POST | `/api/mcp` | No | MCP endpoint — `get_latest_claude_task` |
+| POST | `/api/mcp` | Yes | `get_pending_subscription_review`; `submit_subscription_review` only when activated |
 
-These are orchestration interfaces. Core business logic is unaffected if they are unavailable.
+The existing canonical event/task is the source of truth. Historical provider records remain in storage for audit only; retired adapters are not registered as API routes. No Railway inference or paid fallback.
 
 ---
 

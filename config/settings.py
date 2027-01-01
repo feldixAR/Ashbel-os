@@ -56,7 +56,6 @@ DB_ECHO_SQL      = DEBUG and os.getenv("DB_ECHO_SQL", "false").lower() == "true"
 
 
 # ── AI Models ────────────────────────────────────────────────────────────────
-ANTHROPIC_API_KEY = os.getenv("ANTHROPIC_API_KEY", "")
 OPENAI_API_KEY    = os.getenv("OPENAI_API_KEY",    "")
 
 

@@ -58,28 +58,32 @@ def test_building_scope_and_size_not_confused():
 
 
 def test_axis_budget_fair_across_simulated_cycles(monkeypatch):
-    # A legitimate slow transport consumes almost the entire allotted batch in
-    # each simulated day. Even then the first-served axis must rotate.
-    import datetime, time
-    monkeypatch.setenv("ASHBEL_OPENAI_PILOT_ENABLED","false")
-    clock=[0.0]; day=[TODAY]; first=[]
+    # At the actual direct receipt boundary each axis receives a turn across
+    # days, even when one slow collection exhausts the shared deadline.
+    import datetime,time
+    from services.business_events import research_receipt as ledger
+    from routing.provider_access import ProviderAccessBlocked
+    from unittest.mock import Mock
+    clock=[0.0];day=[TODAY];first=[]
     class Clock(datetime.datetime):
         @classmethod
-        def now(cls,tz=None):
-            return cls.combine(day[0],datetime.time(9),tzinfo=tz)
+        def now(cls,tz=None): return cls.combine(day[0],datetime.time(9),tzinfo=tz)
     monkeypatch.setattr(datetime,"datetime",Clock)
     monkeypatch.setattr(time,"monotonic",lambda:clock[0])
-    def fetch(areas,today,*,axis,timeout,**kwargs):
-        assert timeout >= 44.5
-        first.append(axis)
-        clock[0]+=44.5
-        return {"signals":[],"consulted_urls":{SIGNAL["source_url"]},"search_calls":1,
-                "provider_trace":{"provider_response_id":"fixture"}}
-    monkeypatch.setattr(research,"research_public_opportunities",fetch)
+    monkeypatch.setattr(ledger,"fair_axis_order",lambda _a,_d,targets,**kw:targets)
+    def collect(areas,today,fetch,*,axis,can_fetch,prefer_direct,**kwargs):
+        assert prefer_direct
+        if not can_fetch():raise ProviderAccessBlocked("public_research_time_budget_exhausted")
+        first.append(axis);clock[0]+=44.5
+        raise ProviderAccessBlocked("direct_sources_unavailable")
+    monkeypatch.setattr(ledger,"research_once",collect)
+    paid=Mock(side_effect=AssertionError("no paid search"))
+    monkeypatch.setattr(research,"research_public_opportunities",paid)
     for offset in range(3):
-        day[0]=TODAY+timedelta(days=offset); clock[0]=0
+        day[0]=TODAY+timedelta(days=offset);clock[0]=0
         research.screen_live_opportunities(context(),AREA,timeout=45,allow_paid_discovery=True)
     assert set(first)=={"private_homes","residential_buildings","referral_partners"}
+    paid.assert_not_called()
 
 
 def test_changed_evidence_same_identity_retained(monkeypatch):

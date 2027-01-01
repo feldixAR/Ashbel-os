@@ -1,12 +1,12 @@
 """
-MaintenanceAgent — weekly health analysis + CLAUDE.md improvements.
+MaintenanceAgent — weekly health analysis and review-only suggestions.
 
 Handles: task_type="executive", action="maintenance_report"
 Runs: Sunday 07:00 IL via revenue_scheduler
 
 Flow:
   analyze_sessions()       — read memory/sessions/ last 7 days (pure Python)
-  propose_improvements()   — append to CLAUDE.md ## Session Updates
+  propose_improvements()   — return review-only observations, never edit policy
   build_health_report()    — Hebrew Telegram report
   run()                    — orchestrates all above
 """
@@ -44,7 +44,7 @@ class MaintenanceAgent(BaseAgent):
 
     def _run_task(self, task: TaskModel) -> ExecutionResult:
         analysis  = self.analyze_sessions()
-        claude_md = self.propose_improvements(analysis)
+        proposal  = self.propose_improvements(analysis)
         report    = self.build_health_report(analysis)
 
         try:
@@ -57,7 +57,7 @@ class MaintenanceAgent(BaseAgent):
         return ExecutionResult(
             success=True,
             message="דוח שבועי נשלח",
-            output={"analysis": analysis, "report": report[:300]},
+            output={"analysis": analysis, "report": report[:300], "review_only_proposal": proposal},
         )
 
     # ── Public methods ────────────────────────────────────────────────────────
@@ -115,7 +115,7 @@ class MaintenanceAgent(BaseAgent):
         }
 
     def propose_improvements(self, analysis: dict) -> str:
-        """Append ## Session Updates section to CLAUDE.md. Append-only."""
+        """Return observations for owner review; never modify authoritative policy."""
         today = datetime.date.today().isoformat()
         section = (
             f"\n## Session Updates — {today} (MaintenanceAgent)\n"
@@ -125,13 +125,6 @@ class MaintenanceAgent(BaseAgent):
             f"- Total token cost (7d): ${analysis['total_cost_usd']}\n"
             f"- Most active agents: {', '.join(analysis['expensive_agents'].keys()) or '—'}\n"
         )
-        try:
-            claude_md = _REPO_ROOT / "CLAUDE.md"
-            with open(claude_md, "a", encoding="utf-8") as f:
-                f.write(section)
-            log.info("[MaintenanceAgent] appended to CLAUDE.md")
-        except Exception as e:
-            log.warning(f"[MaintenanceAgent] CLAUDE.md append failed: {e}")
         return section
 
     def build_health_report(self, analysis: dict) -> str:

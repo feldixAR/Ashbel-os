@@ -20,7 +20,7 @@ def test_no_extra_api_billing_with_configured_key():
     with patch.dict(os.environ, {"OPENAI_API_KEY": "synthetic",
                                 "ASHBEL_OPENAI_SPECIALIST_MODEL": "synthetic"}):
         with pytest.raises(ProviderAccessBlocked):
-            invoke("claude_haiku", "system", "request", max_tokens=100, timeout=5)
+            invoke("specialist_review", "system", "request", max_tokens=100, timeout=5)
 
 
 def test_access_denial_does_not_fallback_or_record_cost():
@@ -87,3 +87,14 @@ def test_source_queue_continuation_requires_existing_tasks_context():
         page.assert_not_called()
         review.assert_not_called()
         execute.assert_not_called()
+
+
+def test_retired_specialist_provider_fails_before_any_transport(monkeypatch):
+    from services.business_events import ai_specialists
+    monkeypatch.setenv("ASHBEL_SPECIALIST_PROVIDER", "anthropic")
+    with patch("services.business_events.openai_responses.invoke") as invoke, \
+            patch.object(ModelRouter, "call_model") as generic:
+        with pytest.raises(ProviderAccessBlocked):
+            ai_specialists._invoke_model("specialist_review", "system", "prompt")
+        invoke.assert_not_called()
+        generic.assert_not_called()

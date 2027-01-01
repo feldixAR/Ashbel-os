@@ -373,21 +373,15 @@ def test_scheduled_discovery_collects_existing_source_evidence_without_candidate
                        "action":"בדיקת קיבולת", "disposition":"actionable", "owner":"תפעול", "due_date":None,
                        "history":note, "evidence":{"range":"'תור עבודה'!A2:H2", "source_reference":"מסמך כשירות ספק",
                           "note_sha256":hashlib.sha256(note.encode()).hexdigest(),"snapshot_sha256":ctx["snapshot_sha256"]}}]
-    # Schedule exact source version, using real deterministic and QA task traces.
-    class Answer(str):
-        provider="openai"
-        provider_response_id="offline-qa-"+suffix
-        measured_usage={"input_tokens":1,"output_tokens":1}
-        actual_model="fixture"
-        stop_reason="completed"
-    def invoke(model, system, payload, **kw):
-        if "independent QA" in system:
-            assert "phase1_approval_packet" in payload
-            return Answer(json.dumps({"passed":True,"reason":"בדיקת תרחיש מבודד","candidate_verdicts":[{"index":i,"passed":True,"reason":"fixture"} for i in range(1 if missing_prices else 3)]}))
-        role = "sales" if "specialist for sales." in system else "finance"
-        return Answer(json.dumps({"role":role,"assessment":"בירור ראשוני בלבד","next_action":"אמת מפרט ותנאי תשלום",
-                                  "missing":[],"evidence_refs":["'תור עבודה'!A2:H2"]},ensure_ascii=False))
-    monkeypatch.setattr(ai_specialists,"_invoke_model",invoke)
+    # Runtime must now stop at the subscription handoff; historic provider
+    # adapter tests above remain isolated. No Railway inference can occur.
+    provider=Mock(side_effect=AssertionError("Railway model invocation forbidden"))
+    monkeypatch.setattr(ai_specialists,"_invoke_model",provider)
+    from services.integrations import business_source,governing_spec
+    from services.business_events import subscription_review as bridge
+    from tests.test_subscription_review_bridge import receipt
+    monkeypatch.setattr(business_source,"load_business_context",lambda:ctx)
+    monkeypatch.setattr(governing_spec,"load_governing_spec",lambda:ctx["governing_spec"])
     # Keep the actual runtime and known isolated provider seam.
     with get_session() as session:
         session.query(BusinessEventModel).filter_by(source="scheduled_management",source_event_id="daily-plan:"+date).delete()
@@ -396,6 +390,15 @@ def test_scheduled_discovery_collects_existing_source_evidence_without_candidate
         "facts":{"review_scope":"portfolio","snapshot_sha256":ctx["snapshot_sha256"],"source_version":"1",
                  "spec_revision":ctx["governing_spec"]["revision"],"tab_digests":{"לידים":"f"}}})
     assert runtime.process_event(event["id"],context=ctx,clock=clock)["status"] == "analyzed"
+    output=runtime.get_event(event["id"])["output"]
+    research=output["public_opportunity_research"]
+    assert output["ai_specialists"]["status"]==bridge.PENDING
+    assert not any(r["ready_for_approval"] for r in research["candidates"])
+    packet=next(p for p in bridge.pending_packets()["packets"] if p["event_id"]==event["id"])
+    submitted=bridge.submit_review(packet["task_id"],receipt(packet),attested_by="authenticated_owner",confirmed=True)
+    assert submitted["status"]==bridge.MODE and submitted["railway_inference_calls"]==0
+    assert not submitted["platform_model_execution_independently_verified"]
+    provider.assert_not_called()
     output=runtime.get_event(event["id"])["output"]
     research=output["public_opportunity_research"]
     assert research["projection_audit"]["passed"],research

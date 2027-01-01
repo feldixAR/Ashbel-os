@@ -94,15 +94,16 @@ def enabled():
 
 
 def _invoke_model(name, system, prompt, max_tokens=360, timeout=7, *, structured=False, draft_review=False, revision_review=False, question_review=False, ceo_synthesis=False, revision_has_question=None, ceo_owner_roles=None, ceo_candidate_indices=None, ceo_dependency=None, phase1_review=False):
-    provider = os.getenv("ASHBEL_SPECIALIST_PROVIDER", "anthropic").strip().lower()
-    if provider not in {"anthropic", "openai"}:
-        raise ValueError("unsupported_specialist_provider")
+    provider = os.getenv("ASHBEL_SPECIALIST_PROVIDER", "").strip().lower()
+    if provider != "openai":
+        from routing.provider_access import ProviderAccessBlocked
+        raise ProviderAccessBlocked("openai_plan_access_pending")
     options = {}
     if structured:
         # Reuse the provider-neutral, static result contracts. Never embed
         # CRM data or customer names in a cached schema.
         from services.business_events.openai_responses import QA_SCHEMA
-        if name == "claude_sonnet" and draft_review:
+        if name == "independent_qa" and draft_review:
             options["output_schema"] = {
                 **QA_SCHEMA,
                 "properties": {**QA_SCHEMA["properties"], "ceo_passed": {"type": "boolean"},
@@ -110,8 +111,8 @@ def _invoke_model(name, system, prompt, max_tokens=360, timeout=7, *, structured
                 "required": [*QA_SCHEMA["required"], "ceo_passed", "ceo_reason"],
             }
         else:
-            options["output_schema"] = QA_SCHEMA if name == "claude_sonnet" else OWNER_SPECIALIST_SCHEMA
-            if revision_review and name != "claude_sonnet":
+            options["output_schema"] = QA_SCHEMA if name == "independent_qa" else OWNER_SPECIALIST_SCHEMA
+            if revision_review and name != "independent_qa":
                 options["output_schema"] = {
                     **OWNER_SPECIALIST_SCHEMA,
                     "properties": {**OWNER_SPECIALIST_SCHEMA["properties"],
@@ -120,14 +121,14 @@ def _invoke_model(name, system, prompt, max_tokens=360, timeout=7, *, structured
                                    "reply": ({"type": "string", "enum": [""]} if revision_has_question is False else {"type": "string"})},
                     "required": [*OWNER_SPECIALIST_SCHEMA["required"], "revision_reason", "reply_status", "reply"],
                 }
-            elif question_review and name != "claude_sonnet":
+            elif question_review and name != "independent_qa":
                 options["output_schema"] = {
                     **OWNER_SPECIALIST_SCHEMA,
                     "properties": {**OWNER_SPECIALIST_SCHEMA["properties"],
                                    "peer_question": {"type": "string"}},
                     "required": [*OWNER_SPECIALIST_SCHEMA["required"], "peer_question"],
                 }
-            elif ceo_synthesis and name != "claude_sonnet":
+            elif ceo_synthesis and name != "independent_qa":
                 options["output_schema"] = {
                     **OWNER_SPECIALIST_SCHEMA,
                     "properties": {**OWNER_SPECIALIST_SCHEMA["properties"],
@@ -158,17 +159,8 @@ def _invoke_model(name, system, prompt, max_tokens=360, timeout=7, *, structured
                 "required":["index","passed","reason"],"additionalProperties":False}}},
             "required":[*schema["required"],"candidate_verdicts"]}
     from routing.fallback_policy import FALLBACK_RESPONSE
-    if provider == "openai":
-        from services.business_events.openai_responses import invoke
-        result = invoke(name, system, prompt, max_tokens=max_tokens, timeout=timeout, **options)
-    else:
-        from routing.model_registry import get_model
-        from routing.model_router import model_router
-        model = get_model(name)
-        if model is None:
-            raise RuntimeError("model_not_registered")
-        result = model_router.call_model(model, system, prompt, max_tokens,
-                                         use_cache=False, timeout=timeout, **options)
+    from services.business_events.openai_responses import invoke
+    result = invoke(name, system, prompt, max_tokens=max_tokens, timeout=timeout, **options)
     if getattr(result, "stop_reason", None) in {"max_tokens", "refusal"}:
         raise IncompleteProviderOutput(_provider_trace(result, name))
     if not isinstance(result, str) or not result.strip() or result.strip() == FALLBACK_RESPONSE:
@@ -496,13 +488,13 @@ def _traced(role, event, context, trace_id, source):
             model_source = {**source, "your_question": question}
         elif peer:
             kwargs["question_review"] = True
-        answer = _invoke_model("claude_haiku", system,
+        answer = _invoke_model("specialist_review", system,
                                json.dumps(model_source, ensure_ascii=False, separators=(",", ":")), **kwargs)
-        output.update(_provider_trace(answer, "claude_haiku"))
+        output.update(_provider_trace(answer, "specialist_review"))
         output = {**_validated(answer, role, source["allowed_refs"], indexed=indexed,
                                 currency_evidence=currency_evidence),
                   "status": "completed_advice_only",
-                  **_provider_trace(answer, "claude_haiku"),
+                  **_provider_trace(answer, "specialist_review"),
                   "task_id": tid, "agent_id": agent_id, "phase": phase}
         if exchange:
             data = json.loads(answer)
@@ -857,7 +849,7 @@ def _traced_ceo_synthesis(event, context, trace_id, source, accepted):
             raise ValueError("invalid_ceo_dependency")
         inputs = {r: {k: v[k] for k in ("assessment", "next_action", "missing", "evidence_refs",
                                        "revision_reason", "peer_reply") if k in v} for r, v in accepted.items()}
-        raw = _invoke_model("claude_haiku",
+        raw = _invoke_model("specialist_review",
             "You are the CEO synthesizing the revised specialist advice, not a specialist or QA. "
             "Choose one internal priority with reasoning, action, assigned specialist role and internal "
             "followup. Use actual source evidence, not peer agreement. Resolve tradeoffs; state missing "
@@ -898,7 +890,7 @@ def _traced_ceo_synthesis(event, context, trace_id, source, accepted):
             ceo_owner_roles=(dependency["owner_role"],) if dependency else tuple(accepted),
             **({"ceo_candidate_indices": indices} if indices else {}),
             **({"ceo_dependency": dependency} if dependency else {}))
-        output.update(_provider_trace(raw, "claude_haiku"))
+        output.update(_provider_trace(raw, "specialist_review"))
         data = json.loads(raw)
         advice = _validated(raw, "ceo", source["allowed_refs"], indexed=True)
         owner, followup = data.get("owner_role"), data.get("followup")
@@ -1059,11 +1051,11 @@ def _independent_qa(source, answers, *, timeout=6, structured=False):
         if compact:
             instruction += (" In compact evidence tables, columns name each field and each rows array is one full record in that order; read all values. Transport metadata is checked separately. The CEO draft and digest are unchanged.")
         raw = _invoke_model(
-            "claude_sonnet", instruction, prompt,
+            "independent_qa", instruction, prompt,
             max_tokens=(max(OWNER_QA_TOKENS, 420) if source.get("phase1_approval_packet") else OWNER_QA_TOKENS if structured else 190), timeout=timeout,
             **({"structured": True, "draft_review": review_draft, **({"phase1_review":True} if source.get("phase1_approval_packet") else {})} if structured else {}),
         )
-        trace = _provider_trace(raw, "claude_sonnet")
+        trace = _provider_trace(raw, "independent_qa")
         fence = chr(96) * 3
         result = json.loads(raw.removeprefix(fence + "json").removesuffix(fence).strip())
         if (not isinstance(result, dict) or type(result.get("passed")) is not bool

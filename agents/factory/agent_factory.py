@@ -30,7 +30,7 @@ class AgentSpec:
     capabilities:     List[str]
     task_types:       List[str]        # which (task_type, action) pairs to handle
     actions:          List[str]
-    model_preference: str  = "claude_haiku"
+    model_preference: str  = "review_required"
     risk_tolerance:   int  = 2
     system_prompt:    str  = ""
     context:          str  = ""        # extra business context
@@ -56,11 +56,11 @@ CAPABILITY_LIBRARY = {
 }
 
 DEPARTMENT_DEFAULTS = {
-    "sales":      {"model": "claude_haiku", "risk": 2},
-    "executive":  {"model": "claude_sonnet", "risk": 3},
-    "operations": {"model": "claude_haiku", "risk": 2},
-    "marketing":  {"model": "claude_haiku", "risk": 2},
-    "support":    {"model": "claude_haiku", "risk": 1},
+    "sales":      {"model": "review_required", "risk": 2},
+    "executive":  {"model": "review_required", "risk": 3},
+    "operations": {"model": "review_required", "risk": 2},
+    "marketing":  {"model": "review_required", "risk": 2},
+    "support":    {"model": "review_required", "risk": 1},
 }
 
 
@@ -325,7 +325,7 @@ class AgentFactory:
 
         name = f"סוכן {raw_name}" if not raw_name.startswith("סוכן") else raw_name
 
-        defs = DEPARTMENT_DEFAULTS.get(dept, {"model": "claude_haiku", "risk": 2})
+        defs = DEPARTMENT_DEFAULTS.get(dept, {"model": "review_required", "risk": 2})
 
         return AgentSpec(
             name=name,

@@ -122,16 +122,9 @@ def setup(monkeypatch):
         monkeypatch.setattr(owner_chat,'load_business_context',lambda:ctx)
         monkeypatch.setattr(governing_spec,'load_governing_spec',lambda:spec)
         calls=[]
-        class Answer(str):
-            provider='openai';provider_response_id='offline-vertical-fixture';measured_usage={'input_tokens':1,'output_tokens':1};actual_model='fixture';stop_reason='completed'
         def invoke(model,system,payload,**kw):
             calls.append((model,system))
-            if 'independent QA' in system:
-                assert 'phase1_approval_packet' in payload
-                # 3 exact qualifying candidate verdicts; actual QA trace parses and binds to persisted material.
-                return Answer(json.dumps({'passed':True,'reason':'offline independent fixture','candidate_verdicts':[{'index':i,'passed':True,'reason':'fixture'} for i in range(3)]}))
-            role='sales' if 'specialist for sales.' in system else 'finance'
-            return Answer(json.dumps({'role':role,'assessment':'בירור ראשוני בלבד','next_action':'אמת מפרט ותנאי תשלום','missing':[],'evidence_refs':["'תור עבודה'!A2:H2"]},ensure_ascii=False))
+            raise AssertionError('Railway inference forbidden in subscription bridge acceptance')
         monkeypatch.setattr(ai_specialists,'_invoke_model',invoke)
         rows=[list(HEADERS)]
         gsession=MagicMock();gsession.__enter__.return_value=gsession
@@ -234,13 +227,38 @@ def refresh_canonical_snapshot(f, version):
     return c
 
 
+def complete_attested_fixture_review(f, event):
+    """Exercise the real owner route and ledger using synthetic independent
+    artifact receipts; this does not assert any platform model execution.
+    """
+    from tests.test_subscription_review_bridge import receipt
+    from services.business_events import subscription_review as bridge
+    research=event['output']['public_opportunity_research']
+    assert all(r['phase1_decision']=='QUALIFIED' and not r['ready_for_approval'] for r in research['candidates'])
+    status=event['output']['ai_specialists']
+    assert status['status']==bridge.PENDING and status['railway_inference_calls']==0
+    read=unpack(f['client'].get('/api/owner/subscription-review'))
+    packet=next(p for p in read['packets'] if p['task_id']==status['task_id'])
+    sample=research['candidates'][0]
+    blocked=unpack(f['post']('opportunity-registration',{'event_id':event['id'],
+        'opportunity_id':sample['opportunity_id'],'action':'preview'}))
+    assert blocked['status']=='blocked' and not blocked['sent_outreach']
+    result=unpack(f['post']('subscription-review',{'task_id':packet['task_id'],'receipt':receipt(packet),
+        'confirm_independent_subscription_review':True}))
+    assert result['status']==bridge.MODE and len(result['ready_for_approval'])==len(research['candidates'])
+    assert not result.get('external_execution') and f['model_calls']==[]
+    updated=runtime.get_event(event['id'])
+    assert updated['output']['ai_specialists']['status']==bridge.MODE
+    return updated
+
+
 @pytest.mark.parametrize('axis',AXES)
 def test_vertical_real_scheduler_to_registration(axis,setup,monkeypatch):
     f=setup(dt.date(2026,12,31)) # Thursday, eligible normal scheduler (fixture only).
     first=run_scheduled_once('daily_plan',rs._job_daily_plan,now=f['fixed'])
     assert first.get('event_id') and first.get('background_review_verified'), first
     assert first['business_acceptance'] is False
-    event=runtime.get_event(first['event_id']);research=event['output']['public_opportunity_research']
+    event=complete_attested_fixture_review(f,runtime.get_event(first['event_id']));research=event['output']['public_opportunity_research']
     by_axis={r['revenue_axis']:r for r in research['candidates']}
     assert set(by_axis)==set(AXES),research
     assert all(r['ready_for_approval'] and r['phase1_decision']=='READY_FOR_APPROVAL' for r in by_axis.values()),event['output']['ai_specialists']
@@ -248,7 +266,10 @@ def test_vertical_real_scheduler_to_registration(axis,setup,monkeypatch):
         claim=s.get(SchedulerRunModel,('daily_plan','2026-12-31'));assert claim.status=='review_required'
         for r in by_axis.values():
             task=s.get(TaskModel,r['phase1_qa_task_id']);assert task.status=='done'
+            assert task.type=='business_event_subscription_review'
             assert task.output_data['phase1_candidate_verdicts'][r['opportunity_id']]['passed'] is True
+            assert task.output_data['platform_model_execution_independently_verified'] is False
+            assert 'provider_response_id' not in task.output_data
     scans=f['read_pages'].call_count;models=len(f['model_calls'])
     duplicate=run_scheduled_once('daily_plan',rs._job_daily_plan,now=f['fixed'])
     assert duplicate['reason']=='already_claimed' and f['read_pages'].call_count==scans and len(f['model_calls'])==models
@@ -359,7 +380,8 @@ def test_friday_project_true_source_but_no_new_paid_qa_stays_hold(setup):
     stored=runtime.get_event(receipt['event_id']); research=stored['output']['public_opportunity_research']
     assert {r['revenue_axis'] for r in research['candidates']}==set(AXES)
     assert all(r['phase1_decision'] in {'HOLD','QUALIFIED'} and not r['ready_for_approval'] for r in research['candidates'])
-    assert stored['output']['ai_specialists']['reason']=='project_chat_specialists_only'
+    assert stored['output']['ai_specialists']['status']=='awaiting_subscription_review'
+    assert stored['output']['ai_specialists']['reason']=='subscription_specialists_and_independent_qa_required'
     assert f['model_calls']==[] and f['forbidden'].call_count==0
     c=research['candidates'][0]
     res=unpack(f['post']('opportunity-registration',{'event_id':stored['id'],'opportunity_id':c['opportunity_id'],'action':'preview'}))
@@ -370,7 +392,7 @@ def test_friday_project_true_source_but_no_new_paid_qa_stays_hold(setup):
 def test_friday_prior_qa_reuse_requires_exact_current_material(setup,material_changed):
     f=setup(dt.date(2026,12,31))
     first=run_scheduled_once('daily_plan',rs._job_daily_plan,now=f['fixed'])
-    old=runtime.get_event(first['event_id']); rows={r['revenue_axis']:r for r in old['output']['public_opportunity_research']['candidates']}
+    old=complete_attested_fixture_review(f,runtime.get_event(first['event_id'])); rows={r['revenue_axis']:r for r in old['output']['public_opportunity_research']['candidates']}
     assert len(rows)==3 and all(r['ready_for_approval'] for r in rows.values())
     model_calls=len(f['model_calls'])
     f['set_day'](dt.date(2027,1,1));rid='b'*32

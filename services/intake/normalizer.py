@@ -205,25 +205,14 @@ def _classify_text(text: str, sender: str, source: str, meta: dict) -> IntakePay
 
 def _handle_voice(voice: Any, sender: str, source: str, meta: dict) -> IntakePayload:
     """
-    Handle voice message. Downloads and attempts transcription.
-    Falls back gracefully — never blocks the pipeline.
+    Handle voice without external inference; retain attachment and ask for text.
     """
     file_id   = voice.get("file_id") if isinstance(voice, dict) else ""
     duration  = voice.get("duration", 0) if isinstance(voice, dict) else 0
     mime_type = voice.get("mime_type", "audio/ogg") if isinstance(voice, dict) else "audio/ogg"
 
-    transcript = _attempt_transcription(file_id, mime_type)
-
     attachments = [{"type": "voice", "file_id": file_id,
                     "mime_type": mime_type, "duration": duration}]
-
-    if transcript:
-        # Re-classify now that we have text
-        payload = _classify_text(transcript, sender, source, meta)
-        payload.modality = "voice"
-        payload.raw_content = f"[voice {duration}s] {transcript}"
-        payload.attachments = attachments
-        return payload
 
     # No transcript — ask user to type
     return IntakePayload(
@@ -315,70 +304,6 @@ def _handle_location(location: dict, sender: str, source: str, meta: dict) -> In
         urgency="low", sensitivity="normal",
         required_action="log_only", metadata=meta,
     )
-
-
-# ── Transcription ─────────────────────────────────────────────────────────────
-
-def _attempt_transcription(file_id: str, mime_type: str) -> str:
-    """
-    Attempt voice transcription. Uses Telegram file download + Anthropic API.
-    Returns empty string on any failure — caller must handle gracefully.
-    """
-    if not file_id:
-        return ""
-    try:
-        import os, requests, tempfile, base64
-        token = os.getenv("TELEGRAM_BOT_TOKEN", "")
-        api_key = os.getenv("ANTHROPIC_API_KEY", "")
-        if not token or not api_key:
-            return ""
-
-        # 1. Get file path from Telegram
-        resp = requests.get(
-            f"https://api.telegram.org/bot{token}/getFile",
-            params={"file_id": file_id}, timeout=10,
-        )
-        resp.raise_for_status()
-        file_path = resp.json().get("result", {}).get("file_path", "")
-        if not file_path:
-            return ""
-
-        # 2. Download file
-        file_resp = requests.get(
-            f"https://api.telegram.org/file/bot{token}/{file_path}",
-            timeout=30,
-        )
-        file_resp.raise_for_status()
-        audio_bytes = file_resp.content
-        if len(audio_bytes) > 5 * 1024 * 1024:   # 5 MB limit
-            return ""
-
-        # 3. Send to Anthropic with audio support (requires beta header)
-        import anthropic
-        client = anthropic.Anthropic(api_key=api_key)
-        b64 = base64.standard_b64encode(audio_bytes).decode()
-        response = client.messages.create(
-            model="claude-haiku-4-5-20251001",
-            max_tokens=400,
-            system="Transcribe the following audio to Hebrew text. Return only the transcription.",
-            messages=[{
-                "role": "user",
-                "content": [{
-                    "type": "document",
-                    "source": {"type": "base64", "media_type": mime_type or "audio/ogg", "data": b64},
-                }],
-            }],
-        )
-        transcript = response.content[0].text.strip() if response.content else ""
-        log.info(f"[Intake] voice transcribed: {len(transcript)} chars")
-        return transcript
-
-    except Exception as e:
-        log.debug(f"[Intake] transcription failed (non-critical): {e}")
-        return ""
-
-
-# ── Field extraction helpers ──────────────────────────────────────────────────
 
 def _extract_lead_fields_from_text(text: str, sender: str) -> dict:
     """Extract name/phone/city from raw text heuristically."""

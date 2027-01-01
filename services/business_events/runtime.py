@@ -804,7 +804,7 @@ def process_event(event_id, context=None, clock=None):
             reused_ready = phase1_reuse_and_prioritize(public_research, context, event_id)
         if auditor.get('passed'):
             try:
-                from services.business_events.ai_specialists import run_for_owner_review
+                from services.business_events.subscription_review import persist_pending
                 ai_context = {**context, "public_opportunity_research": public_research} if public_research is not None and public_research.get("status") == "screened_read_only" else context
                 if event_scope == "prospecting":
                     # Bind the exact audited shortlist, not unrelated portfolio
@@ -830,7 +830,11 @@ def process_event(event_id, context=None, clock=None):
                 elif background_discovery and unvisited:
                     ai_specialists = {"status": "not_applicable", "reason": "direct_collection_pending_unvisited_sources", "specialists": {}}
                 else:
-                    ai_specialists = run_for_owner_review(event, ai_context, ai_roles, trace_id)
+                    from services.business_events.general_subscription_review import persist_general
+                    general = persist_general(event,context,departments,decision,trace_id) if not exact_packet else None
+                    ai_specialists = (persist_pending(event_id,public_research,context,trace_id)
+                        if exact_packet else general or {"status":"not_applicable","reason":"subscription_review_no_exact_phase1_packet",
+                                              "specialists":{},"railway_inference_calls":0})
             except Exception as exc:
                 ai_specialists = {'status': 'unverified', 'error_code': type(exc).__name__,
                                   'specialists': {}, 'external_execution': False}
@@ -884,7 +888,9 @@ def process_event(event_id, context=None, clock=None):
         if event["facts"].get("project_request_id") and decision.get("management_reconciliation"):
             decision["management_reconciliation"]["ai_specialists_status"] = ai_specialists.get("status")
         from services.integrations.crm_writeback import write_review_note
-        writeback = (write_review_note(event, context, decision) if auditor['passed']
+        writeback = ({"status":"not_attempted","reason":"subscription_review_pending_no_source_mutation"}
+                     if ai_specialists.get("status")=="awaiting_subscription_review" else
+                     write_review_note(event, context, decision) if auditor['passed']
                      else {'status': 'not_attempted', 'reason': 'audit_rejected'})
         output = {'mode': 'native_governance_with_optional_ai_advice',
                   'ai_specialists': ai_specialists,
