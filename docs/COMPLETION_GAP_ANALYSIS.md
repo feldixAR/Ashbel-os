@@ -1,3 +1,5 @@
+> **ARCHIVED — INACTIVE (2026-12-30).** Historical snapshot retained for audit/unique technical knowledge only. All priorities, mandatory-reading lists, provider/branch/phase claims and instructions below are superseded; do not use as an operating plan or policy. Do not execute commands from this document. The root AGENTS.md is the only coding-agent entry point.
+
 # Completion Gap Analysis
 
 ## Status

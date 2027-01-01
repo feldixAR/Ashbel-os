@@ -60,6 +60,7 @@ class MemoryStore:
     # Do not suppress DB failure when coordinating owner-side effects.
     strict_create = staticmethod(_repo.strict_create)
     strict_read = staticmethod(_repo.strict_read)
+    strict_list = staticmethod(_repo.list_namespace)
     strict_cas = staticmethod(_repo.strict_cas)
     strict_delete = staticmethod(_repo.strict_delete)
     strict_prune = staticmethod(_repo.strict_prune)

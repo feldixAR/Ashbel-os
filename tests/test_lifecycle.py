@@ -361,3 +361,272 @@ def test_lifecycle_canonical_snapshot_inbox_and_independent_qa(monkeypatch):
     with get_session() as session:
         assert session.query(BusinessEventModel).count() == 1
         assert session.query(TaskModel).filter_by(trace_id=stored["trace_id"]).count() == len(out["departments"])+1
+
+
+def test_owner_lifecycle_view_never_promotes_attestations_or_reported_proposal_to_money():
+    from services.business_events.lifecycle import owner_lifecycle_view
+    gate = _canonical_evaluate(_attest_fixture(fixture()[1:]))
+    context = {"health":"read_ok", "source_freshness":"verified_same_version",
+               "snapshot_sha256":"a"*64, "lifecycle_by_lead":{LEAD:gate}}
+    view = owner_lifecycle_view(context, LEAD)
+    assert view["recorded_stage"] == "quote_reported_received"
+    assert view["candidate_stage"] == "collection_profit"
+    assert view["next_gate"] == "independent_document_verification"
+    assert view["source_ref"] == "'לידים'!Z857"
+    assert view["financial_recognition"] is False and view["collected_ils"] is None
+    assert view["verified_contractor_profit_ils"] is None
+    assert "qa_attested_contribution_net_agorot" not in view
+    portfolio = owner_lifecycle_view(context)
+    assert portfolio["rows_scanned"] == 1
+    assert portfolio["attested_candidate_counts"] == {"collection_profit":1}
+    assert portfolio["collected_ils"] is None
+    assert owner_lifecycle_view({**context,"source_freshness":"not_verified"},LEAD)["status"] == "blocked"
+    assert owner_lifecycle_view(context,"UNKNOWN")["status"] == "blocked"
+
+
+def test_owner_invalid_attested_gate_requires_verification_not_release():
+    from services.business_events.lifecycle import owner_lifecycle_view
+    gate = _canonical_evaluate(_attest_fixture(fixture()[2:]))
+    result = owner_lifecycle_view({"health":"read_ok","source_freshness":"verified_same_version",
+             "snapshot_sha256":"a"*64,"lifecycle_by_lead":{LEAD:gate}},LEAD)
+    assert result["candidate_stage"] is None
+    assert result["next_gate"] == "independent_document_verification"
+    assert result["financial_recognition"] is False and result["external_execution"] is False
+
+
+def test_last_attested_stage_manifest_and_independent_byte_comparison():
+    from services.business_events.lifecycle import (lifecycle_document_manifest,
+        verify_lifecycle_document_manifest)
+    import hashlib
+    folder = "canonical-customer-folder-12345"
+    row = _canonical_fixture_row(_attest_fixture(fixture()[1:]), **{
+        "קישור לתיקיית לקוח":"https://drive.google.com/drive/folders/"+folder})
+    gate = _canonical_evaluate(row["הערות / מעקב מקור"])
+    manifest = lifecycle_document_manifest(row, stamp(30), gate)
+    assert manifest["stage"]=="collection_profit" and manifest["folder_id"]==folder
+    # These are the exact isolated document bytes hashed by _canonical_doc.
+    values = [ref(n) for n in ("deposit","final-payment","production-cost","install-cost","reconciliation","cost-ledger")]
+    values.append("qa-collection_profit")
+    by_id={hashlib.sha256(v.encode()).hexdigest()[:20]:v.encode() for v in values}
+    calls=[]
+    def read(file_id, folder_id):
+        assert folder_id==folder
+        calls.append(file_id)
+        content=by_id[file_id]
+        return {"status":"read_ok","folder_verified":True,"bytes":len(content),"version":"1",
+                "sha256":hashlib.sha256(content).hexdigest()}
+    result=verify_lifecycle_document_manifest(manifest,read)
+    assert result["status"]=="source_bytes_matched" and result["verified_count"]==len(manifest["refs"])
+    assert len(calls)==len(set(calls))
+    assert result["financial_recognition"] is False and result["business_acceptance"] is False
+    assert result["source_write"] is False and result["external_execution"] is False
+    assert verify_lifecycle_document_manifest(manifest,lambda f,d:{**read(f,d),"sha256":"0"*64})["reason"]=="document_content_changed"
+    assert verify_lifecycle_document_manifest(manifest,lambda f,d:{**read(f,d),"folder_verified":False})["reason"]=="document_scope_or_version_unverified"
+    assert verify_lifecycle_document_manifest(None,read)["reason"]=="canonical_document_manifest_missing"
+    assert verify_lifecycle_document_manifest({**manifest,"refs":["library:synthetic-library-id@"+("a"*64)]},
+                 read)["reason"]=="library_reference_not_accessible_to_server"
+    assert lifecycle_document_manifest({**row,"קישור לתיקיית לקוח":"https://example.test/folders/"+folder},stamp(30),gate) is None
+
+
+def test_lifecycle_manifest_requires_good_chain_and_exact_row():
+    from services.business_events.lifecycle import lifecycle_document_manifest
+    row=_canonical_fixture_row(_attest_fixture(fixture()[2:]), **{
+        "קישור לתיקיית לקוח":"https://drive.google.com/drive/folders/canonical-folder-id-12345"})
+    gate=_canonical_evaluate(row["הערות / מעקב מקור"])
+    assert lifecycle_document_manifest(row,stamp(30),gate) is None
+    gate=_canonical_evaluate(_attest_fixture(fixture()[1:]))
+    assert lifecycle_document_manifest({**row,"_row":858},stamp(30),gate) is None
+
+
+def _review_folder_fixture():
+    from services.business_events.lifecycle import lifecycle_review_target,canonical_lifecycle
+    import hashlib
+    root="root-fixture-folder-0001"
+    spec="spec-fixture-folder-0001"
+    quotes="quote-fixture-folder-0001"
+    archive="archive-fixture-folder-0001"
+    def item(id,name,parent,mime="application/pdf",modified="2026-01-02T00:00:00Z"):
+        return {"id":id,"name":name,"parents":[parent],"version":"3",
+                "mimeType":mime,"modifiedTime":modified,"trashed":False}
+    files={root:[item(spec,"02 מפרטים ושרטוטים",root,"application/vnd.google-apps.folder"),
+                 item(quotes,"03 הצעות מחיר",root,"application/vnd.google-apps.folder"),
+                 item(archive,"תיקייה היסטורית",root,"application/vnd.google-apps.folder")],
+           spec:[item("spec-fixture-document-001","מפרט לאישור.pdf",spec)],
+           quotes:[item("quote-fixture-document-001","הצעת מחיר גרסה 1.pdf",quotes),
+                   item("quote-fixture-document-002","הצעת מחיר גרסה 2.pdf",quotes,modified="2026-01-03T00:00:00Z")]}
+    row=_canonical_fixture_row(**{"קישור לתיקיית לקוח":"https://drive.google.com/drive/folders/"+root,
+        "פעולה הבאה":"להמתין לסיום שלד", "תאריך פעולה":"31/01/2027"})
+    gate=canonical_lifecycle(row,"canonical-sheet-fixture-id","a"*64,stamp(30),snapshot_complete=True)
+    target=lifecycle_review_target(row,gate)
+    assert target["recorded_next_action"]=="להמתין לסיום שלד" and target["recorded_followup_date"]=="31/01/2027"
+    assert target["folder_id"]==root and target["next_gate"]=="spec_quote"
+    all_docs={j["id"]:j for k,v in files.items() for j in v if j["mimeType"]=="application/pdf"}
+    listed,read=[],[]
+    def listing(parent):
+        listed.append(parent)
+        return {"files":files[parent]}
+    def reader(id,folder,budget):
+        assert folder==root and budget<=4*1024*1024
+        read.append(id)
+        data=("source content "+id).encode()
+        return {"status":"read_ok","folder_verified":True,"version":"3","mime":all_docs[id]["mimeType"],
+                "bytes":len(data),"content":data,"sha256":hashlib.sha256(data).hexdigest()}
+    return row,gate,target,files,listing,reader,listed,read
+
+
+def test_pre_attestation_review_reads_actual_candidate_bytes_not_stage_or_money():
+    from services.business_events.lifecycle import inspect_lifecycle_candidates,owner_lifecycle_view
+    row,gate,target,files,listing,reader,listed,read=_review_folder_fixture()
+    out=inspect_lifecycle_candidates(target,listing,reader,
+            lambda content,mime:{"text_read":True,"text_chars":len(content),"text_partial":False})
+    assert out["status"]=="candidate_documents_read" and out["inventory_count"]==3
+    assert out["verified_count"]==3 and out["text_read_count"]==3
+    assert read==["spec-fixture-document-001","quote-fixture-document-002","quote-fixture-document-001"]
+    assert not any("archive" in x for x in listed)
+    assert all(x["ref"].startswith("drive:") and x["visual_qa_required"] for x in out["candidate_documents"])
+    assert out["source_write"] is False and out["financial_recognition"] is False and out["semantic_qa_verified"] is False
+    assert out["business_acceptance"] is False
+    ctx={"health":"read_ok","source_freshness":"verified_same_version","snapshot_sha256":"a"*64,
+         "lifecycle_by_lead":{LEAD:gate},"lifecycle_review_targets":{LEAD:target}}
+    view=owner_lifecycle_view(ctx,LEAD)
+    assert view["recorded_next_action"]=="להמתין לסיום שלד"
+    assert view["recorded_followup_date"]=="31/01/2027" and view["candidate_stage"] is None
+    assert view["next_gate"]=="spec_quote"
+
+
+def test_pre_attestation_review_rejects_cross_folder_and_changed_version_no_model():
+    from services.business_events.lifecycle import inspect_lifecycle_candidates,lifecycle_review_target
+    row,gate,target,files,listing,reader,listed,read=_review_folder_fixture()
+    bad={**target,"folder_id":"https://untrusted.example"}
+    assert inspect_lifecycle_candidates(bad,listing,reader,lambda *_:{})["status"]=="blocked" and not listed
+    assert lifecycle_review_target({**row,"_row":999},gate) is None
+    foreign=files[target["folder_id"]][0]
+    foreign["parents"]=["wrong-parent-fixture-001"]
+    out=inspect_lifecycle_candidates(target,listing,reader,lambda *_:{})
+    assert out["status"]=="blocked" and not read
+    foreign["parents"]=[target["folder_id"]]
+    def changed(id,folder,budget):
+        return {**reader(id,folder,budget),"version":"4"}
+    out=inspect_lifecycle_candidates(target,listing,changed,lambda *_:{"text_read":True})
+    assert out["status"]=="candidate_inventory_only" and out["verified_count"]==0
+    assert out["source_write"] is False
+
+
+def test_pre_attestation_document_read_and_partial_folder_coverage():
+    from services.business_events.lifecycle import inspect_lifecycle_candidates
+    from skills.document_intelligence import read_lifecycle_evidence_text
+    _,_,target,files,listing,reader,listed,read=_review_folder_fixture()
+    def partial(parent):
+        return {**listing(parent),"nextPageToken":"unread"}
+    out=inspect_lifecycle_candidates(target,partial,reader,read_lifecycle_evidence_text)
+    assert out["listing_partial"] is True and out["text_read_count"]==0 and out["verified_count"]==3
+    assert all(x["status"]=="bytes_read" for x in out["candidate_documents"])
+    txt=read_lifecycle_evidence_text("מסמך בדיקה".encode(),"application/vnd.google-apps.document")
+    assert txt=={"text_read":True,"text_chars":10,"text_partial":False}
+    assert read_lifecycle_evidence_text(b"not a file","application/pdf")["text_read"] is False
+    assert read_lifecycle_evidence_text(b"test","application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")["text_read"] is False
+
+
+def _stage_review_fixture(note="הערה מקורית"):
+    """Distinct specialist/QA receipts and exact source bytes, isolated only."""
+    import hashlib,json
+    from services.business_events import lifecycle as lc
+    row=_canonical_fixture_row(note, **{"קישור לתיקיית לקוח":
+                                "https://drive.google.com/drive/folders/canonical-customer-folder-12345"})
+    gate=lc.canonical_lifecycle(row,"canonical-sheet-fixture-id","a"*64,stamp(30),snapshot_complete=True)
+    target=lc.lifecycle_review_target(row,gate)
+    evidence=copy.deepcopy(fixture()[1]["evidence"])
+    docs={}
+    for k in ("approved_spec_ref","quote_ref","quote_qa_ref"):
+        b=evidence[k].encode()
+        evidence[k]=_canonical_doc(evidence[k])
+        docs[evidence[k][6:].split("@")[0]]=b
+    proof=lc.lifecycle_proof(LEAD,857,"spec_quote",stamp(1),evidence)
+    digest=lc._hash(proof)
+    qid=lc.lifecycle_review_task_id(LEAD,"spec_quote",gate["evidence_hash"])
+    sid="11111111-1111-4111-8111-111111111111"
+    context={"source_freshness":"verified_same_version","snapshot_sha256":"a"*64,
+             "governing_spec":{"health":"read_ok","revision":"test-v1"}}
+    common={"source_ref":"ashbelos:owner-console","source_fingerprint":"a"*64,"spec_revision":"test-v1",
+            "lead_id":LEAD,"stage":"spec_quote","lifecycle_base_evidence_hash":gate["evidence_hash"]}
+    artifact={"role":"independent_chatgpt_qa","outcome":"pass","lead_id":LEAD,"stage":"spec_quote",
+              "record_sha256":digest,"reviewed_at":stamp(9),"qa_task_id":qid,"qa_provider_response_id":"resp_test_qa",
+              "specialist_task_id":sid,"specialist_provider_response_id":"resp_test_specialist"}
+    content=json.dumps(artifact,sort_keys=True,ensure_ascii=False).encode()
+    sha=hashlib.sha256(content).hexdigest()
+    qref="drive:"+sha[:20]+"@"+sha
+    docs[sha[:20]]=content
+    specialist={"id":sid,"type":"business_event_ai_specialist","action":"engineering","agent_id":"asif_llm_engineering",
+                "status":"done","trace_id":"test-trace","model_used":"fixture-openai","completed_at":stamp(8),
+                "input_data":{**common},"output_data":{"task_id":sid,"status":"completed_stage_proposal_only",
+                "provider":"openai","model":"fixture-openai","provider_response_id":"resp_test_specialist",
+                "record_sha256":digest,"lifecycle_proof":proof}}
+    qa={"id":qid,"type":"business_event_ai_qa","action":"auditor","agent_id":"asif_llm_qa",
+        "status":"done","trace_id":"test-trace","model_used":"fixture-openai","completed_at":stamp(10),
+        "input_data":{**common,"record_sha256":digest},"output_data":{"task_id":qid,"status":"provider_checked",
+        "provider":"openai","model":"fixture-openai","provider_response_id":"resp_test_qa","passed":True,
+        "specialist_task_id":sid,"record_sha256":digest,"review_ref":qref,"reviewed_at":stamp(9)}}
+    def read(file_id,folder,budget,retain=False):
+        assert folder==target["folder_id"]
+        b=docs[file_id]
+        assert len(b)<=budget
+        return {"status":"read_ok","folder_verified":True,"version":"1","bytes":len(b),
+                "sha256":hashlib.sha256(b).hexdigest(),**({"content":b} if retain else {})}
+    return row,gate,target,context,qa,specialist,docs,read
+
+
+def test_stage_qa_requires_separate_persisted_exact_transition_and_documents():
+    from services.business_events import lifecycle as lc
+    row,gate,target,context,qa,specialist,docs,read=_stage_review_fixture()
+    validate=lambda q,s,c=context:lc.validate_stage_review_tasks(q,s,gate,c,lc._stamp(stamp(30)))
+    assert validate(None,specialist)["status"]=="blocked"
+    for key,value in (("status","failed"),("agent_id","asif_llm_engineering"),("id","generic-task")):
+        assert validate({**qa,key:value},specialist)["status"]=="blocked"
+    for key,value in (("provider","other"),("record_sha256","f"*64),("passed",False),
+                      ("provider_response_id","resp_test_specialist"),("reviewed_at",stamp(7))):
+        assert validate({**qa,"output_data":{**qa["output_data"],key:value}},specialist)["status"]=="blocked"
+    assert validate(qa,specialist,{**context,"snapshot_sha256":"c"*64})["status"]=="blocked"
+    review=validate(qa,specialist)
+    assert review["status"]=="stage_qa_trace_verified"
+    checked=lc.verify_stage_review_sources(review,target,read)
+    assert checked["status"]=="stage_review_sources_verified" and checked["verified_count"]==4
+    assert lc.verify_stage_review_sources(review,{**target,"lead_id":"OTHER"},read)["status"]=="blocked"
+    qfile=qa["output_data"]["review_ref"][6:].split("@")[0]
+    docs[qfile]=b'{"outcome":"pass"}'
+    assert lc.verify_stage_review_sources(review,target,read)["status"]=="blocked"
+
+
+def test_stage_writer_preserves_entire_row_and_recovers_uncertain_response_without_duplicates():
+    from services.business_events import lifecycle as lc
+    from services.integrations.lead_writeback import _write_lifecycle_once
+    row,gate,target,context,qa,specialist,docs,reader=_stage_review_fixture()
+    review=lc.validate_stage_review_tasks(qa,specialist,gate,context,lc._stamp(stamp(30)))
+    verified=lc.verify_stage_review_sources(review,target,reader)
+    assert verified["status"]=="stage_review_sources_verified"
+    values=[""]*44
+    for i,key in ((1,"סטטוס"),(7,"שם הלקוח"),(11,"סיכום ומעקב"),(12,"מזהה ליד"),
+                  (22,"מצב הצעת מחיר"),(23,"סכום הצעה"),(24,"קישור לתיקיית לקוח"),(25,"הערות / מעקב מקור")):
+        values[i]=row[key]
+    values[42]="existing unrelated field"
+    raw=values[:]
+    raw[42]="=FORMULA()"
+    original=(values[:],raw[:])
+    writes=[]
+    def read(): return values[:],raw[:]
+    def replace(old,new,expected):
+        assert read()==expected and old==values[25]
+        writes.append(new)
+        values[25]=raw[25]=new
+        raise TimeoutError("response lost after write")
+    def run(v=verified):return _write_lifecycle_once(read,replace,(857,LEAD,row["שם הלקוח"]),v,
+                                                     "canonical-sheet-fixture-id","a"*64,stamp(30))
+    assert run({"status":"blocked"})["status"]=="blocked" and not writes
+    receipt=run()
+    assert receipt["status"]=="verified" and receipt["source_readback_verified"]
+    assert receipt["crm_written"] and not receipt["write_response_verified"] and not receipt["financial_recognition"]
+    assert values[25].startswith(original[0][25]+"\n"+lc.MARKER)
+    assert (values[:25]+values[26:],raw[:25]+raw[26:])==(original[0][:25]+original[0][26:],original[1][:25]+original[1][26:])
+    assert run()["replayed"] and len(writes)==1
+    values[25]=raw[25]=original[0][25]
+    values[23]="changed amount"
+    assert run()["status"]=="blocked" and len(writes)==1

@@ -172,7 +172,11 @@ class TestOutreachIntelligence(unittest.TestCase):
         self.assertEqual(c, "linkedin_dm")
 
     def test_draft_first_contact_requires_approval(self):
-        d = self.first_contact(self._lead())
+        # This assertion is specifically about the deterministic default;
+        # learned templates have their own feedback-loop acceptance tests.
+        from unittest.mock import patch
+        with patch("skills.learning_skills.get_best_template", return_value=None):
+            d = self.first_contact(self._lead())
         self.assertTrue(d.requires_approval)
         self.assertIn("יוסי", d.body)
         self.assertEqual(d.language, "he")
@@ -331,12 +335,13 @@ class TestWebsiteGrowth(unittest.TestCase):
         s = self.seo(a)
         self.assertIsInstance(s.missing_city_pages, list)
         self.assertIsInstance(s.keyword_gaps, list)
-        self.assertGreater(len(s.missing_city_pages), 0)
+        self.assertEqual(s.missing_city_pages, [])
+        self.assertIsNone(s.local_seo_score)
 
     def test_content_gap_detection(self):
         a    = self.audit("https://example.com")
         gaps = self.gaps(a, "architects")
-        self.assertGreater(len(gaps), 0)
+        self.assertEqual(gaps, [])
         for g in gaps:
             self.assertTrue(g.topic)
             self.assertIn(g.priority, ("high", "medium", "low"))
@@ -344,8 +349,8 @@ class TestWebsiteGrowth(unittest.TestCase):
     def test_lead_capture_review_no_form(self):
         a  = self.audit("https://example.com")  # no form/phone/whatsapp
         lc = self.lc(a)
-        self.assertLess(lc.score, 50)
-        self.assertGreater(len(lc.missing_items), 0)
+        self.assertIsNone(lc.score)
+        self.assertEqual(lc.missing_items, [])
         self.assertGreater(len(lc.recommendations), 0)
 
     def test_landing_page_suggestions(self):
@@ -462,14 +467,16 @@ class TestLeadAcquisitionEngine(unittest.TestCase):
         self.assertEqual(result.duplicates, 0)
         self.assertGreater(len(result.work_queue), 0)
 
-    def test_process_inbound(self):
+    def test_process_inbound_cannot_write_legacy_local_crm(self):
         from engines.lead_acquisition_engine import process_inbound
         lead_id = process_inbound(
             lead_data={"name": "רחל כהן", "phone": "052-5555555",
                        "city": "ירושלים", "message": "מעוניינת בחלונות לבית"},
         )
         self.assertIsInstance(lead_id, str)
-        self.assertGreater(len(lead_id), 0)
+        self.assertEqual(lead_id,"")
+        from services.storage.repositories.lead_repo import LeadRepository
+        self.assertIsNone(LeadRepository().find_by_phone("052-5555555"))
 
     def test_website_analysis(self):
         from engines.lead_acquisition_engine import run_website_analysis

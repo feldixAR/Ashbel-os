@@ -663,12 +663,14 @@ class TestLeadAcquisition(unittest.TestCase):
     def setUp(self):
         self.c = _client()
 
-    def test_inbound_lead_via_http(self):
+    def test_unverified_legacy_inbound_blocked(self):
         r = self.c.post("/api/lead_ops/inbound",
                         json={"name": "נדב ישראלי", "phone": "0541234567",
                               "city": "פתח תקווה", "message": "מעוניין בחלון"},
                         headers=_AUTH)
-        self.assertIn(r.status_code, (200, 201))
+        self.assertEqual(r.status_code,410)
+        from services.storage.repositories.lead_repo import LeadRepository
+        self.assertIsNone(LeadRepository().find_by_phone("0541234567"))
 
     def test_lead_ops_queue(self):
         r = self.c.get("/api/lead_ops/queue", headers=_AUTH)
@@ -683,13 +685,13 @@ class TestLeadAcquisition(unittest.TestCase):
         self.assertEqual(r.status_code, 200)
 
     def test_process_inbound_engine(self):
-        """process_inbound engine function returns a lead with correct fields."""
+        """Legacy engine cannot save into local CRM even when directly called."""
         from engines.lead_acquisition_engine import process_inbound
         lead = process_inbound({
             "name": "Test Lead", "phone": "0501234567",
             "city": "Tel Aviv", "source_type": "test",
         })
-        self.assertTrue(lead is not None)
+        self.assertEqual(lead,"")
 
 
 # ═══════════════════════════════════════════════════════════════════════════════

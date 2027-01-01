@@ -103,3 +103,19 @@ def test_management_source_has_separate_opt_in(monkeypatch):
     monkeypatch.delenv("ASHBEL_MANAGEMENT_WRITEBACK_ENABLED", raising=False)
     assert write_review_note({"event_type": "source.snapshot", "source": "scheduled_management"},
                              {}, {})["reason"] == "management_writeback_disabled"
+
+
+def test_canonical_public_task_note_is_unique_across_days_and_readback(workbook):
+    rows, replace = workbook
+    task = {"id":"a"*64,"subject":"פרויקט בדיקה","owner":"מכירות","internal_due":"2030-04-01",
+            "source_url":"https://example.test/project","next_action":"בדיקת מפרט בלבד"}
+    def write(marker, task):
+        return _append_once(lambda: rows, replace, 12, "customer", "'תור עבודה'!A2:H2",
+                            marker, "reviewed", public_tasks=[task], public_tasks_only=True)
+    receipt=write("[event:one]",task)
+    assert receipt["status"]=="verified" and receipt["public_task_ids"]==[task["id"]]
+    assert write("[event:two]",{**task,"internal_due":"2030-04-02"})["replayed"]
+    replace.assert_called_once()
+    assert rows[1][5].count("[ashbel-public-review:"+task["id"]+"]")==1
+    assert "2030-04-01" in rows[1][5] and "2030-04-02" not in rows[1][5]
+    assert rows[1][1:5]==["action","date","open","owner"]

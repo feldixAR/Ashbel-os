@@ -157,8 +157,14 @@ def _read_values(spreadsheet_id: str, *, project_probe=False) -> dict:
     if before is None or not before.get("version") or not before.get("modifiedTime"):
         second_metadata, second_values = scan()
         return assemble_content_verified_snapshot(metadata, values, second_metadata, second_values)
-    after = get(drive_url, {"fields": "version,modifiedTime", "supportsAllDrives": "true"},
-                "drive_version_after", drive_token)
+    try:
+        after = get(drive_url, {"fields": "version,modifiedTime", "supportsAllDrives": "true"},
+                    "drive_version_after", drive_token)
+    except SourceReadError as exc:
+        if exc.code not in {"HTTP_401", "HTTP_403", "HTTP_404"}:
+            raise
+        second_metadata, second_values = scan()
+        return assemble_content_verified_snapshot(metadata, values, second_metadata, second_values)
     return assemble_snapshot(metadata, values, before, after)
 
 
@@ -213,13 +219,166 @@ def _waiting_status(status, action):
                 or re.match(r"^(להמתין|המתנה|לא לפנות)(?:$|[\s—–:.-])", str(action).strip()))
 
 
-def _scheduled_lead_followups(leads, work, today, fingerprint):
+def _contact_aliases(leads):
+    """Preserve legal entities; group only exact normalized contact identities.
+
+    No phones are shared with the AI, and a shared phone is ambiguity, not
+    evidence that two customers/companies are the same legal entity.
+    """
+    from services.integrations.verified_lead_intake import phone
+    groups = {}
+    for row in leads:
+        key = phone(row.get("טלפון"))
+        if key and row.get("מזהה ליד") and row.get("שם הלקוח"):
+            groups.setdefault(key, []).append({"id": row["מזהה ליד"],
+                "name": row["שם הלקוח"].splitlines()[0],
+                "range": f"'לידים'!A{row['_row']}:AE{row['_row']}"})
+    return {item["id"]: {"contact_identity_status": "ambiguous_shared_phone",
+                         "contact_aliases": aliases}
+            for aliases in groups.values() if len(aliases) > 1 for item in aliases}
+
+
+_LEAD_REF = re.compile(r"(?:^|\s)'?לידים'?!(?:[A-Z]+)?(\d+)\b")
+_CONTACT_ACTION = re.compile(
+    r"\b(?:לחייג|חיוג|להתקשר|התקשרות|לשוחח|לדבר|ליצור קשר|לפנות|"
+    r"חזרה מוסכמת|לתאם שיחה|לחזור (?:ללקוח|אליו|אליה|אל הלקוח|[^.;]{0,25}טלפונית)|וואטסאפ|ווטסאפ|"
+    r"לשלוח (?:הודעה|מייל|דוא[״\"]?ל)|מעקב מול הלקוח)\b|"
+    r"(?:^|[.;:\n])\s*(?:שתי |שלוש )?(?:שיחות|שיחת|שיחה)\s+")
+
+
+def _contact_action(action):
+    return bool(_CONTACT_ACTION.search(action or ""))
+
+
+def canonical_contact_permission(row):
+    from services.integrations.verified_lead_intake import contact_suppression_state
+    state=contact_suppression_state(row.get("סיכום ומעקב"))
+    if state=="revoked":
+        return "בוטלה"
+    if state=="review_hold":
+        return "לא לפנות עד בדיקת בעלים"
+    return row.get("הרשאת פנייה", "")
+
+
+def contact_permission_state(value, status="", verification=""):
+    """Exact recorded permission, not an inference from a phone or hot label."""
+    value = " ".join(str(value or "").strip().casefold().split())
+    status = str(status or "")
+    if re.search(r"בוטל|נשלל|לא מעוניי|לא לפנות|אסור לפנות|הסרה|revoked|opt.out|do not contact",
+                 value + " " + status, re.I):
+        return "blocked"
+    if (value in {"הסכמה מתועדת", "הסכמה מפורשת מתועדת", "הסכמה מאומתת לפנייה",
+                  "specific_consent_verified", "consent_verified"}
+            and not re.search(r"לא מאומת|לא אומת|טרם אומת|unverified", str(verification or ""), re.I)):
+        return "actionable"
+    return "needs_review"
+
+
+def _apply_contact_gate(item, today):
+    if (item.get("contact_identity_review") or item.get("disposition") == "completed"
+            or not _contact_action(item.get("recorded_action", item["action"]))):
+        return
+    gate = contact_permission_state(item.get("contact_permission"), item.get("status"),
+                                    item.get("verification_status"))
+    # Valid dated/verified source evidence is required even for manual recommendations.
+    if gate == "actionable" and (not item.get("due_date") or not item.get("evidence", {}).get("range")
+                                  or not item.get("evidence", {}).get("snapshot_sha256")):
+        gate = "needs_review"
+    item["contact_gate"] = gate
+    item["outreach_authorized"] = False
+    if gate == "actionable":
+        return
+    item.pop("phone", None)
+    item["recorded_action"] = item.get("recorded_action", item["action"])
+    item["kind"] = "internal"
+    if gate == "blocked":
+        item["disposition"] = "blocked"
+        item["blocked_reasons"].append("contact_permission_revoked")
+        item["action"] = "שמור את היסטוריית המעקב; אין לחדש פנייה או חיוג."
+    elif not item.get("overdue_review"):
+        item["action"] = "לאמת במקור הרשאת פנייה ספציפית ותנאי מעקב; ללא פנייה או חיוג."
+
+
+def _reconcile_shared_contact_actions(leads, followups, actions, today, aliases):
+    """One internal identity-review task per shared channel, never a merged CRM row.
+
+    Reconcile only contact-dependent activities. All original CRM rows, dates
+    and histories remain evidence; linked work participates by exact row ref.
+    """
+    by_row = {row["_row"]: row for row in leads}
+    by_id = {row["מזהה ליד"]: row for row in leads}
+    groups = {}
+    for item in [*actions, *followups]:
+        ids = ([item["lead_id"]] if item.get("source_type") == "lead_followup" else
+               [by_row[int(m.group(1))]["מזהה ליד"]
+                for m in _LEAD_REF.finditer(item["evidence"].get("source_reference", ""))
+                if int(m.group(1)) in by_row])
+        group_ids = {tuple(a["id"] for a in aliases[i]["contact_aliases"])
+                     for i in ids if i in aliases}
+        if not group_ids:
+            continue
+        item["contact_identity_status"] = "ambiguous_shared_phone"
+        item.pop("phone", None)
+        if not _contact_action(item.get("recorded_action", item["action"])):
+            continue
+        if item["disposition"] == "completed":
+            continue
+        if len(group_ids) != 1:
+            # A single work row linking several unrelated shared channels is
+            # not evidence of a contact assignment. Leave it held for review.
+            item["disposition"] = "blocked"
+            item["blocked_reasons"].append("ambiguous_shared_phone")
+            continue
+        key = next(iter(group_ids))
+        # A stale work entry cannot turn a closed/waiting lead into a call.
+        linked = [by_id[i] for i in ids if i in by_id]
+        if linked and all(_closed_status(r["סטטוס"]) or
+                          _waiting_status(r["סטטוס"], r["פעולה הבאה"]) for r in linked):
+            item["disposition"] = "waiting"
+        groups.setdefault(key, []).append(item)
+
+    suppressed = set()
+    for key, items in groups.items():
+        def rank(item):
+            actionable = item["disposition"] == "actionable" and not item["blocked_reasons"]
+            return (not actionable, item["disposition"] == "waiting",
+                    item.get("due_date") or "9999-12-31")
+        primary = min(items, key=rank)
+        # Keep the original work/lead activities as evidence, not as additional
+        # queue entries (including future dates and overdue reviews).
+        primary["contact_source_tasks"] = [
+            {k: item[k] for k in ("subject", "due", "due_date", "status", "history",
+                                   "disposition", "blocked_reasons", "evidence") if k in item}
+            | {"action": item.get("recorded_action", item["action"])}
+            for item in items]
+        primary.update(aliases[key[0]])
+        primary["contact_alias_records"] = [
+            {**alias, "recorded_due": by_id[alias["id"]].get("תאריך פעולה", ""),
+             "recorded_status": by_id[alias["id"]]["סטטוס"],
+             "recorded_action": by_id[alias["id"]]["פעולה הבאה"]}
+            for alias in primary["contact_aliases"]]
+        primary["recorded_action"] = primary.get("recorded_action", primary["action"])
+        primary["action"] = "לאמת פנימית זהות ערוץ משותף ושיוך לכל פרויקט, ללא פנייה או מיזוג רשומות."
+        primary["kind"] = "internal"
+        primary["contact_identity_review"] = True
+        primary["outreach_authorized"] = False
+        if primary.get("due_date") and primary["due_date"] < today.isoformat() and primary["disposition"] == "actionable":
+            primary["overdue_review"] = True
+        suppressed.update(id(item) for item in items if item is not primary)
+    actions[:] = [item for item in actions if id(item) not in suppressed]
+    followups[:] = [item for item in followups if id(item) not in suppressed]
+
+
+def _scheduled_lead_followups(leads, work, today, fingerprint, *, actions=None, aliases=None):
     """Project dated CRM activities once. The lower queue section is a formula view."""
+    aliases = _contact_aliases(leads) if aliases is None else aliases
     # A work item explicitly linked to a lead row for the same date supersedes
-    # its formula reminder. Never infer a link merely from a person's name.
-    linked = {(int(match.group(1)), _due_date(row["מועד"], today))
-              for row in work
-              for match in re.finditer(r"(?:^|\s)'?לידים'?!(?:[A-Z]+)?(\d+)\b", row["מקור"])}
+    # its formula reminder, except when contact review and project work differ.
+    # Never infer a link merely from a person's name.
+    linked = {}
+    for row in work:
+        for match in _LEAD_REF.finditer(row["מקור"]):
+            linked.setdefault((int(match.group(1)), _due_date(row["מועד"], today)), []).append(row)
     followups = []
     for row in leads:
         due = row.get("תאריך פעולה", "")
@@ -228,7 +387,10 @@ def _scheduled_lead_followups(leads, work, today, fingerprint):
         if not due or not subject or _closed_status(status):
             continue
         date = _due_date(due, today)
-        if date and (row["_row"], date) in linked:
+        same_day = linked.get((row["_row"], date), []) if date else []
+        if same_day and (row["מזהה ליד"] not in aliases or any(
+                _contact_action(task["פעולה נדרשת"]) == _contact_action(action)
+                for task in same_day)):
             continue
         disposition = "needs_review"
         if _waiting_status(status, action):
@@ -237,16 +399,52 @@ def _scheduled_lead_followups(leads, work, today, fingerprint):
             disposition = "future"
         elif date == today and action:
             disposition = "actionable"
+        overdue_review = bool(date and date < today and disposition == "needs_review")
+        # Do not silently bury an overdue promise. This is a sourced internal
+        # review task, not permission to place an overdue call or change date.
+        recorded_action = action
+        if overdue_review:
+            disposition = "actionable"
+            action = f"בדיקת מעקב באיחור ({date.isoformat()}): לאמת מה בוצע ולקבוע צעד הבא; ללא פנייה אוטומטית."
         followups.append({"subject": subject[0], "action": action, "due": due,
+                          **({"overdue_review": True, "recorded_action": recorded_action} if overdue_review else {}),
                           "due_date": date.isoformat() if date else None,
                           "owner": "", "status": status, "source_type": "lead_followup",
                           "lead_id": row["מזהה ליד"], "phone": row.get("טלפון", ""), "kind": "customer",
                           "history": row["סיכום ומעקב"], "disposition": disposition,
-                          "contact_permission": row.get("הרשאת פנייה", ""),
+                          "contact_permission": canonical_contact_permission(row),
                           "verification_status": row.get("סטטוס אימות מקור", ""),
                           "blocked_reasons": [], "evidence": {
                               "range": f"'לידים'!A{row['_row']}:AE{row['_row']}",
                               "snapshot_sha256": fingerprint}})
+    _reconcile_shared_contact_actions(leads, followups, actions if actions is not None else [],
+                                      today, aliases)
+    # Apply after alias reconciliation, so the single internal identity review
+    # survives even when a contact permission is absent or revoked.
+    by_row = {row["_row"]: row for row in leads}
+    for item in followups:
+        _apply_contact_gate(item, today)
+    for item in actions or []:
+        if item.get("contact_identity_review") or not _contact_action(item.get("recorded_action", item["action"])):
+            continue
+        linked_rows = [by_row[int(m.group(1))]
+                       for m in _LEAD_REF.finditer(item["evidence"].get("source_reference", ""))
+                       if int(m.group(1)) in by_row]
+        if not linked_rows and item.get("kind") != "customer":
+            continue
+        item["blocked_reasons"] = item.get("blocked_reasons", [])
+        if len(linked_rows) == 1:
+            row = linked_rows[0]
+            item["contact_permission"] = canonical_contact_permission(row)
+            item["verification_status"] = row.get("סטטוס אימות מקור", "")
+            if _closed_status(row["סטטוס"]) or _waiting_status(row["סטטוס"], row["פעולה הבאה"]):
+                item["disposition"] = "waiting"
+            if (contact_permission_state(item["contact_permission"], row["סטטוס"], item["verification_status"]) == "blocked"
+                    and item["contact_permission"]!="לא לפנות עד בדיקת בעלים"):
+                item["contact_permission"] = "בוטלה"
+        else:
+            item["contact_permission"] = ""
+        _apply_contact_gate(item, today)
     return followups
 
 
@@ -282,6 +480,14 @@ def _dashboard_metrics(rows, fingerprint):
                        "ref": f"לוח בקרה!A{n}:C{n}"}
     if set(result) != set(_DASHBOARD_METRICS.values()):
         return {"status": "not_verified", "metrics": {}}
+    # Optional row: retain owner-time evidence without making older source schemas invalid.
+    owner_time = [(n, r) for n, r in enumerate(rows[3:], 4)
+                  if r and r[0] == "זמן בעלים בפועל לשבוע"]
+    if len(owner_time) == 1:
+        n, r = owner_time[0]
+        if len(r) >= 3 and r[1] and r[2]:
+            result["owner_time"] = {"label": r[0], "value": str(r[1]), "basis": str(r[2]),
+                                    "ref": f"לוח בקרה!A{n}:C{n}"}
     # A fresh fetch does not make historical accounting figures current.
     stamp = re.search(r"נכון ל[־-]?(\d{2}\.\d{2}\.\d{4})", str(rows[1][0])) if rows[1] else None
     channels = {}
@@ -326,13 +532,21 @@ def interpret_snapshot(payload: dict, spreadsheet_id: str, fetched_at: str) -> d
     fingerprint = (payload["snapshot_sha256"] if coverage else
                    hashlib.sha256(json.dumps(ranges, ensure_ascii=False,
                                              sort_keys=True).encode()).hexdigest())
-    from services.business_events.lifecycle import canonical_lifecycle
+    from services.business_events.lifecycle import canonical_lifecycle, lifecycle_document_manifest, lifecycle_review_target
     lifecycle_by_lead = {}
+    lifecycle_document_manifests = {}
+    lifecycle_review_targets = {}
     if coverage:
         for row in leads:
             gate = canonical_lifecycle(row, spreadsheet_id, fingerprint, fetched_at, snapshot_complete=True)
             if gate.get("lead_id"):
                 lifecycle_by_lead[gate["lead_id"]] = gate
+                target = lifecycle_review_target(row, gate)
+                if target:
+                    lifecycle_review_targets[gate["lead_id"]] = target
+                manifest = lifecycle_document_manifest(row, fetched_at, gate)
+                if manifest:
+                    lifecycle_document_manifests[gate["lead_id"]] = manifest
     pilot = _pilot_gate(ranges[2].get("values", []) if len(ranges) == 3 else [], fingerprint)
     decisions, actions = [], []
     capacity_blocked = False
@@ -375,7 +589,7 @@ def interpret_snapshot(payload: dict, spreadsheet_id: str, fetched_at: str) -> d
                         "due": row["מועד"], "due_date": due_date.isoformat() if due_date else None,
                         "owner": row["אחראי"], "status": status, "kind": kind,
                         "disposition": disposition, "evidence": evidence,
-                        "history": row["הקשר ומידע חשוב"] if kind in {"customer", "supplier"} else ""})
+                        "history": row["הקשר ומידע חשוב"] if kind in {"customer", "supplier"} or re.search(r"הזדמנות|בדיקת היתכנות", row["נושא / לקוח"]) else ""})
     # Read-only facts retain source wording. Neither a proposal amount nor draft
     # approval proves a sent message, accepted contract, collection or commission.
     proposal_rows = [row for row in leads if row.get("מצב הצעת מחיר", "").strip()
@@ -420,12 +634,27 @@ def interpret_snapshot(payload: dict, spreadsheet_id: str, fetched_at: str) -> d
                 action["disposition"] = "waiting"
             elif pilot["state"] == "ready_for_review" and action["disposition"] == "actionable":
                 action["action"] = "לאמת אסמכתאות, רווח ותזרים בפיילוט ולהביא להכרעת מנכ״ל."
+    contact_aliases = _contact_aliases(leads)
     prospect_records = [
         {"id": row["מזהה ליד"], "name": row["שם הלקוח"].splitlines()[0],
          "area": row.get("אזור ויישוב", ""), "city": row.get("יישוב מקור", ""),
          "status": row["סטטוס"], "stage": row.get("שלב בנייה", ""),
          "work_type": row.get("סוג עבודה שזוהה", ""),
          "relevance": row.get("דירוג רלוונטיות", ""),
+         "source_url": row.get("קישור למקור", ""),
+         "source_category": row.get("קטגוריית מקור", ""),
+         "external_source_key": row.get("מפתח מקור חיצוני", ""),
+         "recorded_need": row.get("מה ביקש", ""),
+         "source_published_date": row.get("תאריך פרסום מקור", ""),
+         "source_history": row.get("סיכום ומעקב", ""),
+         "recorded_next_action": row.get("פעולה הבאה", ""),
+         "recorded_followup": row.get("תאריך פעולה", ""),
+         "recorded_last_contact": row.get("תאריך שיחה אחרונה", ""),
+         "contact_permission": canonical_contact_permission(row),
+         "source_verification_status": row.get("סטטוס אימות מקור", ""),
+         **contact_aliases.get(row["מזהה ליד"], {}),
+         **({"reply_receipts": re.findall(r"\[ashbel-wa-reply:[0-9a-f]{64}\]", row.get("סיכום ומעקב",""))}
+            if "[ashbel-wa-reply:" in row.get("סיכום ומעקב","") else {}),
          "range": f"'לידים'!A{row['_row']}:AE{row['_row']}"}
         for row in leads if row["מזהה ליד"] and row["שם הלקוח"]
     ]
@@ -454,9 +683,12 @@ def interpret_snapshot(payload: dict, spreadsheet_id: str, fetched_at: str) -> d
             "source_coverage": coverage,
             "spreadsheet_id": spreadsheet_id,
             "snapshot_sha256": fingerprint, "lead_count": len(leads), "work_count": len(work),
-            "lead_followups": _scheduled_lead_followups(leads, work, today, fingerprint),
+            "lead_followups": _scheduled_lead_followups(leads, work, today, fingerprint,
+                                                        actions=actions, aliases=contact_aliases),
             "prospect_records": prospect_records,
             "lifecycle_by_lead": lifecycle_by_lead,
+            "lifecycle_document_manifests": lifecycle_document_manifests,
+            "lifecycle_review_targets": lifecycle_review_targets,
             "proposal_lead_facts": lead_facts, "proposal_lead_facts_limit": 25,
             "proposal_lead_facts_total": len(proposal_rows),
             "proposal_lead_facts_truncated": max(0, len(proposal_rows) - len(lead_facts)),
@@ -552,12 +784,19 @@ def context_plan(context: dict, *, limit: int | None = 10) -> dict:
                  if a.get("disposition") == "actionable" and not a.get("blocked_reasons")
                  and a.get("kind") in {"customer", "supplier", "internal"}]
     available.sort(key=lambda a: (
-        0 if a["kind"] == "customer" and a.get("due_date") else
-        1 if context["capacity_state"] != "confirmed" and a["kind"] == "supplier" else 2,
+        0 if a["kind"] == "customer" and a.get("due_date") and not a.get("overdue_review") else
+        1 if a.get("overdue_review") else
+        2 if context["capacity_state"] != "confirmed" and a["kind"] == "supplier" else 3,
         a.get("due_date") or "9999-12-31"))
-    if available and available[0]["kind"] == "customer" and available[0].get("due_date"):
+    overdue = [item for item in available if item.get("overdue_review")]
+    if available and available[0].get("contact_identity_review"):
+        top = "לאמת תחילה את זהות הערוץ המשותף ושיוכו לפרויקטים; ללא פנייה."
+    elif available and available[0]["kind"] == "customer" and available[0].get("due_date"):
         top = "לבחון תחילה חזרת לקוח מתוארכת לפי ההרשאה והתנאי הרשומים; ללא פנייה אוטומטית."
+    if overdue:
+        top += f" {len(overdue)} מעקבים באיחור דורשים בירור פנימי; אין לשנות מועד או לבצע פנייה ללא אישור."
     return {"business_context": context, "top_action": top,
-            "priority_items": available[:limit],
+            "priority_items": available[:limit], "overdue_review_count": len(overdue),
             "recommendations_only": True}
+
 

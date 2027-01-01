@@ -404,7 +404,7 @@ def test_supplier_event_resolves_existing_procurement_work_item_only(monkeypatch
 def test_owner_discovers_crm_candidates_without_using_call_queue_or_writing(monkeypatch):
     from flask import Flask
     from api.routes import owner_chat
-    from routing.model_router import model_router
+    from services.business_events import openai_responses
 
     source = context()
     base = dict(name="מועמד לדוגמה", area="מרכז", city="רעננה", stage="שלד",
@@ -416,7 +416,7 @@ def test_owner_discovers_crm_candidates_without_using_call_queue_or_writing(monk
     monkeypatch.setattr(owner_chat, "load_business_context", lambda: source)
     monkeypatch.setenv("ASHBEL_CRM_WRITEBACK_SOURCE", "owner_internal")
     model = Mock(side_effect=['{"intent":"calls"}', '{"intent":"prospecting","areas":["רעננה"]}'])
-    monkeypatch.setattr(model_router, "call_model", model)
+    monkeypatch.setattr(openai_responses, "invoke_owner", model)
     with Flask(__name__).app_context():
         calls, _ = owner_chat.respond("איזה טלפונים כבר ממתינים לי בתור?", {})
         leads, status = owner_chat.respond("תוציא מהמאגר כמה הזדמנויות לחלונות ברעננה", {})
@@ -450,7 +450,8 @@ def test_daily_management_review_uses_durable_event_and_no_owner_spoof(monkeypat
     assert stored["source"] == "scheduled_management"
     assert stored["source_ref"] == "synthetic"
     assert stored["output"]["independent_auditor"]["passed"]
-    assert stored["output"]["ai_specialists"]["status"] == "disabled"
+    assert stored["output"]["ai_specialists"]["status"] == "not_applicable"
+    assert stored["output"]["ai_specialists"]["reason"] == "subscription_review_no_exact_phase1_packet"
     assert set(stored["output"]["departments"]) == {
         "sales", "finance", "pmo", "knowledge", "engineering",
         "procurement", "pricing", "operations", "strategy"}
@@ -557,7 +558,8 @@ def test_management_full_role_coverage_with_hot_return_supplier_and_marketing_ho
     assert out["departments"]["marketing"]["missing"] == ["marketing_release"]
     assert out["ceo_decision"]["priority_items"][0]["subject"] == "synthetic hot return"
     assert out["independent_auditor"]["passed"]
-    assert out["ai_specialists"]["status"] == "disabled" and not out["external_execution"]
+    assert out["ai_specialists"]["status"] == "not_applicable" and not out["external_execution"]
+    assert out["ai_specialists"]["reason"] == "subscription_review_no_exact_phase1_packet"
     with get_session() as s:
         tasks = s.query(TaskModel).filter_by(trace_id=result["trace_id"]).all()
         assert {t.action for t in tasks} == set(ROLES)
@@ -622,7 +624,8 @@ def test_existing_poll_consumes_explicit_project_review_once_with_persisted_role
     out = stored["output"]
     assert stored["source_event_id"] == f"project-review:{rid}"
     assert out["independent_auditor"]["passed"] and not out["external_execution"]
-    assert out["ai_specialists"]["reason"] == "project_review_model_budget_not_authorized"
+    assert out["ai_specialists"]["reason"] == "subscription_review_no_exact_phase1_packet"
+    assert out["ai_specialists"]["railway_inference_calls"] == 0
     assert writes[0]["project_request_id"] == rid
     assert writes[0]["trace_id"] == outcome["trace_id"]
     with get_session() as session:
@@ -864,13 +867,12 @@ def test_owner_specialist_provider_receipts_and_bounded_latency(monkeypatch):
     from services.business_events import ai_specialists as specialists
     from services.storage.models.base import new_uuid
 
-    # The historical alias routes through the tested call boundary; the actual
-    # live legacy transport is denied separately by the access regression.
-    monkeypatch.setenv("ASHBEL_SPECIALIST_PROVIDER", "anthropic")
+    # Offline fixture of the supported provider adapter; no SDK/network call.
+    monkeypatch.setenv("ASHBEL_SPECIALIST_PROVIDER", "openai")
     calls = []
     formats = []
 
-    def fake_receipt(model, system, prompt, max_tokens, **options):
+    def fake_receipt(role, system, prompt, max_tokens, **options):
         calls.append(options["timeout"])
         formats.append((max_tokens, {"type": "json_schema",
                                      "schema": options["output_schema"]}))
@@ -881,14 +883,14 @@ def test_owner_specialist_provider_receipts_and_bounded_latency(monkeypatch):
                       "missing": ["אישור"], "evidence_index": 1}
             receipt = "fixture-specialist-receipt"
         answer = routing_module.ProviderText(json.dumps(output))
-        answer.actual_model = model.model_id
+        answer.actual_model = "fixture-model"
         answer.provider = "fixture"
         answer.provider_response_id = receipt
         answer.stop_reason = "end_turn"
         answer.measured_usage = {"input_tokens": 10, "output_tokens": 6}
         return answer
 
-    monkeypatch.setattr(routing_module.model_router, "call_model", fake_receipt)
+    monkeypatch.setattr("services.business_events.openai_responses.invoke", fake_receipt)
     event = {"id": new_uuid(), "source_ref": "ashbelos:owner-console"}
     trace_id = new_uuid()
     deadline = time.monotonic() + 90
@@ -950,16 +952,16 @@ def test_truncated_provider_response_never_becomes_verified_advice(monkeypatch):
     from types import SimpleNamespace
     from services.business_events import ai_specialists as specialists
     routing_module = importlib.import_module("routing.model_router")
-    monkeypatch.setenv("ASHBEL_SPECIALIST_PROVIDER", "anthropic")
+    monkeypatch.setenv("ASHBEL_SPECIALIST_PROVIDER", "openai")
     result = routing_module.ProviderText('{"role":"sales"}')
     result.actual_model = "fixture-model"
-    result.provider = "anthropic"
+    result.provider = "fixture"
     result.provider_response_id = "fixture-truncated"
     result.measured_usage = {"output_tokens": 480}
     result.stop_reason = "max_tokens"
-    monkeypatch.setattr(routing_module.model_router, "call_model", Mock(return_value=result))
+    monkeypatch.setattr("services.business_events.openai_responses.invoke", Mock(return_value=result))
     with pytest.raises(specialists.IncompleteProviderOutput) as e:
-        specialists._invoke_model("claude_haiku", "system", "prompt", structured=True)
+        specialists._invoke_model("specialist_review", "system", "prompt", structured=True)
     assert e.value.trace["provider_response_id"] == "fixture-truncated"
     assert e.value.trace["stop_reason"] == "max_tokens"
 
@@ -990,3 +992,406 @@ def test_qa_separately_rejects_false_ceo_dependency_without_rejecting_good_advic
     assert result["passed"] is True and result["ceo_passed"] is False
     assert result["ceo_draft_sha256"] == "digest"
     assert qa_model.call_args.kwargs["draft_review"] is True
+
+
+def test_native_coordination_retry_reuses_verified_completed_tasks_and_keeps_audit_gate():
+    eid = rt.ingest_event(envelope('native-council-retry'))['id']
+    clock = dt.datetime.now(dt.timezone.utc)
+    original = rt._run_role
+    first_failure = True
+
+    def dispatch(role, event, ctx, trace_id, previous=None):
+        nonlocal first_failure
+        if role == 'finance' and first_failure:
+            first_failure = False
+            raise RuntimeError("private exception must not be exposed")
+        return original(role, event, ctx, trace_id, previous)
+
+    with patch.object(rt, '_run_role', side_effect=dispatch) as invoke:
+        first = rt.process_event(eid, context=context(), clock=clock)
+        assert first['status'] == 'retry'
+        checkpoint = rt.get_event(eid)['output']['coordination_checkpoint']
+        completed = checkpoint['completed']
+        assert 'sales' in completed and 'finance' not in completed
+        assert 'private exception' not in json.dumps(checkpoint)
+        assert rt.get_event(eid)['output']['external_execution'] is False
+        invoke.reset_mock()
+        second = rt.process_event(eid, context=context(), clock=clock+dt.timedelta(minutes=10))
+        assert second['status'] == 'analyzed'
+        out = rt.get_event(eid)['output']
+        assert set(out['coordination']['reused_roles']) == set(completed)
+        assert all(out['departments'][r]['task_id'] == result['task_id']
+                   for r, result in completed.items())
+        assert not set(completed) & {c.args[0] for c in invoke.call_args_list}
+        assert out['independent_auditor']['passed'] is True
+        assert out['coordination']['ai_recommendations_revised'] is False
+        assert any(q['from_role'] == 'finance' and q['to_role'] == 'sales'
+                   for q in out['coordination']['consultations'])
+        assert out['external_execution'] is False
+
+
+def test_native_coordination_rejects_changed_context_checkpoint():
+    eid = rt.ingest_event(envelope('native-council-changed'))['id']
+    clock = dt.datetime.now(dt.timezone.utc)
+    original = rt._run_role
+
+    def fail_finance(role, event, ctx, trace_id, previous=None):
+        if role == 'finance':
+            raise RuntimeError("synthetic failure")
+        return original(role, event, ctx, trace_id, previous)
+
+    with patch.object(rt, '_run_role', side_effect=fail_finance):
+        assert rt.process_event(eid, context=context(), clock=clock)['status'] == 'retry'
+    saved = rt.get_event(eid)['output']['coordination_checkpoint']['completed']
+    changed = context()
+    changed['capacity_state'] = 'confirmed'
+    result = rt.process_event(eid, context=changed, clock=clock+dt.timedelta(minutes=10))
+    assert result['status'] == 'analyzed'
+    out = rt.get_event(eid)['output']
+    assert out['coordination']['reused_roles'] == []
+    assert all(out['departments'][r]['task_id'] != saved[r]['task_id'] for r in saved)
+
+
+@pytest.mark.parametrize("verified", [True, False])
+def test_ceo_result_carries_deliberation_handoff_without_claiming_new_decision(monkeypatch, verified):
+    # Historical provider is deliberately unavailable under spec 1.21. A
+    # no-current-material event must not fabricate a model decision, even if
+    # an old provider stub is available. General positive receipt flow is
+    # covered in test_general_subscription_review.py.
+    from services.business_events import ai_specialists
+    provider=Mock(return_value={"status":"qa_verified_advice_only" if verified else "unverified"})
+    monkeypatch.setattr(ai_specialists,"run_for_owner_review",provider)
+    source=context()
+    event=envelope("deliberation-handoff")
+    event.update(event_type="source.snapshot",source_ref="ashbelos:owner-console",
+        facts={"review_scope":"portfolio","snapshot_sha256":source["snapshot_sha256"]})
+    eid=rt.ingest_event(event)["id"]
+    assert rt.process_event(eid,context=source)["status"]=="analyzed"
+    out=rt.get_event(eid)["output"]
+    assert out["ai_specialists"]["reason"]=="subscription_review_no_exact_phase1_packet"
+    assert out["ai_specialists"]["railway_inference_calls"]==0
+    assert "department_deliberation" not in out["ceo_decision"]
+    assert out["source_writeback"]["status"]=="not_attempted" and not out["external_execution"]
+    provider.assert_not_called()
+
+
+def test_scheduled_goal_review_persists_once_and_qa_rejects_invented_profit(monkeypatch):
+    """Existing durable management event, source record only; no business writes."""
+    from scheduler.management_review import run_management_review
+    from services.business_events.departments import DepartmentExpert
+    monkeypatch.setenv("ASHBEL_AI_SPECIALISTS_ENABLED", "false")
+    source = context()
+    source.update(spreadsheet_id="synthetic", fetched_at="2026-12-27T07:30:00+02:00",
+                  as_of_date_il="2026-12-27", source_freshness="verified_same_version",
+                  source_version="10", marketing_paused=True,
+                  governing_spec={"health": "read_ok", "revision": "v1.14",
+                                  "text": "שגרת עבודה להשגת היעד העסקי 31.12.2026 15.2.2027 10.5.2027 100,000"},
+                  source_coverage={name: {"sha256": "digest", "range_count": 2}
+                                   for name in ("לידים", "תור עבודה", "לוח בקרה")},
+                  lead_review={"identified_records": 859, "active_unclosed_records": 1,
+                               "missing_next_action": 0, "missing_followup_date": 0,
+                               "dated_due_today": 0, "dated_overdue": 0})
+    source["actions"][0]["evidence"]["snapshot_sha256"] = source["snapshot_sha256"]
+    source["actions"][0]["owner"] = "רכש"
+    source["dashboard_metrics"] = {
+        "status": "source_recorded_only", "snapshot_sha256": source["snapshot_sha256"],
+        "reported_date": "02.12.2026", "metrics": {
+            "records": {"value": "859", "basis": "מזהים", "ref": "לוח בקרה!A4:C4"},
+            "actual_profit": {"value": "לא ידוע", "basis": "אין אסמכתאות", "ref": "לוח בקרה!A13:C13"},
+            "monthly_profit_target": {"value": "100,000", "basis": "יעד", "ref": "לוח בקרה!A18:C18"}}}
+    receipt = run_management_review(source)
+    stored = rt.get_event(receipt["event_id"])
+    out = stored["output"]
+    progress = out["ceo_decision"]["goal_progress"]
+    assert receipt["status"] == "review_required"
+    assert receipt["goal_review"]["status"] == "baseline_evidence_required"
+    assert receipt["goal_review"]["profit_gap_ils"] is None
+    assert progress["weekly_review"]["metrics"]["actual_profit"]["state"] == "missing"
+    assert len(progress["daily_priorities"]) == 1
+    assert out["independent_auditor"]["passed"] and not out["external_execution"]
+    replay = run_management_review(source)
+    assert replay["duplicate"] and replay["event_id"] == receipt["event_id"]
+    assert replay["goal_review"] == receipt["goal_review"]
+    plan = receipt["daily_work_plan"]
+    assert plan["readback_verified"] and plan["qa_passed"]
+    assert plan["business_execution_verified"] is False
+    assert plan["status"] == "source_bound_internal_plan"
+    assert len(plan["actions"]) == 1 and plan["actions"][0]["execution"] == "internal_review_only"
+    assert all(r["status"] == "live_readback_unverified" for r in plan["channel_readiness"].values())
+    assert replay["daily_work_plan"] == plan
+    assert receipt["business_acceptance"] is False
+    assert rt.get_event(receipt["event_id"])["output"]["ceo_decision"]["goal_progress"] == progress
+    # Browser not involved: consecutive scheduled occurrences and replay.
+    for day in (28, 29, 30, 31):
+        later = {**source, "fetched_at": f"2026-12-{day}T07:30:00+02:00", "as_of_date_il":f"2026-12-{day}"}
+        next_receipt = run_management_review(later)
+        assert next_receipt["event_id"] != receipt["event_id"]
+        assert next_receipt["daily_work_plan"]["date"] == later["as_of_date_il"]
+        assert next_receipt["source_comparison"]["state"] == "compared"
+        assert next_receipt["business_acceptance"] is False
+        assert run_management_review(later)["duplicate"]
+    from copy import deepcopy
+    forged = deepcopy(out["ceo_decision"])
+    forged["goal_progress"]["monthly_profit_actual_ils"] = 50000
+    audit = DepartmentExpert("auditor").analyze(stored, source, {
+        "departments": out["departments"], "ceo_decision": forged})
+    assert not audit["passed"] and "goal_progress_evidence_mismatch" in audit["violations"]
+
+
+
+def test_canonical_reply_note_to_existing_department_review_and_audit():
+    from services.integrations.verified_lead_intake import (
+        HEADERS, BUSINESS_PHONE, record_reply, register_reply_review)
+    from services.integrations.business_source import interpret_snapshot, WORK_HEADERS
+
+    row=[""]*len(HEADERS)
+    row[1]="מעקב"; row[7]="לקוח סינתטי"; row[11]="היסטוריה קיימת"
+    row[12]="BIL-TEST-101"; row[15]="0500000001"
+    rows=[list(HEADERS),row]
+    receipt={"id":"synthetic-signed-reply","sender":"972500000001","channel":"whatsapp",
+             "display_phone":BUSINESS_PHONE,"verified":True,"body":"synthetic reply requesting plans"}
+    writes=[]
+    def replace(n,old,new,expected):
+        assert rows[n-1]==expected
+        assert rows[n-1][11]==old
+        rows[n-1][11]=new
+        writes.append(n)
+        return True
+    def save():
+        result=record_reply(receipt,row[12],"בקשת תוכניות לבדיקה",lambda:rows,replace)
+        return register_reply_review(result,"synthetic-sheet-id",rt.ingest_event,rt.get_event)
+    first=save()
+    assert first["review_event_readback_verified"] and first["crm_written"]
+    second=save()
+    assert second["review_event_id"]==first["review_event_id"] and second["replayed"]
+    assert len(writes)==1
+    payload={"valueRanges":[{"values":[list(HEADERS[:31]),row[:31]]},
+             {"values":[list(WORK_HEADERS),["ספק סינתטי","הכשרת ספק","2026-11-16","טרם הוכשרה חלופה","בעלים","","fixture","תפעול"],["מעקבי לידים"]]}]}
+    context=interpret_snapshot(payload,"synthetic-sheet-id","2026-11-16T12:00:00+00:00")
+    result=rt.process_event(first["review_event_id"],context=context)
+    assert result["status"]=="analyzed"
+    out=rt.get_event(first["review_event_id"])["output"]
+    assert out["external_execution"] is False
+    assert out["independent_auditor"]["passed"]
+    assert out["ceo_decision"]["requires_owner_approval"] is True
+    assert out["ceo_decision"]["next_action"]["verified_reply_lead"]["lead_id"]==row[12]
+    assert out["departments"]["sales"]["verified_reply_lead"]["receipt"]==first["marker"]
+    assert out["departments"]["finance"]["financial_truth"]["collected_ils"] is None
+    assert out["ai_specialists"]["status"] in {"not_applicable","disabled"}
+    with get_session() as session:
+        tasks=session.query(TaskModel).filter_by(trace_id=result["trace_id"]).all()
+        assert {t.action for t in tasks} == set(out["departments"]) | {"auditor"}
+    from services.integrations.verified_lead_intake import prepare_reply_approval
+    from services.storage.repositories.approval_repo import ApprovalRepository
+    draft=prepare_reply_approval(receipt,row[12],"טיוטה לידיעת הבעלים",rows,rt.get_event(first["review_event_id"]))
+    assert draft["status"]=="draft_ready" and not draft["sent_outreach"]
+    repo=ApprovalRepository()
+    approval=repo.create_canonical_reply_draft(draft["details"])
+    assert repo.create_canonical_reply_draft(draft["details"]).id==approval.id
+    assert approval.status=="pending"
+    approved=repo.resolve(approval.id,status="approved",resolved_by="synthetic_owner")
+    assert approved.status=="approved" and approved.details["draft_body"]==draft["details"]["draft_body"]
+    # The independent reviewer must reject a source from which the marker vanished.
+    from services.business_events.departments import DepartmentExpert
+    context["prospect_records"][0].pop("reply_receipts")
+    verdict=DepartmentExpert("auditor").analyze(rt.get_event(first["review_event_id"]),context,
+        {"departments":out["departments"],"ceo_decision":out["ceo_decision"]})
+    assert not verdict["passed"]
+
+
+
+def test_verified_rfq_internal_task_is_persisted_once(monkeypatch):
+    from flask import Flask
+    import hashlib
+    from api.routes import owner_chat
+    from services.business_events import openai_responses
+    from engines.lead_acquisition_engine import review_public_opportunities
+    from tests.test_public_opportunities import SIGNAL, AREA, context as research_context
+    day=dt.date(2026,12,29)
+    s={**SIGNAL,"kind":"aluminum_rfq","deadline":"2027-01-05",
+       "evidence_text":SIGNAL["evidence_text"]+" מכרז אלומיניום חלונות ותריסים 22 דירות עד 2027-01-05",
+       "contact_route":"vendor_portal","contact_page_url":SIGNAL["source_url"],
+       "contact_evidence":"פרויקט בדיקה רכש ספקים"}
+    digest=hashlib.sha256(json.dumps(s,ensure_ascii=False,sort_keys=True).encode()).hexdigest()
+    source={**context(),**research_context()}
+    result=review_public_opportunities(source,[s],AREA,today=day,consulted_urls={s["source_url"]},
+        source_checks={digest:{"status":"verified_current_page","source_url":s["source_url"],
+            "checked_at":"2026-12-29T09:00:00+00:00","contact_route_verified":True,
+            "contact_page_url":s["source_url"]}})
+    task=result["candidates"][0]["internal_task"]
+    monkeypatch.setenv("ASHBEL_OPENAI_PILOT_RESEARCH_ENABLED","true")
+    monkeypatch.setenv("ASHBEL_OPPORTUNITY_AREAS",AREA[0])
+    scan=Mock(return_value=result)
+    monkeypatch.setattr(openai_responses,"screen_live_opportunities",scan)
+    data=envelope("synthetic-verified-rfq")
+    data.update(event_type="source.snapshot",source_ref="ashbelos:owner-console",
+                facts={"review_scope":"prospecting","snapshot_sha256":source["snapshot_sha256"],"areas":AREA})
+    event_id=rt.ingest_event(data)["id"]
+    assert rt.process_event(event_id,context=source)["status"]=="analyzed"
+    out=rt.get_event(event_id)["output"]
+    assert out["ceo_decision"]["public_opportunity_tasks"]==[task]
+    assert out["source_writeback"]["status"]=="not_attempted"
+    assert out["external_execution"] is False
+    assert rt.process_event(event_id,context=source)["status"]=="not_claimed"
+    assert rt.get_event(event_id)["output"]["ceo_decision"]["public_opportunity_tasks"]==[task]
+    scan.assert_called_once()
+
+
+def test_previous_public_review_due_survives_days_and_ignores_unverified_history():
+    """Persisted canonical event readback, not new task storage."""
+    task_id="b"*64
+    for day,passed in (("2030-04-01",True),("2030-04-02",True),("2030-04-03",False)):
+        event=envelope("daily-plan:"+day)
+        event.update(source="scheduled_management",event_type="source.snapshot")
+        ident=rt.ingest_event(event)["id"]
+        with get_session() as db:
+            row=db.get(BusinessEventModel,ident)
+            row.status="analyzed"
+            row.output={"source_fingerprint":"fixture-source",
+                "independent_auditor":{"passed":True},
+                "public_opportunity_research":{"canonical_snapshot_sha256":"fixture-source",
+                    "projection_audit":{"passed":passed}},
+                "ceo_decision":{"public_opportunity_tasks":[{"id":task_id if passed else "c"*64,
+                                                             "internal_due":day}]}}
+    assert rt._previous_public_task_dates("2030-04-05")=={task_id:"2030-04-01"}
+
+def test_explicit_project_prospecting_on_friday_uses_all_axes_without_authorizing_writes(monkeypatch, caplog):
+    from scheduler.management_review import PROJECT_SUBJECT, run_management_review
+    from services.integrations import business_source, governing_spec
+    from services.business_events import openai_responses
+    rid = "d" * 32
+    friday = dt.datetime(2027,1,1,8,tzinfo=dt.timezone.utc)
+    monkeypatch.setattr(rt, "now", lambda: friday)
+    monkeypatch.setenv("ASHBEL_OPENAI_PILOT_RESEARCH_ENABLED", "true")
+    monkeypatch.setenv("ASHBEL_OPPORTUNITY_AREAS", "אריאל,פתח תקווה")
+    monkeypatch.setenv("ASHBEL_PROJECT_REVIEW_WRITE_REQUEST_ID", rid)
+    monkeypatch.setenv("ASHBEL_AI_SPECIALISTS_ENABLED", "false")
+    source = context()
+    source.update(spreadsheet_id="synthetic", fetched_at=friday.isoformat(),
+        as_of_date_il="2027-01-01", source_freshness="verified_same_version", source_version="10",
+        source_coverage={name: {"sha256":"digest","range_count":2}
+                         for name in ("לידים","תור עבודה","לוח בקרה")},
+        lead_review={"identified_records":1,"active_unclosed_records":1,"missing_next_action":0,
+                     "missing_followup_date":0,"dated_due_today":0,"dated_overdue":0})
+    source["actions"].append({"subject":PROJECT_SUBJECT,"kind":"internal","disposition":"actionable",
+        "action":f"private arbitrary text\n[ashbel-project-review:{rid}:prospecting]",
+        "blocked_reasons":[],"due_date":None,"evidence":{"range":"'תור עבודה'!A13:H13"}})
+    spec = {"health":"read_ok","revision":"v1"}
+    monkeypatch.setattr(business_source,"project_request_probe",lambda:{"status":"request",
+        "request_id":rid,"review_scope":"prospecting"})
+    monkeypatch.setattr(business_source,"load_business_context",lambda:source)
+    monkeypatch.setattr(governing_spec,"load_governing_spec",lambda:spec)
+    scan=Mock(return_value={"status":"blocked","reason":"openai_pilot_lifetime_limit",
+        "revenue_axis_coverage":{a:{"status":"research_blocked","reason":"openai_pilot_lifetime_limit"}
+                                 for a in ("private_homes","residential_buildings","referral_partners")}})
+    monkeypatch.setattr(openai_responses,"screen_live_opportunities",scan)
+    daily=run_management_review({**source,"governing_spec":spec})
+    daily_event=rt.get_event(daily["event_id"])
+    assert daily_event["output"]["public_opportunity_research"]=={"status":"not_applicable","reason":"non_workday"}
+    scan.assert_not_called()
+    result=rt.poll_source_and_process(request_only=True)
+    receipt=result["project_review"]
+    stored=rt.get_event(receipt["event_id"])
+    assert stored["status"]=="analyzed", stored
+    assert stored["facts"]["review_scope"]=="prospecting"
+    assert stored["facts"]["request_slot"]=="2027-01-01"
+    assert "owner_question" not in stored["facts"]
+    assert stored["output"]["external_execution"] is False
+    assert stored["output"]["source_writeback"]["status"]=="not_attempted"
+    scan.assert_called_once()
+    assert scan.call_args.args[1]==["אריאל","פתח תקווה"]
+    assert scan.call_args.kwargs["axis"]=="all"
+    assert "project_business_aggregate" in caplog.text
+    assert "private arbitrary text" not in caplog.text
+    assert rt.poll_source_and_process(request_only=True)["project_review"]["event_id"]==receipt["event_id"]
+    assert scan.call_count==1
+    assert rt.get_event(daily["event_id"])["output"]==daily_event["output"]
+    # Cross-day replay of the same marker is receipt-only, not a second run.
+    source["as_of_date_il"]="2027-01-02"
+    source["fetched_at"]="2027-01-02T08:00:00+00:00"
+    monkeypatch.setattr(rt,"now",lambda:dt.datetime(2027,1,2,8,tzinfo=dt.timezone.utc))
+    assert rt.poll_source_and_process(request_only=True)["project_review"]["status"]=="already_recorded"
+    assert scan.call_count==1
+
+
+def test_project_prospecting_rejects_stale_or_unverified_event_before_scan(monkeypatch):
+    from scheduler.management_review import PROJECT_SUBJECT
+    from services.business_events import openai_responses
+    scan=Mock()
+    monkeypatch.setattr(openai_responses,"screen_live_opportunities",scan)
+    source=context()
+    now=dt.datetime(2027,1,2,8,tzinfo=dt.timezone.utc)
+    monkeypatch.setattr(rt,"now",lambda:now)
+    source.update(spreadsheet_id="synthetic",as_of_date_il="2027-01-02")
+    rid="e"*32
+    data=envelope(f"project-review:{rid}")
+    data.update(source="scheduled_management",source_ref="synthetic",event_type="source.snapshot",
+                occurred_at="2027-01-01T08:00:00+00:00",
+                facts={"project_request_id":rid,"review_scope":"prospecting","request_slot":"2027-01-01"})
+    a=rt.ingest_event(data)["id"]
+    assert rt.process_event(a,context=source)["reason"]=="project_request_not_verified"
+    rid="f"*32
+    source["actions"].append({"subject":PROJECT_SUBJECT,"kind":"internal","disposition":"actionable",
+                              "action":f"[ashbel-project-review:{rid}:prospecting]"})
+    data["source_event_id"]=f"project-review:{rid}"
+    data["facts"]["project_request_id"]=rid
+    b=rt.ingest_event(data)["id"]
+    assert rt.process_event(b,context=source)["reason"]=="prospecting_request_expired"
+    scan.assert_not_called()
+
+@pytest.mark.parametrize("body,expected", [
+    ("בואו נקבע פגישה","review_meeting_request"),
+    ("שלחו לי את המפרט","review_document_or_quote_request"),
+    ("מצורף מפרט","verify_document_receipt"),
+    ("לא מעוניין. אל תפנו אליי יותר.","suppress_contact"),
+])
+def test_canonical_signed_reply_drives_evidence_bound_internal_action(body, expected):
+    from services.integrations.verified_lead_intake import HEADERS, BUSINESS_PHONE, record_reply, register_reply_review
+    from services.integrations.business_source import interpret_snapshot, WORK_HEADERS
+    row=[""]*len(HEADERS)
+    row[1]="מעקב"; row[7]="לקוח סינתטי"; row[11]="היסטוריה קיימת"
+    row[12]="BIL-FIXTURE-201"; row[15]="0500000001"; row[38]="הסכמה מתועדת"
+    rows=[list(HEADERS),row]
+    receipt={"id":"synthetic-signed-stage2","sender":"972500000001","channel":"whatsapp",
+        "display_phone":BUSINESS_PHONE,"verified":True,"body":body}
+    def replace(n,old,new,expected_cells):
+        assert rows[n-1]==expected_cells
+        rows[n-1][11]=new
+        return True
+    saved=record_reply(receipt,row[12],"תקציר",lambda:rows,replace)
+    event=register_reply_review(saved,"synthetic-sheet-id",rt.ingest_event,rt.get_event)
+    assert event["review_event_readback_verified"]
+    payload={"valueRanges":[{"values":[list(HEADERS[:31]),row[:31]]},
+        {"values":[list(WORK_HEADERS),["ספק סינתטי","הכשרת ספק","2026-11-16","טרם הוכשרה חלופה","בעלים","","fixture","תפעול"],["מעקבי לידים"]]}]}
+    context=interpret_snapshot(payload,"synthetic-sheet-id","2026-11-16T12:00:00+00:00")
+    processed=rt.process_event(event["review_event_id"],context=context)
+    assert processed["status"]=="analyzed"
+    out=rt.get_event(event["review_event_id"])["output"]
+    assert out["independent_auditor"]["passed"]
+    decision=out["ceo_decision"]
+    assert decision["code"]==expected
+    assert decision["next_action"]["execution"]=="internal_review_only"
+    assert decision["next_action"]["owner"]=="sales"
+    assert decision["next_action"]["internal_due"]
+    assert decision["requires_owner_approval"] and not out["external_execution"]
+    if expected=="suppress_contact":
+        assert context["prospect_records"][0]["contact_permission"]=="בוטלה"
+
+
+def test_general_owner_review_without_subscription_packet_never_invents_model_advice(monkeypatch):
+    """An unverified general context creates no subscription review or invented advice."""
+    from services.business_events import ai_specialists
+    provider=Mock(side_effect=AssertionError("Railway inference prohibited"))
+    monkeypatch.setattr(ai_specialists,"run_for_owner_review",provider)
+    source=context()
+    event=envelope("general-subscription-gap")
+    event.update(event_type="source.snapshot",source_ref="ashbelos:owner-console",
+        facts={"review_scope":"portfolio","snapshot_sha256":source["snapshot_sha256"]})
+    eid=rt.ingest_event(event)["id"]
+    assert rt.process_event(eid,context=source)["status"]=="analyzed"
+    out=rt.get_event(eid)["output"]
+    assert out["independent_auditor"]["passed"] and not out["external_execution"]
+    assert out["ai_specialists"]["reason"]=="subscription_review_no_exact_phase1_packet"
+    assert out["ai_specialists"]["railway_inference_calls"]==0
+    assert "department_deliberation" not in out["ceo_decision"]
+    provider.assert_not_called()

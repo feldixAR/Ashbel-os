@@ -32,8 +32,7 @@ def execute_action():
     if not action_type:
         return _error("field 'action_type' is required", 400)
 
-    from services.integrations.action_dispatcher import action_dispatcher
-    result = action_dispatcher.dispatch(action_type, payload, lead_id)
+    return _error("Retired action execution path; use canonical approval workflow", 410)
 
     return ok({
         "action_type": action_type,

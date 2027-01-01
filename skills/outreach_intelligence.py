@@ -196,6 +196,70 @@ def draft_first_contact(lead: dict[str, Any], profile: dict[str, Any] | None = N
     )
 
 
+
+
+def recommend_public_contact_route(signal, *, consulted_urls=None):
+    """Select a prospective business route from explicit public evidence only.
+
+    A consulted page is not yet a verified recipient, opt-in, form permission
+    or delivery. Never default to WhatsApp just because a number exists.
+    """
+    import re
+    from engines.lead_acquisition_engine import public_opportunity_url
+    default = {"status": "contact_route_unverified", "channel": "manual_research",
+               "next_action": "אתר עמוד רכש, מאגר ספקים או ערוץ פנייה עסקי רשמי; אל תנחש איש קשר.",
+               "permission_verified": False, "can_send": False}
+    try:
+        url = public_opportunity_url(signal.get("contact_page_url"))
+    except (TypeError, ValueError):
+        return default
+    if consulted_urls is None or url not in consulted_urls:
+        return default
+    route = signal.get("contact_route")
+    excerpt = signal.get("contact_evidence")
+    name = signal.get("project_name")
+    if (not isinstance(excerpt, str) or not 1 <= len(excerpt) <= 500
+            or not isinstance(name, str) or not name.strip()
+            or re.search(r"[\w.+-]+@[\w.-]+\.[A-Za-z]{2,}|(?:\+?972|0)[-\s]?\d(?:[-\s]?\d){7,9}", excerpt)
+            or name.casefold() not in excerpt.casefold()):
+        return default
+    if route == "vendor_portal" and re.search(r"רכש|ספקים|מכרז|procurement|vendor|tender", excerpt, re.I):
+        action = "בדוק תנאי הצטרפות למאגר או חבילת עבודה, דרישות ותוקף; בקש אישור לפני הגשה."
+    elif route == "business_inquiry" and re.search(r"צור קשר|יצירת קשר|פנייה עסקית|contact|inquiry|enquiry", excerpt, re.I):
+        action = "אמת שהעמוד הרשמי שייך לעסק, מתאים לפנייה עסקית ומאפשר אותה; הכן פנייה לאישור."
+    else:
+        return default
+    return {"status": "provider_consulted_route_needs_verification", "channel": route,
+            "source_url": url, "next_action": action,
+            "permission_verified": False, "can_send": False}
+
+
+def draft_project_interest(project_name: str, city: str, *, clarification: str = "") -> MessageDraft:
+    """Plain approval-only inquiry: never infer a tender, recipient or commitment."""
+    return MessageDraft(
+        subject=f"בירור עבודות אלומיניום — {project_name}",
+        body=(f"שלום,\nאשבל אלומיניום מתעניינת בפרויקט {project_name} ב{city}. "
+              "נשמח לברר האם עבודות האלומיניום בפרויקט עדיין פתוחות לספקים, "
+              "ולמי נכון לפנות לקבלת פרטים. " + (clarification + " " if clarification else "") + "תודה, אשבל אלומיניום."),
+        language="he", channel="manual", action_type="project_interest",
+        tone="professional", requires_approval=True,
+        notes=["טיוטה בלבד. יש לאמת ערוץ פנייה, זהות והרשאה לפני שליחה."],
+    )
+
+
+def draft_referral_interest(company_name: str, city: str, *, clarification: str = "") -> MessageDraft:
+    """Partner inquiry only; never claim a need or existing relationship."""
+    return MessageDraft(
+        subject=f"היכרות מקצועית — {company_name}",
+        body=(f"שלום,\nאשבל מערכות אלומיניום מבצעת עבודות לבתים פרטיים ולבנייני מגורים. "
+              f"נשמח לבדוק אפשרות לשיתוף פעולה בפרויקטים באזור {city} ולברר למי נכון לפנות. " +
+              (clarification + " " if clarification else "") + "תודה, אשבל מערכות אלומיניום."),
+        language="he", channel="manual", action_type="referral_interest",
+        tone="professional", requires_approval=True,
+        notes=["טיוטה בלבד. יש לאמת ערוץ פנייה עסקי והרשאה לפני שליחה."],
+    )
+
+
 def draft_followup(lead: dict[str, Any], previous: dict[str, Any] | None = None) -> MessageDraft:
     name    = lead.get("name") or "שלום"
     days    = previous.get("days_since") or 3 if previous else 3

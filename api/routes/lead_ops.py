@@ -23,33 +23,84 @@ log = logging.getLogger(__name__)
 bp = Blueprint("lead_ops", __name__)
 
 
+def _source_evidence_discovery(data, mode, *, client_factory=None):
+    """Read-only review using live canonical CRM and explicit public evidence."""
+    from engines.lead_acquisition_engine import review_public_opportunities, public_opportunity_areas
+    from services.integrations.business_source import load_business_context
+    from services.integrations.governing_spec import load_governing_spec
+    try:
+        areas = public_opportunity_areas(data.get("areas"))
+        context = {**load_business_context(), "governing_spec": load_governing_spec()}
+        # Block before any model tool when the live source or policy is not verified.
+        check = review_public_opportunities(context, [], areas)
+        if check["status"] == "blocked":
+            return jsonify({"success": False, **check}), 503
+        if mode == "authorized_research":
+            import datetime
+            from zoneinfo import ZoneInfo
+            from services.business_events.openai_responses import (
+                research_public_opportunities, ProviderResponseError)
+            from routing.provider_access import ProviderAccessBlocked
+            try:
+                today = datetime.datetime.now(ZoneInfo("Asia/Jerusalem")).date()
+                from services.business_events.research_receipt import AXES
+                axis = data.get("revenue_axis", "all")
+                if not isinstance(axis, str) or axis not in AXES:
+                    raise ValueError("invalid_revenue_axis")
+                if client_factory is None:
+                    from services.business_events.openai_responses import screen_live_opportunities
+                    result = screen_live_opportunities(context, areas, axis=axis)
+                    if result["status"] == "blocked":
+                        return jsonify({"success": False, **result,
+                                        "reason": "openai_research_access_not_authorized"
+                                        if result.get("reason") == "openai_plan_access_pending" else result.get("reason")}), 503
+                    return jsonify({"success": True, **result}), 200
+                research = research_public_opportunities(areas, today, client_factory=client_factory, axis=axis)
+                result = review_public_opportunities(
+                    context, research["signals"], areas, today=today,
+                    consulted_urls=research["consulted_urls"], axis=axis)
+                result["research"] = {"search_calls": research["search_calls"],
+                                      "consulted_sources": len(research["consulted_urls"]),
+                                      "receipt_reused": research.get("reused", False),
+                                      "previous_exact_repeats_skipped": research.get("previous_exact_repeats_skipped", 0),
+                                      "revenue_axis": axis,
+                                       "searched_at": research.get("searched_at"),
+                                       "source_search_calls": research.get("source_search_calls", research["search_calls"]),
+                                      "provider_trace": research["provider_trace"]}
+            except ProviderAccessBlocked:
+                return jsonify({"success": False, "status": "blocked",
+                                "reason": "openai_research_access_not_authorized",
+                                "sent_outreach": False, "crm_written": False}), 503
+            except ProviderResponseError:
+                return jsonify({"success": False, "status": "blocked",
+                                "reason": "openai_source_receipt_unverified",
+                                "sent_outreach": False, "crm_written": False}), 503
+        else:
+            result = review_public_opportunities(context, data.get("signals", []), areas)
+        return jsonify({"success": result["status"] == "screened_read_only", **result}), 200
+    except ValueError:
+        return jsonify({"success": False, "reason": "invalid_research_input",
+                        "sent_outreach": False, "crm_written": False}), 400
+    except Exception as exc:
+        log.warning("public research blocked: %s", type(exc).__name__)
+        return jsonify({"success": False, "status": "blocked",
+                        "reason": "research_source_unavailable",
+                        "sent_outreach": False, "crm_written": False}), 503
+
+
 @bp.route("/lead_ops/discover", methods=["POST"])
 @require_api_key
 def discover_leads():
     """Run lead acquisition pipeline from a business goal."""
     data    = request.get_json(silent=True) or {}
-    goal    = data.get("goal") or ""
-    signals = data.get("signals") or []
-
-    if not goal:
-        return jsonify({"success": False, "error": "goal required"}), 400
-
-    try:
-        from engines.lead_acquisition_engine import run_acquisition
-        result = run_acquisition(goal=goal, signals=signals)
-        return jsonify({
-            "success":          True,
-            "session_id":       result.session_id,
-            "total_discovered": result.total_discovered,
-            "new_leads":        result.new_leads,
-            "duplicates":       result.duplicates,
-            "work_queue":       result.work_queue,
-            "discovery_plan":   result.discovery_plan,
-            "errors":           result.errors,
-        })
-    except Exception as e:
-        log.error(f"[lead_ops/discover] {e}", exc_info=True)
-        return jsonify({"success": False, "error": str(e)}), 500
+    if not isinstance(data, dict):
+        return jsonify({"success": False, "error": "invalid discovery request"}), 400
+    mode = data.get("mode", "source_evidence")
+    if mode in ("source_evidence", "authorized_research"):
+        # No call-site provides a paid OpenAI transport while authorization
+        # is pending. This route never enables legacy persistence.
+        return _source_evidence_discovery(data, mode)
+    return jsonify({"success": False, "error": "Legacy discovery disabled; use source_evidence"}), 410
 
 
 @bp.route("/lead_ops/inbound", methods=["POST"])
@@ -57,15 +108,16 @@ def discover_leads():
 def process_inbound():
     """Process an inbound lead (from form/Telegram/WhatsApp)."""
     data = request.get_json(silent=True) or {}
-    if not data.get("name") and not data.get("phone"):
-        return jsonify({"success": False, "error": "name or phone required"}), 400
-    try:
-        from engines.lead_acquisition_engine import process_inbound as _process
-        lead_id = _process(lead_data=data)
-        return jsonify({"success": True, "lead_id": lead_id})
-    except Exception as e:
-        log.error(f"[lead_ops/inbound] {e}", exc_info=True)
-        return jsonify({"success": False, "error": str(e)}), 500
+    if not isinstance(data, dict):
+        return jsonify({"success": False, "error": "invalid inbound request"}), 400
+    if data.get("mode") in ("canonical_whatsapp", "canonical_whatsapp_reply", "canonical_gmail", "canonical_whatsapp_reply_draft"):
+        from services.integrations.verified_lead_intake import canonical_whatsapp_intake
+        result = canonical_whatsapp_intake(data, reply=data.get("mode") in ("canonical_whatsapp_reply","canonical_whatsapp_reply_draft"),
+                                           gmail=data.get("mode") == "canonical_gmail",
+                                           draft=data.get("mode") == "canonical_whatsapp_reply_draft")
+        success=result["status"] in ("verified","draft_ready")
+        return jsonify({"success": success, **result}), 200 if success else 409
+    return jsonify({"success": False, "error": "Legacy inbound disabled; use verified intake"}), 410
 
 
 @bp.route("/lead_ops/website", methods=["POST"])
@@ -81,7 +133,8 @@ def website_analysis():
         from engines.lead_acquisition_engine import run_website_analysis
         result = run_website_analysis(url=url, html=html)
         return jsonify({
-            "success":             True,
+            "success":             result.evidence["status"] == "page_markup_only",
+            "error":               None if result.audit_score is not None else "לא התקבל HTML של דף מרונדר; אין ציון אתר מאומת.",
             "url":                 result.url,
             "audit_score":         result.audit_score,
             "lead_capture_score":  result.lead_capture_score,
@@ -89,6 +142,7 @@ def website_analysis():
             "content_gaps":        result.content_gaps,
             "priority_plan":       result.priority_plan,
             "seo":                 result.seo,
+            "evidence":            result.evidence,
         })
     except Exception as e:
         log.error(f"[lead_ops/website] {e}", exc_info=True)
@@ -198,6 +252,13 @@ def draft_message():
     extra       = data.get("extra") or {}
 
     try:
+        if action_type in ("first_contact_preview", "first_contact_approval"):
+            from services.integrations.verified_lead_intake import canonical_whatsapp_intake
+            approve = action_type == "first_contact_approval"
+            result = canonical_whatsapp_intake(data, first_contact=True, first_contact_approval=approve)
+            success = result["status"] == ("first_contact_draft_approval_recorded" if approve
+                                          else "first_contact_preview_only")
+            return jsonify({"success": success, **result}), 200 if success else 409
         from skills.outreach_intelligence import (
             draft_first_contact, draft_followup,
             draft_meeting_request, draft_inbound_response, draft_comment_reply,
@@ -434,8 +495,19 @@ def execute_outreach(approval_id: str):
     Body: { "action": "approve" | "deny", "note": "..." }
     """
     data   = request.get_json(silent=True) or {}
+    if not isinstance(data, dict):
+        return jsonify({"success": False, "error": "invalid approval request"}), 400
     action = data.get("action") or "approve"
     note   = data.get("note") or ""
+
+    if action == "send":
+        # Approval itself remains draft-only; a separate authenticated,
+        # explicitly confirmed request must bind the exact reviewed draft.
+        from services.integrations.verified_lead_intake import canonical_whatsapp_intake
+        result = canonical_whatsapp_intake({**data, "reviewed": True, "approval_id": approval_id},
+                                           reply=True, send=True)
+        success = result["status"] == "accepted"
+        return jsonify({"success": success, **result}), 200 if success else 409
 
     if action not in ("approve", "deny"):
         return jsonify({"success": False, "error": "action must be approve or deny"}), 400
@@ -455,6 +527,9 @@ def execute_outreach(approval_id: str):
             return jsonify({"success": False,
                             "error": "approval not found or already resolved"}), 404
 
+        if result.action == "canonical_whatsapp_reply_draft":
+            return jsonify({"success":True,"approval_id":approval_id,"status":status,
+                            "sent_outreach":False,"mode":"draft_only"})
         # Emit APPROVAL_GRANTED/DENIED (canonical event for audit trail)
         event_type = ET.APPROVAL_GRANTED if action == "approve" else ET.APPROVAL_DENIED
         event_bus.publish(event_type, payload={
@@ -558,3 +633,4 @@ def refine_draft():
     except Exception as e:
         log.error(f"[draft_refine] {e}", exc_info=True)
         return jsonify({"success": False, "error": str(e)}), 500
+

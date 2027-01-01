@@ -1,13 +1,14 @@
+> **Technical reference only (2026-12-30).** Not a policy, plan, enablement claim or authoritative runtime status. Verify actual code, current production SHA and live owner decisions; obsolete provider, scope, branch and phase examples below are illustrative history only. Do not follow obsolete commands or activate any additional provider/channel.
+
 # AshbelOS — Telegram Integration
 
-> Wave One approved channel. No other execution channels are active.
-> Governance source: `docs/ashbelos-governance.md` §Wave One External Channels
+> Telegram is an optional operator channel; the existing owner web UI and current live specification govern. The older example flows do not establish current send authorization.
 
 ---
 
 ## Overview
 
-Telegram is the sole approved external execution channel for AshbelOS (Wave One).
+Telegram is an optional owner/operator channel. All customer-facing actions remain separately gated; verify actual code and authorization before invoking any flow.
 
 Flows handled:
 1. **Inbound text command** → orchestrator dispatch → reply
@@ -50,7 +51,7 @@ When the system generates an outreach task pending approval, `telegram_service.s
 
 | Button | `callback_data` | Action |
 |--------|----------------|--------|
-| ✅ אשר | `approve:{approval_id}` | Approves and executes outreach |
+| ✅ אשר | `approve:{approval_id}` | Records approval; external execution requires separate authorized channel and confirmed delivery |
 | ❌ דחה | `deny:{approval_id}` | Denies, no outreach sent |
 | ✏️ ערוך | `edit:{approval_id}` | Prompts operator for revised text |
 
@@ -60,7 +61,7 @@ When the system generates an outreach task pending approval, `telegram_service.s
 callback_query → _handle_callback()
 → action, approval_id = data.split(":", 1)
 → _resolve_approval(approval_id, action, source="telegram")
-→ execute_outreach() if approved
+→ execute only if specific authorization and current channel gates are satisfied
 → ActivityModel log entry + LEAD_OUTREACH_SENT event
 → telegram_service.answer_callback(cbq_id, "✅ בוצע" | "❌ נדחה")
 ```
@@ -140,12 +141,10 @@ Document parsing supports: CSV, Excel, Word, PDF, TXT — with Hebrew + English 
 
 ## Failure Behavior
 
-See `docs/FALLBACK.md` §Telegram Service Unavailable.
+If the channel is unavailable, preserve the internal draft/approval state and report the actual blocker; no inferred delivery.
 
 ---
 
-## Excluded
+## Other channels
 
-- WhatsApp execution: route exists, not expanded (Wave One policy)
-- Email: not approved
-- Calendar: not approved
+Use current live configuration and authorization; do not infer readiness, send or calendar access from this reference.

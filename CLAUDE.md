@@ -1,7 +1,3 @@
-# AshbelOS — Claude Code entry point
+# Inactive historical assistant adapter
 
-@AGENTS.md
-
-Follow the shared coding-agent instructions in AGENTS.md. Read only the relevant linked technical maps. The current owner-approved live specification and records govern business decisions; cached summaries and old agent documentation are not authoritative. Do not append session transcripts here; keep technical evidence in existing Issue #10 and business events in the existing live records.
-
-Historical architecture/session notes remain available in Git history (previous production checkpoint e20fb22e9c8d236a39ed067cca6369c81bb57786). Check actual source and deployment metadata before relying on them.
+OpenAI-only project. This file is not an active policy or required read. The single coding-agent entry point is root AGENTS.md. The former content is preserved in Git history at c812095be8aefb41751ef38bd2c7a85d9290e1b3. Do not use or activate Claude/Anthropic or other provider credentials.

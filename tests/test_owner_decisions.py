@@ -14,3 +14,8 @@ def test_unverified_sources_block():
     with pytest.raises(ValueError):
         overview({"health":"read_ok", "snapshot_sha256":"abc", "source_freshness":"verified_same_version"},
                  {"health":"read_ok", "revision":"r", "text":"outdated"})
+
+
+def test_revenue_channel_question_routes_to_relevant_business_roles():
+    roles = _domain_roles("תן לי פעולות לבתים פרטיים, לבניין מגורים ולשותפי הפניה קבועים", None, [])
+    assert set(roles) == {"sales", "marketing", "strategy", "finance"}

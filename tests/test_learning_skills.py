@@ -3,9 +3,6 @@ tests/test_learning_skills.py — Unit tests for skills/learning_skills.py.
 
 All tests use a fake MemoryStore to avoid DB dependency.
 """
-import importlib
-import types
-import sys
 import pytest
 
 
@@ -37,18 +34,15 @@ class _FakeStore:
         self.write("routing", "overrides", overrides)
 
 
-# Install fake memory module before importing learning_skills
+# Scope the mock to these learning tests. Installing a fake module in
+# sys.modules at collection time corrupted later real persistence tests.
 _fake_store = _FakeStore()
-
-_fake_memory_mod = types.ModuleType("memory.memory_store")
-_fake_memory_mod.MemoryStore = _fake_store
-sys.modules.setdefault("memory", types.ModuleType("memory"))
-sys.modules["memory.memory_store"] = _fake_memory_mod
-
-
-# Patch _store() in learning_skills to return the fake
 import skills.learning_skills as LS
-LS._store = lambda: _fake_store  # type: ignore[attr-defined]
+
+
+@pytest.fixture(autouse=True)
+def _isolate_learning_store(monkeypatch):
+    monkeypatch.setattr(LS, "_store", lambda: _fake_store)
 
 
 # ── Template tests ────────────────────────────────────────────────────────────

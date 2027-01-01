@@ -248,8 +248,9 @@ class LeadAcquisitionAgent(BaseAgent):
 
         r = run_website_analysis(url=url, html=html)
         return ExecutionResult(
-            success=True,
-            message=f"ניתוח אתר {url} — ציון: {r.audit_score}/100",
+            success=r.evidence["status"] == "page_markup_only",
+            message=(f"בדיקת קוד דף שסופק {url} — ציון מבני: {r.audit_score}/100, לא ביצועי SEO"
+                     if r.audit_score is not None else "אין תוכן דף מרונדר מאומת; לא ניתן להציג ציון אתר."),
             output={
                 "url":                 r.url,
                 "audit_score":         r.audit_score,
@@ -258,6 +259,7 @@ class LeadAcquisitionAgent(BaseAgent):
                 "content_gaps":        r.content_gaps,
                 "priority_plan":       r.priority_plan,
                 "seo":                 r.seo,
+                "evidence":            r.evidence,
             },
         )
 

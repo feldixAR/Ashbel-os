@@ -39,7 +39,7 @@ class TestOpenAIResponses(TestCase):
         factory = Mock()
         with patch.dict(os.environ, {"OPENAI_API_KEY": "", "ASHBEL_OPENAI_SPECIALIST_MODEL": "synthetic"}):
             with self.assertRaisesRegex(RuntimeError, "not_configured"):
-                invoke("claude_haiku", "system", "{}", max_tokens=360, timeout=7,
+                invoke("specialist_review", "system", "{}", max_tokens=360, timeout=7,
                        client_factory=factory)
         factory.assert_not_called()
 
@@ -55,7 +55,7 @@ class TestOpenAIResponses(TestCase):
                                   input_tokens_details=SimpleNamespace(cached_tokens=10)))
         with patch.dict(os.environ, {"OPENAI_API_KEY": "synthetic-key",
                                      "ASHBEL_OPENAI_QA_MODEL": "configured-qa"}):
-            answer = invoke("claude_sonnet", "system", "{}", max_tokens=190,
+            answer = invoke("independent_qa", "system", "{}", max_tokens=190,
                             timeout=6, client_factory=factory)
         args = client.responses.create.call_args.kwargs
         self.assertEqual(args["model"], "configured-qa")
@@ -71,11 +71,11 @@ class TestOpenAIResponses(TestCase):
         from services.business_events.openai_responses import QA_SCHEMA
         with patch.dict(os.environ, {"ASHBEL_SPECIALIST_PROVIDER": "openai"}), \
                 patch("services.business_events.openai_responses.invoke", return_value="{}") as transport:
-            ai._invoke_model("claude_sonnet", "system", "{}", structured=True, draft_review=True)
+            ai._invoke_model("independent_qa", "system", "{}", structured=True, draft_review=True)
             schema = transport.call_args.kwargs["output_schema"]
             self.assertEqual(set(schema["required"]), set(QA_SCHEMA["required"]) | {"ceo_passed", "ceo_reason"})
             self.assertFalse(schema["additionalProperties"])
-            ai._invoke_model("claude_haiku", "system", "{}", structured=True)
+            ai._invoke_model("specialist_review", "system", "{}", structured=True)
             self.assertEqual(transport.call_args.kwargs["output_schema"], ai.OWNER_SPECIALIST_SCHEMA)
             self.assertIn("evidence_index", ai.OWNER_SPECIALIST_SCHEMA["required"])
 
@@ -89,7 +89,7 @@ class TestOpenAIResponses(TestCase):
         from services.business_events.ai_specialists import OWNER_SPECIALIST_SCHEMA
         with patch.dict(os.environ, {"OPENAI_API_KEY": "synthetic",
                                     "ASHBEL_OPENAI_SPECIALIST_MODEL": "synthetic"}):
-            invoke("claude_haiku", "system", "{}", max_tokens=100, timeout=5,
+            invoke("specialist_review", "system", "{}", max_tokens=100, timeout=5,
                    client_factory=factory, output_schema=OWNER_SPECIALIST_SCHEMA)
         self.assertEqual(client.responses.create.call_args.kwargs["text"]["format"]["schema"],
                          OWNER_SPECIALIST_SCHEMA)

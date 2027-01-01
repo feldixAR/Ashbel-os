@@ -61,17 +61,10 @@ def create_app() -> Flask:
     from api.routes.revenue_queue import bp as revenue_queue_bp
     app.register_blueprint(revenue_queue_bp, url_prefix='/api')
 
-    from api.routes.claude_dispatch import bp as claude_dispatch_bp
-    app.register_blueprint(claude_dispatch_bp, url_prefix='/api')
-
-    from api.routes.gpt_connector import bp as gpt_connector_bp
-    app.register_blueprint(gpt_connector_bp, url_prefix='/api')
-
     from api.routes.mcp import bp as mcp_bp
     app.register_blueprint(mcp_bp, url_prefix='/api')
-
-    from api.routes.openclaw import bp as openclaw_bp
-    app.register_blueprint(openclaw_bp, url_prefix='/api')
+    from api.routes.mcp_oauth import bp as mcp_oauth_bp
+    app.register_blueprint(mcp_oauth_bp)
 
     from api.routes.telegram import bp as telegram_bp
     app.register_blueprint(telegram_bp, url_prefix='/api')
@@ -142,6 +135,23 @@ def create_app() -> Flask:
                         checks["crm"], checks["pricing"], checks["calendar"], checks["business_acceptance"])
         except Exception:
             log.warning("[App] source_readiness unavailable")
+
+    # Startup quota diagnosis reads only the already-persisted task ledger;
+    # no external research, reservation, settlement or customer data.
+    if os.getenv("ENV", "").lower() not in {"test","testing"}:
+        try:
+            import json
+            from services.business_events.openai_pilot import quota_explanation_snapshot
+            log.warning("[App] openai_pilot_quota_canary %s",
+                        json.dumps(quota_explanation_snapshot(),sort_keys=True))
+        except Exception:
+            log.warning("[App] openai_pilot_quota_canary unavailable")
+        try:
+            from services.business_events.research_receipt import public_source_configuration_diagnostic
+            log.warning("[App] public_source_configuration_canary %s",
+                        json.dumps(public_source_configuration_diagnostic(),sort_keys=True))
+        except Exception:
+            log.warning("[App] public_source_configuration_canary unavailable")
 
     # The existing owner chatbot already has its own private reply route;
     # scheduled/customer Telegram sends remain independently disabled.

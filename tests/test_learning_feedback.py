@@ -111,7 +111,9 @@ class TestTemplateFeedbackLoop(unittest.TestCase):
     def test_no_learned_template_uses_default(self):
         from skills.outreach_intelligence import draft_first_contact
         lead = {"name": "ללא למידה", "segment": "totally_new_segment_xyz"}
-        draft = draft_first_contact(lead)
+        from unittest.mock import patch
+        with patch("skills.learning_skills.get_best_template", return_value=None):
+            draft = draft_first_contact(lead)
         self.assertIn("אשבל", draft.body, "Default template must contain brand name")
         self.assertTrue(len(draft.body) > 50)
 
@@ -138,8 +140,8 @@ class TestModelRoutingFeedbackLoop(unittest.TestCase):
         promote_model("feedback_task_x", "claude_haiku", reason="test select_model")
         model = model_router._select_model("feedback_task_x", "balanced")
         self.assertIsInstance(model, ModelConfig)
-        self.assertEqual(model.key, "claude_haiku",
-                         "promote_model must change the model selected by _select_model")
+        self.assertEqual(model.key, "review_required",
+                         "historical override must not activate a retired provider")
 
     def test_no_override_falls_back_to_task_type_mapping(self):
         from routing.model_router import model_router
@@ -217,7 +219,8 @@ class TestLearningSnapshotEndpoint(unittest.TestCase):
         record_template_outcome("first_contact", "snapshot body", "reply")
 
         client = _app().test_client()
-        r = client.get("/api/learning/snapshot")
+        self.assertEqual(client.get("/api/learning/snapshot").status_code,401)
+        r = client.get("/api/learning/snapshot",headers={"X-API-Key":"test"})
         self.assertEqual(r.status_code, 200)
         d = r.get_json()
         self.assertTrue(d.get("success"))
@@ -231,7 +234,8 @@ class TestLearningSnapshotEndpoint(unittest.TestCase):
         promote_model("snapshot_task", "claude_opus", reason="endpoint test")
 
         client = _app().test_client()
-        r = client.get("/api/learning/snapshot")
+        self.assertEqual(client.get("/api/learning/snapshot").status_code,401)
+        r = client.get("/api/learning/snapshot",headers={"X-API-Key":"test"})
         self.assertEqual(r.status_code, 200)
         d = r.get_json()
         overrides = d.get("snapshot", {}).get("model_overrides", {})

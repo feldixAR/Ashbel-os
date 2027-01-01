@@ -247,7 +247,7 @@ def test_scheduler_blocks_before_crm_if_live_policy_unavailable(monkeypatch):
          patch("scheduler.management_review.run_management_review") as review, \
          patch("events.event_bus.event_bus.publish") as publish, \
          patch("scheduler.revenue_scheduler._record_last_run"):
-        assert _job_daily_plan() == {"status": "blocked", "reason": "governing_spec_unavailable"}
+        assert _job_daily_plan() == {"status": "blocked", "reason": "governing_spec_unavailable", "preexecution_blocked": True}
     policy.assert_called_once_with()
     read.assert_not_called()
     review.assert_not_called()
@@ -382,7 +382,7 @@ def test_scheduled_review_reads_policy_before_crm_and_blocks_if_unavailable(monk
          patch("services.integrations.business_source.load_business_context") as load, \
          patch("scheduler.revenue_scheduler._record_last_run"):
         result = _job_daily_plan()
-    assert result == {"status": "blocked", "reason": "governing_spec_unavailable"}
+    assert result == {"status": "blocked", "reason": "governing_spec_unavailable", "preexecution_blocked": True}
     load.assert_not_called()
 
 
@@ -392,12 +392,15 @@ def test_dated_customer_followup_precedes_supplier_and_waiting_is_not_promoted()
     # Explicit headers for the two fields referenced below.
     if "תאריך פעולה" not in headers:
         headers.append("תאריך פעולה")
+    if "הרשאת פנייה" not in headers:
+        headers.append("הרשאת פנייה")
     for name, identifier, status, action in [
             ("חזרה אמיתית", "due-id", "פתוח", "חזרה מוסכמת"),
             ("בהמתנה", "wait-id", "בהמתנה", "להמתין"),
             ("סגור", "closed-id", "לא רלוונטי — סגור", "לא לפנות")]:
         values = {"שם הלקוח": name, "מזהה ליד": identifier, "סטטוס": status,
-                  "פעולה הבאה": action, "תאריך פעולה": "2026-11-16"}
+                  "פעולה הבאה": action, "תאריך פעולה": "2026-11-16",
+                  "הרשאת פנייה": "הסכמה מתועדת" if identifier == "due-id" else ""}
         data["valueRanges"][0]["values"].append([values.get(header, "") for header in headers])
     context = interpret_snapshot(data, "synthetic", "2026-11-16T12:00:00+00:00")
     priorities = context_plan(context)["priority_items"]
@@ -418,6 +421,8 @@ def test_explicit_marketing_pause_overrides_confirmed_capacity():
 @pytest.mark.parametrize("action,expected", [
     ("existing task", "idle"),
     ("existing task\n[ashbel-project-review:" + "a" * 32 + "]", "request"),
+    ("[ashbel-project-review:" + "a" * 32 + ":prospecting]", "request"),
+    ("[ashbel-project-review:" + "a" * 32 + ":prospecting] send", "blocked"),
     ("[ashbel-project-review:" + "a" * 32 + "]\n[ashbel-project-review:" + "b" * 32 + "]", "blocked"),
 ])
 def test_project_probe_is_only_a_small_routing_hint(monkeypatch, action, expected):

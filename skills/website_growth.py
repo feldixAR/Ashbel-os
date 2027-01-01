@@ -18,6 +18,7 @@ CONTRACT:
 
 from __future__ import annotations
 import re
+import hashlib
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -43,7 +44,10 @@ class SiteAudit:
     missing_meta:      bool = False
     missing_h1:        bool = False
     slow_signals:      list[str] = field(default_factory=list)
-    raw_score:         int  = 0   # 0-100 health score
+    raw_score:         int | None = None  # markup heuristic, never verified SEO performance
+    evidence_status:   str = "missing_html"
+    html_sha256:       str | None = None
+    canonical_url:     str = ""
 
 
 @dataclass
@@ -52,7 +56,7 @@ class SeoIntelligence:
     missing_city_pages: list[str]
     keyword_gaps:    list[str]
     priority_keywords: list[str]
-    local_seo_score: float  = 0.0   # 0-1
+    local_seo_score: float | None = None  # requires site-wide evidence
 
 
 @dataclass
@@ -66,10 +70,10 @@ class ContentGap:
 
 @dataclass
 class LeadCaptureReport:
-    score:           int     # 0-100
-    has_form:        bool
-    has_phone:       bool
-    has_whatsapp:    bool
+    score:           int | None     # markup heuristic; None when unavailable
+    has_form:        bool | None
+    has_phone:       bool | None
+    has_whatsapp:    bool | None
     missing_items:   list[str]
     recommendations: list[str]
 
@@ -86,10 +90,19 @@ class PriorityItem:
 # ── Site audit ────────────────────────────────────────────────────────────────
 
 def site_audit(url: str, html: str = "") -> SiteAudit:
-    """Parse HTML (or use URL-only heuristics) to produce a SiteAudit."""
+    """Inspect supplied markup only; a URL is not evidence of page content.
+
+    Static SPA shells can prove head metadata but not rendered headings,
+    conversions, city coverage, page performance or search indexing.
+    """
     audit = SiteAudit(url=url)
 
-    if html:
+    if (isinstance(html, str) and len(html.encode("utf-8")) <= 2_000_000
+            and re.search(r"<(?:html|head|body|title|h1|h2|form|main|meta)\b", html, re.I)):
+        audit.evidence_status = "page_markup_only"
+        audit.html_sha256 = hashlib.sha256(html.encode("utf-8")).hexdigest()
+        canonical = re.search(r'<link\b[^>]*\brel=["\']canonical["\'][^>]*\bhref=["\']([^"\']+)["\']', html, re.I)
+        audit.canonical_url = canonical.group(1) if canonical else ""
         audit.title             = _extract_tag(html, "title")
         audit.description       = _extract_meta(html, "description")
         audit.h1_count          = len(re.findall(r"<h1[\s>]", html, re.I))
@@ -105,8 +118,13 @@ def site_audit(url: str, html: str = "") -> SiteAudit:
         audit.page_count_estimate = len(set(re.findall(r'href="(/[^"]{1,60})"', html)))
         audit.missing_meta      = not audit.description
         audit.missing_h1        = audit.h1_count == 0
-
-    audit.raw_score = _compute_audit_score(audit)
+        if (not audit.h1_count and re.search(r'<div\b[^>]*\bid=["\'](?:root|app|__next)["\'][^>]*>\s*</div>', html, re.I)
+                and re.search(r'<script\b', html, re.I)):
+            audit.evidence_status = "static_app_shell_only"
+            # Missing markup in a client-rendered shell is not a missing feature.
+            audit.missing_h1 = False
+        else:
+            audit.raw_score = _compute_audit_score(audit)
     return audit
 
 
@@ -141,18 +159,12 @@ _ALUMINUM_KEYWORDS = [
 
 def seo_intelligence(audit: SiteAudit, cities: list[str] | None = None) -> SeoIntelligence:
     target_cities = cities or _IL_CITIES_TIER1
-    # Simulate missing city pages (in real system: cross-check site sitemap)
-    missing = [c for c in target_cities if c not in (audit.title + " " + audit.description)]
-    keyword_gaps = [kw for kw in _ALUMINUM_KEYWORDS
-                    if kw not in (audit.title + " " + audit.description)]
-    priority_kws = keyword_gaps[:5]
-    local_score = 1.0 - (len(missing) / max(len(target_cities), 1))
+    # A single supplied page cannot establish absence of a city page, rank,
+    # search volume, site-wide keyword gap, or local SEO score.
     return SeoIntelligence(
         target_cities=target_cities,
-        missing_city_pages=missing[:8],
-        keyword_gaps=keyword_gaps[:10],
-        priority_keywords=priority_kws,
-        local_seo_score=round(local_score, 2),
+        missing_city_pages=[], keyword_gaps=[], priority_keywords=[],
+        local_seo_score=None,
     )
 
 
@@ -184,8 +196,11 @@ _SEGMENT_CONTENT_NEEDS: dict[str, list[tuple[str, str, str]]] = {
 
 
 def content_gap_detection(audit: SiteAudit, segment: str = "default") -> list[ContentGap]:
-    needs = _SEGMENT_CONTENT_NEEDS.get(segment, _SEGMENT_CONTENT_NEEDS["default"])
-    needs += _SEGMENT_CONTENT_NEEDS["default"]
+    if audit.evidence_status != "page_markup_only":
+        return []
+    # These are suggested topics, not confirmed missing site pages.
+    needs = [*_SEGMENT_CONTENT_NEEDS.get(segment, _SEGMENT_CONTENT_NEEDS["default"]),
+             *_SEGMENT_CONTENT_NEEDS["default"]]
     seen: set[str] = set()
     gaps: list[ContentGap] = []
     for topic, ctype, reason in needs:
@@ -208,6 +223,8 @@ def content_gap_detection(audit: SiteAudit, segment: str = "default") -> list[Co
 # ── Landing page suggestions ──────────────────────────────────────────────────
 
 def landing_page_suggestions(audit: SiteAudit) -> list[str]:
+    if audit.evidence_status != "page_markup_only":
+        return ["נדרש HTML מרונדר של הדף לפני בדיקת כותרות, גלריה ודרכי פנייה; אין להסיק שהן חסרות."]
     tips: list[str] = []
     if not audit.has_phone:
         tips.append("הוסף מספר טלפון בולט בכל עמוד (header ו-footer)")
@@ -231,6 +248,9 @@ def landing_page_suggestions(audit: SiteAudit) -> list[str]:
 # ── Lead capture review ───────────────────────────────────────────────────────
 
 def lead_capture_review(audit: SiteAudit) -> LeadCaptureReport:
+    if audit.evidence_status != "page_markup_only":
+        return LeadCaptureReport(None, None, None, None, [],
+                                 ["נדרש תוכן דף מרונדר; אין אימות מסירת פנייה."])
     missing: list[str] = []
     recs:    list[str] = []
     score = 0
@@ -286,6 +306,8 @@ def content_draft(topic: str, city: str = "", product: str = "חלונות אל�
 # ── Priority planner ──────────────────────────────────────────────────────────
 
 def priority_planner(audit: SiteAudit, gaps: list[ContentGap]) -> list[PriorityItem]:
+    if audit.evidence_status != "page_markup_only":
+        return [PriorityItem("אמת HTML מרונדר של הדף הקיים", "evidence", "high", "medium", "quick_win")]
     items: list[PriorityItem] = []
 
     if not audit.has_contact_form:

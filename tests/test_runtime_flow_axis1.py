@@ -82,10 +82,10 @@ class TestBug1NoDuplicateLifecycle(unittest.TestCase):
 
 
 # ─────────────────────────────────────────────────────────────────────────────
-# BUG-2 — whatsapp.py: receive_webhook must call handle_command, not handle
+# SECURITY — customer WhatsApp ingress delegates to the signed receipt handler
 # ─────────────────────────────────────────────────────────────────────────────
 
-class TestBug2CorrectOrchestratorMethod(unittest.TestCase):
+class TestCustomerWebhookReceiptOnly(unittest.TestCase):
 
     WHATSAPP = "api/routes/whatsapp.py"
 
@@ -112,12 +112,13 @@ class TestBug2CorrectOrchestratorMethod(unittest.TestCase):
             "Orchestrator.handle() does not exist → AttributeError → silent drop."
         )
 
-    def test_handle_command_is_called(self):
-        attrs = self._attr_calls_in_receive_webhook()
-        self.assertIn(
-            "handle_command", attrs,
-            "BUG-2 NOT FIXED: receive_webhook() does not call handle_command()."
-        )
+    def test_signed_handler_is_called(self):
+        tree = _tree(self.WHATSAPP)
+        calls = [c.func.id for c in _calls_in_func(tree, "receive_webhook")
+                 if isinstance(c.func, ast.Name)]
+        self.assertIn("receive_whatsapp_event", calls,
+                      "Legacy provider URL must delegate to the one signed handler.")
+        self.assertNotIn("handle_command", self._attr_calls_in_receive_webhook())
 
     def test_result_get_response_not_used(self):
         """
@@ -136,29 +137,20 @@ class TestBug2CorrectOrchestratorMethod(unittest.TestCase):
                     "OrchestratorResult is a dataclass — use result.message."
                 )
 
-    def test_result_message_attribute_used(self):
-        tree = _tree(self.WHATSAPP)
-        found = False
-        for node in ast.walk(tree):
-            if isinstance(node, ast.FunctionDef) and node.name == "receive_webhook":
-                for child in ast.walk(node):
-                    if (isinstance(child, ast.Attribute)
-                            and child.attr == "message"
-                            and isinstance(child.value, ast.Name)
-                            and child.value.id == "result"):
-                        found = True
-        self.assertTrue(
-            found,
-            "BUG-2 NOT FIXED: result.message not found in receive_webhook(). "
-            "Must access the dataclass attribute, not use .get()."
-        )
-
+    def test_customer_ingress_never_calls_owner_command(self):
+        for filename in (self.WHATSAPP, "api/routes/webhooks.py"):
+            self.assertFalse(any(
+                isinstance(node, ast.Call) and
+                ((isinstance(node.func, ast.Attribute) and node.func.attr == "handle_command")
+                 or (isinstance(node.func, ast.Name) and node.func.id == "handle_command"))
+                for node in ast.walk(_tree(filename))),
+                "A customer webhook is not the owner command transport.")
 
 # ─────────────────────────────────────────────────────────────────────────────
-# BUG-3 — whatsapp.py: must use singleton, not per-request Orchestrator()
+# SECURITY — provider ingress must not import the owner orchestrator
 # ─────────────────────────────────────────────────────────────────────────────
 
-class TestBug3SingletonUsed(unittest.TestCase):
+class TestNoOwnerOrchestratorInCustomerIngress(unittest.TestCase):
 
     WHATSAPP = "api/routes/whatsapp.py"
 
@@ -174,24 +166,16 @@ class TestBug3SingletonUsed(unittest.TestCase):
                     "same pattern already used correctly in api/routes/commands.py."
                 )
 
-    def test_singleton_imported_at_module_level(self):
-        """Module must import the singleton `orchestrator`, not the class."""
-        tree = _tree(self.WHATSAPP)
-        found = False
-        for node in ast.walk(tree):
-            if isinstance(node, ast.ImportFrom):
-                if node.module == "orchestration.orchestrator":
-                    for alias in node.names:
-                        if alias.name == "orchestrator":
-                            found = True
-        self.assertTrue(
-            found,
-            "BUG-3 NOT FIXED: whatsapp.py does not import the singleton `orchestrator`. "
-            "Add: from orchestration.orchestrator import orchestrator"
-        )
+    def test_owner_orchestrator_not_imported(self):
+        for filename in (self.WHATSAPP, "api/routes/webhooks.py"):
+            tree = _tree(filename)
+            self.assertFalse(any(isinstance(node, ast.ImportFrom)
+                                 and node.module == "orchestration.orchestrator"
+                                 for node in ast.walk(tree)),
+                             "Public provider ingress must not import the owner orchestrator.")
 
     def test_class_Orchestrator_not_imported(self):
-        """Class Orchestrator (capital O) should not be imported — only singleton needed."""
+        """Customer ingress requires neither the class nor singleton."""
         tree = _tree(self.WHATSAPP)
         for node in ast.walk(tree):
             if isinstance(node, ast.ImportFrom):

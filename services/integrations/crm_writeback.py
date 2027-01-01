@@ -40,7 +40,7 @@ def _locate(rows, subject):
 
 
 def _append_once(read_rows, replace, sheet_id, subject, expected_range, marker, summary,
-                 expected_note_sha256=None, expected_project_request=None):
+                 expected_note_sha256=None, expected_project_request=None, public_tasks=(), public_tasks_only=False):
     rows = read_rows()
     original = _locate(rows, subject)
     if original is None:
@@ -54,13 +54,33 @@ def _append_once(read_rows, replace, sheet_id, subject, expected_range, marker, 
             return _blocked("project_request_changed")
     cell = f"'תור עבודה'!F{row}"
     line = f'{marker} {summary}'
+    task_lines, task_ids = [], []
+    for task in public_tasks:
+        ident = task.get("id", "")
+        task_marker = f"[ashbel-public-review:{ident}]"
+        if not re.fullmatch(r"[0-9a-f]{64}", ident) or ident in task_ids or old.count(task_marker) > 1:
+            return _blocked("invalid_public_task_identity")
+        task_ids.append(ident)
+        if task_marker not in old:
+            # Stable internal work-item identity; never make a duplicate
+            # lead or rewrite an existing due date/status.
+            fields = [task.get(k) for k in ("subject", "owner", "internal_due", "source_url", "next_action")]
+            if any(not isinstance(x, str) or not x.strip() or len(x) > 700 or "\n" in x or "\r" in x
+                   or "[ashbel-" in x.lower() for x in fields):
+                return _blocked("invalid_public_task_fields")
+            task_lines.append(task_marker + " " + " | ".join(fields) + " | HOLD; פנימי בלבד, ללא פנייה.")
+    if public_tasks_only and task_ids and not task_lines:
+        return {"status": "verified", "replayed": True, "cell": cell, "public_task_ids": task_ids}
     if old.count(marker) == 1 and line in old.splitlines():
-        return {'status': 'verified', 'replayed': True, 'cell': cell}
+        if task_lines:
+            return _blocked("public_task_readback_missing")
+        return {'status': 'verified', 'replayed': True, 'cell': cell,
+                **({"public_task_ids": task_ids} if task_ids else {})}
     if marker in old or expected_range != f"'תור עבודה'!A{row}:H{row}":
         return _blocked('work_item_changed')
     if expected_note_sha256 and hashlib.sha256(old.encode()).hexdigest() != expected_note_sha256:
         return _blocked('source_note_changed')
-    new = old + '\n' + line
+    new = old + '\n' + '\n'.join([line, *task_lines])
     if len(new) > 40000:
         return _blocked('work_item_note_too_large')
     request = {
@@ -76,14 +96,16 @@ def _append_once(read_rows, replace, sheet_id, subject, expected_range, marker, 
         verified = _locate(read_rows(), subject)
         if verified and verified[1] == new:
             return {'status': 'verified', 'replayed': True,
-                    'cell': f"'תור עבודה'!F{verified[0]}"}
+                    'cell': f"'תור עבודה'!F{verified[0]}",
+                    **({"public_task_ids": task_ids} if task_ids else {})}
         return _blocked('write_result_unconfirmed')
     if changed not in (0, 1):
         return _blocked('unexpected_write_count')
     verified = _locate(read_rows(), subject)
     if verified and verified[1] == new:
         return {'status': 'verified', 'replayed': changed == 0,
-                'cell': f"'תור עבודה'!F{verified[0]}"}
+                'cell': f"'תור עבודה'!F{verified[0]}",
+                **({"public_task_ids": task_ids} if task_ids else {})}
     return _blocked('writeback_readback_mismatch')
 
 
@@ -134,6 +156,15 @@ def write_review_note(event, context, decision):
             or not re.fullmatch(r'[0-9]{1,10}', sheet_id) or not raw):
         return _blocked('crm_writer_not_configured')
     reconciliation = decision.get("management_reconciliation") if management else None
+    public_tasks = decision.get("public_opportunity_tasks") or [] if management else []
+    if public_tasks:
+        proof = (reconciliation or {}).get("public_task_projection") or {}
+        if (not proof.get("passed") or proof.get("mode") != "native_deterministic"
+                or proof.get("source_fingerprint") != context.get("snapshot_sha256")
+                or proof.get("task_ids") != sorted(t.get("id") for t in public_tasks)
+                or any(t.get("execution") != "internal_review_only" or t.get("outreach_authorized") is not False
+                       or t.get("decision") != "HOLD" for t in public_tasks)):
+            return _blocked("public_task_projection_unverified")
     item = (reconciliation or decision.get('next_action') or {}).get('work_item')
     if management and (not item or item.get("subject") != MANAGEMENT_SUBJECT
             or item.get("kind") != "internal" or event.get("source_ref") != workbook
@@ -263,7 +294,9 @@ def write_review_note(event, context, decision):
                                expected_note_sha256=(item.get('evidence', {}).get('note_sha256')
                                                      if management else None),
                                expected_project_request=((event.get("facts") or {}).get("project_request_id")
-                                                         if management else None))
+                                                         if management else None),
+                               public_tasks=public_tasks,
+                               public_tasks_only=bool((reconciliation or {}).get("public_tasks_only")))
         # Calendar is a separate verified side effect of an already verified CRM
         # change. Never report it as synchronized when the provider is unconnected.
         if receipt['status'] == 'verified' and not management:

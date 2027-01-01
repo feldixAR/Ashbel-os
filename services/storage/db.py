@@ -37,14 +37,14 @@ def _build_engine():
                 # independent workers start together. Keep native transactional
                 # uniqueness available even if this optimization is contended.
                 cursor.execute("PRAGMA busy_timeout=250")
-                if cursor.execute("PRAGMA journal_mode").fetchone()[0].lower() != "wal":
-                    try:
+                try:
+                    if cursor.execute("PRAGMA journal_mode").fetchone()[0].lower() != "wal":
                         cursor.execute("PRAGMA journal_mode=WAL")
-                    except sqlite3.OperationalError as exc:
-                        code = getattr(exc, "sqlite_errorcode", None)
-                        if code is None or (code & 255) not in (sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED):
-                            raise
-                        log.info("SQLite WAL mode change deferred: database busy")
+                except sqlite3.OperationalError as exc:
+                    code = getattr(exc, "sqlite_errorcode", None)
+                    if code is None or (code & 255) not in (sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED):
+                        raise
+                    log.info("SQLite WAL mode check/change deferred: database busy")
                 cursor.execute("PRAGMA busy_timeout=30000")
                 cursor.execute("PRAGMA foreign_keys=ON")
             finally:
@@ -222,12 +222,12 @@ def _run_column_migrations() -> None:
     "UPDATE leads SET status='hot'         WHERE status='\u05de\u05ea\u05e2\u05d9\u05d9\u05df'",
     "UPDATE leads SET status='closed_won'  WHERE status='\u05e1\u05d2\u05d5\u05e8_\u05d6\u05db\u05d4'",
     "UPDATE leads SET status='closed_lost' WHERE status='\u05e1\u05d2\u05d5\u05e8_\u05d4\u05e4\u05e1\u05d9\u05d3'",
-    # Claude bridge — sensitive action flow
+    # Preserve historical provider audit schema; no active dispatch
         "ALTER TABLE claude_tasks ADD COLUMN IF NOT EXISTS sensitive     BOOLEAN DEFAULT FALSE",
         "ALTER TABLE claude_tasks ADD COLUMN IF NOT EXISTS preview_plan  TEXT",
         # GPT connector — review layer
         "ALTER TABLE claude_tasks ADD COLUMN IF NOT EXISTS review_notes          TEXT",
-        # OpenClaw audit tagging
+        # Historical orchestration provenance
         "ALTER TABLE claude_tasks ADD COLUMN IF NOT EXISTS orchestration_source  VARCHAR(60)",
     ]
     try:
@@ -255,3 +255,4 @@ def health_check() -> bool:
     except Exception as e:
         log.error(f"Database health check failed: {e}")
         return False
+

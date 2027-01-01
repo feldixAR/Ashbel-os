@@ -10,13 +10,13 @@ from zoneinfo import ZoneInfo
 
 
 PROJECT_SUBJECT = "הפעלת החברה הרב־סוכנית — ביצוע ובקרת תוצאה"
-PROJECT_REQUEST = re.compile(r"\[ashbel-project-review:([0-9a-f]{32})(?::(deal-priorities))?\]")
+PROJECT_REQUEST = re.compile(r"\[ashbel-project-review:([0-9a-f]{32})(?::(deal-priorities|prospecting))?\]")
 
 def parse_project_marker(line):
     match = PROJECT_REQUEST.fullmatch(line)
     if not match:
         raise ValueError("project_request_invalid_or_ambiguous")
-    return {"request_id": match.group(1), "review_scope": "deal_priorities" if match.group(2) else "portfolio"}
+    return {"request_id": match.group(1), "review_scope": (match.group(2) or "portfolio").replace("-", "_")}
 
 
 def project_request_details(context):
@@ -117,8 +117,50 @@ def _background_evidence(stored):
                             "attested_candidate_stage", "evidence_hash")} for item in samples],
                 "sample_omitted": omitted, "financial_recognition": False,
                 "external_execution": False}}
+    # Expose bounded goal-review evidence without copying customer actions into receipts.
+    progress = decision.get("goal_progress") or {}
+    goals = {}
+    if (progress.get("status") == "baseline_evidence_required"
+            and progress.get("source_fingerprint") == facts["snapshot_sha256"]
+            and progress.get("source_version") == facts["source_version"]
+            and progress.get("spec_revision") == facts["spec_revision"]
+            and progress.get("external_execution") is False
+            and progress.get("source_write") is False):
+        weekly = progress.get("weekly_review") or {}
+        daily = progress.get("daily_action_plan") or {}
+        daily_actions = daily.get("actions") or []
+        # Expose a separately named persisted plan receipt, never conflate
+        # it with reconciliation/writeback or a completed business action.
+        daily_valid = (daily.get("source_fingerprint") == facts["snapshot_sha256"]
+                       and daily.get("source_version") == facts["source_version"]
+                       and daily.get("spec_revision") == facts["spec_revision"]
+                       and daily.get("business_execution_verified") is False
+                       and daily.get("status") in {"source_bound_internal_plan", "blocked_no_source_bound_action"}
+                       and ((daily.get("status") == "source_bound_internal_plan") == bool(daily_actions))
+                       and 0 <= len(daily_actions) <= 3
+                       and len({a.get("ref") for a in daily_actions}) == len(daily_actions)
+                       and all(a.get("execution") == "internal_review_only"
+                               and a.get("outreach_authorized") is False and a.get("next_action")
+                               and a.get("owner") and a.get("internal_due")
+                               and re.fullmatch(r"(?:'(?:תור עבודה|לידים)'|לוח בקרה)!A(\d+):[A-Z]+\1", a.get("ref", ""))
+                               for a in daily_actions))
+        goals = {"goal_review": {
+            "status": progress["status"], "baseline_due": progress.get("baseline_due"),
+            "week_start": weekly.get("week_start"), "week_end": weekly.get("week_end"),
+            "monthly_profit_goal_ils": progress.get("monthly_profit_goal_ils"),
+            "monthly_profit_actual_ils": progress.get("monthly_profit_actual_ils"),
+            "profit_gap_ils": progress.get("profit_gap_ils"),
+            "activity_quota": weekly.get("activity_quota"),
+            "metric_states": {k: v.get("state") for k, v in weekly.get("metrics", {}).items()},
+            "daily_priority_count": len(progress.get("daily_priorities", [])),
+        }}
+        if daily_valid:
+            goals["daily_work_plan"] = {**daily, "readback_verified": True,
+                                       "qa_passed": True}
+    elif progress.get("status") == "blocked":
+        goals = {"goal_review": {"status": "blocked"}}
     # Bounded decision receipt: no customer names, contacts, history or raw prompts.
-    return {**lifecycle_receipt, "background_review_verified": True, "qa_passed": True,
+    return {**lifecycle_receipt, **goals, "background_review_verified": True, "qa_passed": True,
             "review_scope": facts.get("review_scope", "portfolio"),
             "decision_code": decision.get("code"), "decision_refs": refs,
             "source_version": facts["source_version"], "spec_revision": facts["spec_revision"],
@@ -172,7 +214,8 @@ def run_management_review(context, *, runtime=None, project_request=None):
                     and prior_facts.get("snapshot_sha256") == context["snapshot_sha256"]
                     and prior_facts.get("source_version") == context["source_version"]
                     and prior_facts.get("spec_revision") == spec["revision"]
-                    and prior_facts.get("project_request_id") == project_request):
+                    and prior_facts.get("project_request_id") == project_request
+                    and (review_scope != "prospecting" or prior_facts.get("request_slot") == slot)):
                 # The existing event lease and retry bound decide whether it
                 # can resume. Never create a replacement event on retry.
                 recovery_attempted = True
@@ -209,6 +252,7 @@ def run_management_review(context, *, runtime=None, project_request=None):
                 "lead_count": context["lead_count"],
                 "work_count": context["work_count"],
                 **({"project_request_id": project_request} if project_request else {}),
+                **({"request_slot": slot} if review_scope == "prospecting" else {}),
             },
         })
     except ValueError:
@@ -244,6 +288,7 @@ def run_management_review(context, *, runtime=None, project_request=None):
     receipt["execution_mode"] = output.get("mode")
     receipt["model_specialists_status"] = (output.get("ai_specialists") or {}).get("status")
     receipt.update(_background_evidence(stored))
+    receipt["business_acceptance"] = False
     if writeback.get("status") == "verified":
         from services.integrations.crm_writeback import MANAGEMENT_SUBJECT
         action = (output.get("ceo_decision") or {}).get("management_reconciliation") or {}
@@ -270,3 +315,145 @@ def run_management_review(context, *, runtime=None, project_request=None):
     # authorized business action and its readback are required for completion.
     return receipt
 
+def read_daily_management_result(*, runtime=None, clock=None, project_event_id=None):
+    """Read only today's durable scheduled event; never invoke discovery or a retry.
+
+    A provider/scheduler failure is not a zero-lead outcome. Expose the
+    recorded states separately from actual business acceptance.
+    """
+    slot = (clock or datetime.now(ZoneInfo("Asia/Jerusalem"))).astimezone(
+        ZoneInfo("Asia/Jerusalem")).date().isoformat()
+    axes = ("private_homes", "residential_buildings", "referral_partners")
+    result = {"slot": slot, "status": "not_recorded", "business_acceptance": False,
+              "qa_passed": False, "research_status": "not_recorded",
+              "axes": {axis: {"status": "not_verified", "candidate_count": None}
+                       for axis in axes}}
+    try:
+        if runtime is None:
+            from services.business_events import runtime
+        if project_event_id is not None:
+            event = runtime.get_event(project_event_id)
+            from services.business_events.runtime import prospecting_event_slot
+            if not event or prospecting_event_slot(event) != slot:
+                return result
+        else:
+            event = runtime.get_source_event("scheduled_management", f"daily-plan:{slot}")
+    except Exception:
+        return {**result, "status": "receipt_unavailable"}
+    if not event:
+        return result
+    result.update(status=event.get("status") or "unverified",
+                  event_id=event.get("id"), trace_id=event.get("trace_id"),
+                  occurred_at=event.get("occurred_at"))
+    facts, output = event.get("facts") or {}, event.get("output") or {}
+    result.update(source_version=facts.get("source_version"),
+                  spec_revision=facts.get("spec_revision"),
+                  writeback_status=(output.get("source_writeback") or {}).get("status"),
+                  model_status=(output.get("ai_specialists") or {}).get("status"),
+                  model_reason=(output.get("ai_specialists") or {}).get("reason"),
+                  reason=event.get("last_error_code"))
+    # Do not label a structural receipt as independent business acceptance.
+    try:
+        result["qa_passed"] = bool(_background_evidence(event).get("qa_passed"))
+    except (TypeError, ValueError, KeyError):
+        result["qa_passed"] = False
+    research = output.get("public_opportunity_research")
+    if not isinstance(research, dict):
+        return result
+    result.update(research_status=research.get("status") or "unverified",
+                  research_reason=research.get("reason"),
+                  source_performance=research.get("source_performance"))
+    coverage = research.get("revenue_axis_coverage") or {}
+    if not isinstance(coverage, dict):
+        coverage = {}
+    # Use only the event's historical admission receipts. Do not read or
+    # reserve the current ledger from this dashboard or imply actual billing.
+    from services.business_events.openai_pilot import public_guard_diagnostic
+    metadata = research.get("research") or {}
+    if not isinstance(metadata, dict):
+        metadata = {}
+    for when in ("before", "after"):
+        guard = public_guard_diagnostic(metadata.get(f"pilot_guard_{when}_research"))
+        if guard is not None:
+            result[f"pilot_guard_{when}_research"] = guard
+    axis_receipts = metadata.get("axis_receipts") or {}
+    failure_receipts = metadata.get("axis_failure_receipts") or {}
+    if not isinstance(axis_receipts, dict):
+        axis_receipts = {}
+    if not isinstance(failure_receipts, dict):
+        failure_receipts = {}
+    def known_count(value):
+        return value if type(value) is int and 0 <= value <= 10**7 else None
+    def known_bool(value):
+        return value if type(value) is bool else None
+    for axis in axes:
+        entry = coverage.get(axis) or {}
+        if not isinstance(entry, dict):
+            continue
+        count = entry.get("candidate_count")
+        if entry.get("status") in {"research_blocked", "not_searched_in_this_batch", "not_verified"}:
+            count = None
+        receipt = axis_receipts.get(axis) or {}
+        failure = failure_receipts.get(axis) or {}
+        if not isinstance(receipt, dict):
+            receipt = {}
+        if not isinstance(failure, dict):
+            failure = {}
+        # A count of direct attempts is not a count of eligible sources or
+        # actual paid requests. Missing receipt data stays unknown.
+        attempts = entry.get("direct_attempt_count", failure.get("direct_attempt_count"))
+        if attempts is None and isinstance(receipt.get("direct_attempts"), list):
+            attempts = len(receipt["direct_attempts"])
+        remaining = entry.get("remaining_url_count", failure.get("remaining_url_count",
+                    receipt.get("remaining_url_count")))
+        if failure:
+            reported_calls = failure.get("observed_tool_calls")
+            if reported_calls is None and failure.get("reason") in {
+                    "openai_pilot_lifetime_limit", "openai_plan_access_pending",
+                    "openai_pilot_model_not_allowed", "openai_pilot_durable_budget_unavailable",
+                    "openai_pilot_budget_ledger_unverified", "public_research_time_budget_exhausted",
+                    "public_research_direct_evidence_preferred", "public_research_source_focus_direct_only"}:
+                reported_calls = 0
+        else:
+            reported_calls = receipt.get("search_calls")
+        result["axes"][axis] = {
+            "direct_attempt_count": known_count(attempts),
+            "remaining_url_count": known_count(remaining),
+            "direct_scan_partial": known_bool(entry.get("direct_scan_partial", receipt.get("direct_scan_partial"))),
+            "receipt_reused": known_bool(receipt.get("receipt_reused", failure.get("receipt_reused"))),
+            "observed_tool_calls": known_count(reported_calls),
+            "status": entry.get("status") or "not_verified",
+            "reason": entry.get("reason"),
+            "candidate_count": count if type(count) is int and count >= 0 else None,
+            "alum_tender_coverage":entry.get("alum_tender_coverage",[]),
+        }
+    for key in ("verified_new_leads", "verified_open_rfqs"):
+        count = research.get(key)
+        result[key] = count if type(count) is int and count >= 0 else None
+    # Expose internal tasks only as recorded candidates, not contacts or leads.
+    candidate_audit = (project_event_id is None or
+                       ((research.get("projection_audit") or {}).get("passed")
+                        and research.get("canonical_snapshot_sha256") == output.get("source_fingerprint")))
+    if result["qa_passed"] and candidate_audit and research.get("status") == "screened_read_only":
+        from services.business_events.owner_decisions import project_candidate
+        result["candidates"] = [
+            project_candidate(row,event_id=result["event_id"],council=research.get("phase1_council"))
+            for row in (research.get("candidates") or []) if isinstance(row, dict)
+        ]
+    return result
+
+
+
+def read_project_prospecting_result(*, runtime=None, clock=None):
+    """Overlay a scoped verified discovery in the dashboard, never rerun it."""
+    if runtime is None:
+        from services.business_events import runtime
+    instant = clock or datetime.now(ZoneInfo("Asia/Jerusalem"))
+    slot = instant.astimezone(ZoneInfo("Asia/Jerusalem")).date().isoformat()
+    try:
+        event_id = runtime.latest_project_prospecting_event(slot)
+    except Exception:
+        return None
+    if not event_id:
+        return None
+    return read_daily_management_result(runtime=runtime, clock=instant, project_event_id=event_id)

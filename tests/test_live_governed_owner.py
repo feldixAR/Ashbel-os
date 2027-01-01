@@ -58,10 +58,10 @@ def test_owner_request_includes_latest_spec_in_model_context(monkeypatch):
     assert "עסקה חמה" in first.get_json()["data"]["message"]
 
 
-def test_live_spec_is_part_of_model_system_prompt_and_cacheable(monkeypatch):
-    from routing.model_router import model_router
+def test_live_spec_is_part_of_openai_model_system_prompt(monkeypatch):
+    from services.business_events import openai_responses
     provider = Mock(return_value='{"intent":"answer","answer":"לפי הגרסה העדכנית."}')
-    monkeypatch.setattr(model_router, "call_model", provider)
+    monkeypatch.setattr(openai_responses, "invoke_owner", provider)
     ctx = {
         "actions": [], "as_of_date_il": "2026-12-06",
         "governing_spec": {"health": "read_ok", "revision": "rev-17",
@@ -69,5 +69,7 @@ def test_live_spec_is_part_of_model_system_prompt_and_cacheable(monkeypatch):
     }
     result = owner_chat._model_answer("מה השתנה?", {}, ctx, [], None)
     assert result["intent"] == "answer"
-    assert "החלטה מחייבת חדשה" in provider.call_args.args[1]
-    assert provider.call_args.kwargs["use_cache"] is True
+    assert "החלטה מחייבת חדשה" in provider.call_args.args[0]
+    assert provider.call_args.kwargs["output_schema"] == owner_chat._OWNER_PLAN_SCHEMA
+    provider.assert_called_once()
+

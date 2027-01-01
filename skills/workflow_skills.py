@@ -106,70 +106,13 @@ def mark_approval_required(item: dict[str, Any], reason: str = "") -> dict[str, 
 # ── CRM push ──────────────────────────────────────────────────────────────────
 
 def push_to_crm(lead: dict[str, Any], session: Any = None) -> str:
-    """
-    Persist a discovered/inbound lead to DB via LeadRepository.
-    Returns the new or existing lead_id.
-    session arg kept for API compat but repo manages its own sessions.
-    """
-    from services.storage.repositories.lead_repo import LeadRepository
-    from services.storage.db import get_session as _get_session
-
-    repo = LeadRepository()
-    # Check for existing by phone/email
-    existing = None
-    if lead.get("phone"):
-        existing = repo.find_by_phone(lead["phone"])
-    if not existing and lead.get("email"):
-        existing = repo.find_by_email(lead["email"])
-
-    if existing:
-        return existing.id
-
-    from services.storage.models.lead import LeadModel
-    from services.storage.models.base import new_uuid
-    new_lead = LeadModel(
-        id=new_uuid(),
-        name=lead.get("name") or "ליד חדש",
-        phone=lead.get("phone") or "",
-        email=lead.get("email") or "",
-        city=lead.get("city") or "",
-        company=lead.get("company") or "",
-        source=lead.get("source_type") or "acquisition",
-        sector="aluminum",
-        score=lead.get("score") or 0,
-        status="חדש",
-        notes=lead.get("notes") or "",
-        next_action=lead.get("outreach_draft") or "",
-    )
-    # Extended columns (added via migration)
-    for col in ("source_type", "source_url", "segment", "outreach_action",
-                "outreach_draft", "is_inbound", "discovery_session_id",
-                "meeting_suggested", "geo_fit_score"):
-        if hasattr(new_lead, col) and col in lead:
-            setattr(new_lead, col, lead[col])
-
-    new_lead.status = "new"
-    new_lead.next_action = lead.get("next_action") or lead.get("outreach_draft") or ""
-    new_lead.next_action_due = lead.get("next_action_due") or ""
-    new_lead.potential_value = lead.get("estimated_value") or lead.get("budget") or 0
-    new_lead.priority_score = float(lead.get("score") or 0)
-    for col in ("work_type", "project_stage", "estimated_value", "source_file",
-                "import_batch", "address", "decision_maker", "score_reason",
-                "priority", "ready_for_proposal", "missing_photos",
-                "missing_plans", "missing_measurements", "missing_address",
-                "missing_decision_maker", "missing_budget",
-                "missing_project_stage", "proposal_followup_date",
-                "proposal_metadata"):
-        if hasattr(new_lead, col) and col in lead:
-            setattr(new_lead, col, lead[col])
-
-    with _get_session() as s:
-        s.add(new_lead)
-    return new_lead.id
+    """Historical local CRM writer retired. No synthetic canonical identities."""
+    raise RuntimeError("Legacy local CRM writes disabled; use verified canonical intake")
 
 
 def update_lead_status(lead_id: str, status: str, note: str = "", session: Any = None) -> bool:
     """Update lead status and append a history note."""
+    raise RuntimeError("Legacy local CRM writes disabled; use verified canonical intake")
     from services.storage.repositories.lead_repo import LeadRepository
     from services.storage.db import get_session as _get_session
     repo = LeadRepository()

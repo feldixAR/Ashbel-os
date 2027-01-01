@@ -203,10 +203,10 @@ def auto_improve_agents() -> ImprovementReport:
             if total<5: continue
             rate=success/total
             if rate<0.6:
-                old_model=MemoryStore.get_agent(agent_id,"model","claude_haiku")
-                MemoryStore.set_routing_override(f"agent_{agent_id}","claude_sonnet")
-                routing_updates[agent_id]="claude_sonnet"
-                improvements.append(AgentImprovement(agent_name=name,metric="success_rate",old_value=round(rate*100,1),new_value=0,action_taken=f"שדרוג מודל מ-{old_model} ל-claude_sonnet"))
+                old_model=MemoryStore.get_agent(agent_id,"model","review_required")
+                # Model changes require the approved OpenAI policy; advice only.
+                routing_updates[agent_id]="review_required"
+                improvements.append(AgentImprovement(agent_name=name,metric="success_rate",old_value=round(rate*100,1),new_value=0,action_taken=f"בקש בדיקת איכות למודל {old_model}; ללא שינוי ניתוב"))
         for aud in ["architects","contractors","private"]:
             best=MemoryStore.get_best_template(aud)
             if best: template_updates[aud]=best[:50]+"..."

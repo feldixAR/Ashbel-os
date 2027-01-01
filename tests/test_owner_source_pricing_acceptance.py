@@ -110,13 +110,13 @@ def controlled_owner(monkeypatch):
 
 
 def test_free_language_owner_request_uses_actual_pricing_tool_without_write(controlled_owner, monkeypatch):
-    from routing.model_router import model_router
+    from services.business_events import openai_responses
     provider = Mock(return_value=json.dumps({
         "intent": "pricing", "subject": None, "openings": [
             {"package": "7000 מונובלוק בידודית", "width_mm": 1500,
              "height_mm": 1200, "quantity": 1}],
     }, ensure_ascii=False))
-    monkeypatch.setattr(model_router, "call_model", provider)
+    monkeypatch.setattr(openai_responses, "invoke_owner", provider)
     response, status = owner_chat.respond(
         "קיבלתי מפרט: 7000 מונובלוק בידודית פתח 1500×1200. תמחור?", {})
     assert status == 200
@@ -125,12 +125,12 @@ def test_free_language_owner_request_uses_actual_pricing_tool_without_write(cont
     assert "3,201" in data["message"]
     assert "התקנה" in data["message"]
     assert "אין עדיין מחיר מכירה" in data["message"]
-    assert "אסור להציג מחיר חסר כאפס" in provider.call_args.args[1]
+    assert "אסור להציג מחיר חסר כאפס" in provider.call_args.args[0]
 
 
 def test_model_pricing_route_with_missing_workbook_refuses_amount(controlled_owner, monkeypatch):
-    from routing.model_router import model_router
-    monkeypatch.setattr(model_router, "call_model", Mock(return_value=json.dumps({
+    from services.business_events import openai_responses
+    monkeypatch.setattr(openai_responses, "invoke_owner", Mock(return_value=json.dumps({
         "intent": "pricing", "openings": [{"package": "7000 מונובלוק בידודית",
                                          "width_mm": 1500, "height_mm": 1400}],
     })))
@@ -162,3 +162,55 @@ def test_pricing_unavailable_fails_closed_no_fake_amount(monkeypatch):
           "height_mm": 1200}], rows=None)
     assert answer["status"] == "blocked" and answer["amount_ils"] is None
     assert "sensitive-provider" not in str(answer)
+
+
+def test_all_explicit_openings_and_quantities_match_as_single_source_bound_total():
+    text = ("7000 מונובלוק בידודית 1500×1200 וגם "
+            "4500 קיפ בידודית חלבית 600×800 ×2")
+    lines = [
+        {"package": "7000 מונובלוק בידודית", "width_mm": 1500, "height_mm": 1200},
+        {"package": "4500 קיפ בידודית חלבית", "width_mm": 600, "height_mm": 800, "quantity": 2},
+    ]
+    result = pricing_reference.evaluate_openings(text, lines, rows=SOURCE)
+    assert result["status"] == "reference_only"
+    assert result["reference_manufacturing_ils_ex_vat"] == 3201 + 2 * 841
+    assert result["opening_evidence_scope"] == "explicit_dimensioned_owner_clauses_only"
+    assert len(result["pricing_source_version"]) == 64
+    assert result["profit_ils"] is None
+
+
+@pytest.mark.parametrize("variant", ["omitted", "wrong_quantity", "duplicated", "cross_paired", "unspecified"])
+def test_partial_or_cross_paired_model_extraction_cannot_return_total(variant):
+    first = {"package": "7000 מונובלוק בידודית", "width_mm": 1500, "height_mm": 1200}
+    second = {"package": "4500 קיפ בידודית חלבית", "width_mm": 600, "height_mm": 800, "quantity": 2}
+    text = "7000 מונובלוק בידודית 1500×1200 וגם 4500 קיפ בידודית חלבית 600×800 ×2"
+    lines = [first, second]
+    rows = SOURCE + [source_row(first["package"], 600, 800, 555),
+                     source_row(second["package"], 1500, 1200, 666)]
+    if variant == "omitted":
+        lines = [first]
+    elif variant == "wrong_quantity":
+        lines = [{**first, "quantity": 2}, {**second, "quantity": 1}]
+    elif variant == "duplicated":
+        lines = [first, second, first]
+    elif variant == "cross_paired":
+        lines = [{**first, "width_mm": 600, "height_mm": 800},
+                 {**second, "width_mm": 1500, "height_mm": 1200}]
+    else:
+        text += " וגם דלת נוספת ללא מידות"
+    result = pricing_reference.evaluate_openings(text, lines, rows=rows)
+    assert result["status"] == "blocked"
+    assert result["reason"] == "owner_opening_coverage_unverified"
+    assert result["amount_ils"] is None and "reference_manufacturing_ils_ex_vat" not in result
+
+
+
+def test_explicit_hebrew_word_quantity_preserves_exact_source_total():
+    text = ("תמחור להשוואה: 7000 מונובלוק בידודית 1500×1200 מ״מ כמות 1, "
+            "ושני חלונות 4500 קיפ בידודית חלבית 600×800")
+    openings = [{"package": "7000 מונובלוק בידודית", "width_mm": 1500, "height_mm": 1200, "quantity": 1},
+                {"package": "4500 קיפ בידודית חלבית", "width_mm": 600, "height_mm": 800, "quantity": 2}]
+    result = pricing_reference.evaluate_openings(text, openings, rows=SOURCE)
+    assert result["status"] == "reference_only"
+    assert result["reference_manufacturing_ils_ex_vat"] == 4883
+    assert pricing_reference.evaluate_openings(text, [openings[0], {**openings[1], "quantity": 1}], rows=SOURCE)["status"] == "blocked"

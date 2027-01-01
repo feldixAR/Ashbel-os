@@ -58,21 +58,30 @@ def call_limit(words: str) -> int | None:
     return 1 if _SINGULAR_CALL.search(words) else None
 
 
-def _call_stage(item: dict) -> str | None:
+def _call_stage(item: dict, *, lead=False) -> str | None:
+    if item.get("disposition") == "completed" or item.get("overdue_review") or item.get("contact_identity_status") == "ambiguous_shared_phone" or item.get("contact_gate") in {"blocked", "needs_review"}:
+        return None
+    evidence_missing = False
+    if lead or item.get("kind") == "customer" or item.get("source_type") == "lead_followup" or item.get("lead_id") or "contact_permission" in item:
+        from services.integrations.business_source import contact_permission_state
+        if contact_permission_state(item.get("contact_permission"), item.get("status"), item.get("verification_status")) != "actionable":
+            return None
+        if not item.get("due_date") or not item.get("evidence", {}).get("range") or not item.get("evidence", {}).get("snapshot_sha256"):
+            evidence_missing = True
     action = item.get("action") or ""
     status = item.get("status") or ""
-    if item.get("disposition") == "completed" or not (_CALL_STEP.search(action) or _CALL_PREP.search(action)):
+    if item.get("overdue_review") or item.get("disposition") == "completed" or not (_CALL_STEP.search(action) or _CALL_PREP.search(action)):
         return None
     # A history entry or an instruction forbidding a call is never a call task.
     if _NOT_A_CALL.search(action):
         return None
-    if item.get("disposition") != "actionable" or item.get("blocked_reasons") or _NOT_A_CALL.search(status):
+    if evidence_missing or item.get("disposition") != "actionable" or item.get("blocked_reasons") or _NOT_A_CALL.search(status):
         return "לבירור לפני חיוג"
     if _CALL_APPROVAL.search(f"{action} {status}"):
         return "נדרש אישור לפני פנייה"
     if _CALL_PREP.search(action):
         return "הכנת שיחה"
-    if _CALL_CONDITION.search(action):
+    if _CALL_CONDITION.search(re.sub(r"(?:לבדוק|לברר|לאמת) אם", "", action)):
         return "מותנה בבדיקה"
     return "למעקב טלפוני"
 
@@ -80,8 +89,10 @@ def _call_stage(item: dict) -> str | None:
 def call_queue_reply(context, *, limit=None, exclude=None, offset=0):
     """Show sourced call work across customers, suppliers and partners, without dialing."""
     groups = {}
-    for item in [*context.get("actions", []), *context.get("lead_followups", [])]:
-        stage = _call_stage(item)
+    for item, lead in [(r, False) for r in context.get("actions", [])] + [(r, True) for r in context.get("lead_followups", [])]:
+        stage = _call_stage(item, lead=lead)
+        if stage == "למעקב טלפוני" and context.get("as_of_date_il") and item.get("due_date") != context["as_of_date_il"]:
+            stage = "לבירור לפני חיוג"
         if stage and item["subject"] != exclude:
             groups.setdefault(stage, []).append(item)
     if not groups:
@@ -108,7 +119,7 @@ def call_queue_reply(context, *, limit=None, exclude=None, offset=0):
         if stage == "לבירור לפני חיוג" and item.get("source_type") == "lead_followup":
             detail += " · לבדוק אם כבר בוצע מעקב ומה הסטטוס העדכני."
         phone = item.get("phone") or ""
-        if re.fullmatch(r"[+0-9() \-]{8,20}", phone):
+        if stage == "למעקב טלפוני" and re.fullmatch(r"[+0-9() \-]{8,20}", phone):
             detail += f"\n{phone}"
         line = f"{subject} · {stage}\n{detail}"
         units = len(line.encode("utf-16-le")) // 2 + 2
@@ -125,13 +136,17 @@ def previous_contacts(context, state):
     """Resolve only phones that appeared in the last answer and still match their CRM row."""
     previous = state.get("last_answer") or ""
     positions = []
-    for row in [*context.get("actions", []), *context.get("lead_followups", [])]:
+    for row, lead in [(r, False) for r in context.get("actions", [])] + [(r, True) for r in context.get("lead_followups", [])]:
+        if row.get("contact_identity_status") == "ambiguous_shared_phone" or _call_stage(row, lead=lead) != "למעקב טלפוני":
+            continue
+        if context.get("as_of_date_il") and row.get("due_date") != context["as_of_date_il"]:
+            continue
         name = row["subject"].splitlines()[0]
         phone = row.get("phone") or ""
         if not re.fullmatch(r"(?:0|\+972[- ]?)\d{1,2}[- ]?\d{7}", phone):
             continue
         for block in previous.split("\n\n"):
-            if block.splitlines() and block.splitlines()[0] in (name, name + " · " + (_call_stage(row) or "")) and phone in block.splitlines()[1:]:
+            if block.splitlines() and block.splitlines()[0] in (name, name + " · " + (_call_stage(row, lead=lead) or "")) and phone in block.splitlines()[1:]:
                 positions.append((previous.index(block), row))
                 break
     positions.sort(key=lambda entry: entry[0])

@@ -8,7 +8,6 @@ psycopg2-binary>=2.9.9        # PostgreSQL driver (production)
 # sqlite3 is part of Python stdlib — no package needed for development
 
 # ── AI Providers ──────────────────────────────────────────────────────────────
-anthropic>=0.25.0
 openai>=1.68.0  # Responses API for optional bounded specialists
 
 # ── Scheduling ────────────────────────────────────────────────────────────────
@@ -42,3 +41,7 @@ pdfplumber>=0.11.0             # PDF lead import parsing
 
 # trigger redeploy 1774333173553
 # v3.0-batch10
+
+# Default-off MCP OAuth authorization-code + PKCE integration
+Authlib==1.10.0
+joserfc==1.8.0

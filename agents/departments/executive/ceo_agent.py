@@ -92,7 +92,7 @@ class CEOAgent(BaseAgent):
                 capabilities=params.get("capabilities", []),
                 task_types=params.get("task_types", ["sales"]),
                 actions=params.get("actions", ["handle_sales"]),
-                model_preference=params.get("model", "claude_haiku"),
+                model_preference=params.get("model", "review_required"),
                 context=command,
             )
         else:

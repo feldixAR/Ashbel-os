@@ -11,7 +11,7 @@ from zoneinfo import ZoneInfo
 
 from api.middleware import _error, ok
 from api.routes.commands import _business_review, _record_owner_update, _topic_words
-from api.routes.owner_chat_intent import call_limit, call_queue_reply, previous_contacts
+from api.routes.owner_chat_intent import call_limit, call_queue_reply, previous_contacts, _call_stage
 from services.business_events import runtime
 from services.business_events.departments import ROLES
 from services.integrations.business_source import context_plan, load_business_context
@@ -19,9 +19,9 @@ from services.integrations.business_source import context_plan, load_business_co
 log = logging.getLogger(__name__)
 SOURCE_REF = "ashbelos:owner-telegram"
 _QUEUE_TOOLS = {"tasks", "all_tasks", "more", "calls", "all_calls", "deals"}
-_ACTION_TOOLS = _QUEUE_TOOLS | {"contact_cards", "call_brief", "prospecting", "project", "changes", "update", "external_action", "pricing"}
+_ACTION_TOOLS = _QUEUE_TOOLS | {"contact_cards", "call_brief", "prospecting", "project", "changes", "update", "external_action", "pricing", "lifecycle", "lifecycle_evidence"}
 _RESPONSE_TOOLS = {"answer", "research", "draft", "revision"}
-_INVESTIGATION_TOOLS = {"project", "changes", "prospecting", "tasks", "deals", "calls", "update", "external_action", "pricing"}
+_INVESTIGATION_TOOLS = {"project", "changes", "prospecting", "tasks", "deals", "calls", "update", "external_action", "pricing", "lifecycle", "lifecycle_evidence"}
 
 # The existing intent and tool validators remain authoritative. A static
 # schema prevents a normal follow-up from failing on malformed provider JSON.
@@ -46,7 +46,28 @@ _PLAN_FIELDS = {
     "only_previous": {"type": "boolean"}, "fact": {"type": "string"},
     "openings": {"type": "array", "items": _OPENING_SCHEMA}, "scenario": _SCENARIO_SCHEMA,
 }
-_OWNER_PLAN_SCHEMA = _object_schema({
+def _strict_plan_schema(schema):
+    """OpenAI strict object schemas require every key; optional keys are nullable."""
+    if schema.get("type") == "object":
+        required = set(schema["required"])
+        fields = {key: _strict_plan_schema(value) for key, value in schema["properties"].items()}
+        fields = {key: value if key in required else {"anyOf": [value, {"type": "null"}]}
+                  for key, value in fields.items()}
+        return _object_schema(fields, list(fields))
+    if schema.get("type") == "array":
+        return {**schema, "items": _strict_plan_schema(schema["items"])}
+    return schema
+
+
+def _without_null_fields(value):
+    if isinstance(value, dict):
+        return {key: _without_null_fields(item) for key, item in value.items() if item is not None}
+    if isinstance(value, list):
+        return [_without_null_fields(item) for item in value]
+    return value
+
+
+_OWNER_PLAN_SCHEMA = _strict_plan_schema(_object_schema({
     **_PLAN_FIELDS,
     "intent": {"type": "string", "enum": sorted(_ACTION_TOOLS | _RESPONSE_TOOLS | {"investigate"})},
     "answer": {"type": "string"},
@@ -54,11 +75,11 @@ _OWNER_PLAN_SCHEMA = _object_schema({
         **_PLAN_FIELDS,
         "intent": {"type": "string", "enum": sorted(_INVESTIGATION_TOOLS)},
     }, ["intent", "subject", "areas", "departments"])},
-}, ["intent", "subject", "areas", "departments", "answer", "steps"])
+}, ["intent", "subject", "areas", "departments", "answer", "steps"]))
 
 # Conversation requirements from the unified AshbelOS specification, §2–5.
 _OPERATING_RULES = (
-    "נהל את אסיף אלומיניום לפי מטרת הבעלים והקשר השיחה. "
+    "נהל את אשבל מערכות אלומיניום לפי מטרת הבעלים והקשר השיחה. "
     "עובדה מאומתת ומתוארכת מה־CRM גוברת על היסטוריה; סתירה מהותית דורשת בירור. "
     "בחן חלופות, חסמים והשלכות עסקיות. הפעל רק כלים שתורמים להחלטה. "
     "הבדל בין תכנון, ביצוע ואימות ובין אומדן, הצעה, חתימה וגבייה. "
@@ -86,6 +107,24 @@ def _spoken_item(message, items, active):
     if not matches and "פרויקט אחר" not in words and "הפרויקט השני" not in words:
         return active
     return None
+
+
+def _read_alias_matches(message, leads):
+    """Read-only shorthand: explicit name token in a question, unique CRM identity required.
+    Never use this for owner-reported facts or stage writes."""
+    names = re.findall(r"(?:^|[?!.]\s*)מה (?:עם|לגבי|מצב) ([א-ת]{3,24})(?=[?!. ,]|$)", message)
+    if not names:
+        return []
+    return [row for row in leads if row.get("id") and row.get("name")
+            and any(name in _topic_words(row["name"]).split() for name in names)]
+
+
+def _read_lead_matches(message, leads):
+    text = " ".join(message.split())
+    exact = [r for r in leads if r.get("id") and r.get("name") and (
+        re.search(r"(?<![A-Za-z0-9_-])" + re.escape(r["id"]) + r"(?![A-Za-z0-9_-])", text)
+        or re.search(r"(?<!\w)(?:ו?[לכבמ]|ו)?" + re.escape(" ".join(r["name"].split())) + r"(?!\w)", text))]
+    return exact or _read_alias_matches(text, leads)
 
 
 def _lead_for_owner_fact(message, state, context):
@@ -126,6 +165,9 @@ _DISPOSITION = {"actionable": "לקידום", "future": "עתידי", "waiting":
 
 
 def _task_key(item):
+    if item.get("contact_identity_review"):
+        ids = sorted(alias["id"] for alias in item["contact_aliases"])
+        return hashlib.sha256(("shared_contact_review\n" + "\n".join(ids)).encode()).hexdigest()
     source = item.get("source_type", "work")
     identity = item.get("lead_id") or item["subject"]
     return hashlib.sha256(f"{source}\n{identity}\n{item['action']}".encode()).hexdigest()
@@ -158,6 +200,8 @@ def _task_page(context, state, route):
     for index, item in enumerate(pending if compact else pending[:3], start + 1):
         first = re.split(r"(?<=[.!?])\s+|;|\n", item["action"], maxsplit=1)[0]
         label = _DISPOSITION.get(item["disposition"], "לאימות")
+        if item.get("contact_identity_review"):
+            label = "בירור ערוץ משותף · " + label
         due = item.get("due_date")
         when = f" · מועד {due}" if due else ""
         if due and due < context.get("as_of_date_il", "") and item.get("source_type") == "lead_followup":
@@ -166,6 +210,9 @@ def _task_page(context, state, route):
             label = "מעקב ליד · " + label
         detail = _short(first, 65 if compact else 120) or "נדרש בירור הצעד הבא"
         entry = f"{index}. {_short(item['subject'], 75)} · {label}{when}\n{detail}"
+        if item.get("contact_identity_review"):
+            aliases = " / ".join(alias["name"] for alias in item["contact_aliases"])
+            entry += f"\nרשומות לבירור: {_short(aliases, 160)}"
         if re.search("אישור|מאושר", item["action"]) and "אישור" not in detail and "מאושר" not in detail:
             entry += " · יש לבדוק את תנאי האישור"
         if sum(len(line.encode("utf-16-le")) // 2 + 2 for line in [*lines, entry]) > 3700:
@@ -249,9 +296,10 @@ def _model_error_category(exc):
 
 
 def _model_answer(message, state, context, candidates, item, *, tool_results=None):
-    from routing.model_registry import get_model
-    from routing.model_router import model_router, bounded_timeout
+    from routing.model_router import bounded_timeout
+    from services.business_events.openai_responses import invoke_owner
 
+    from services.business_events.lifecycle import lifecycle_for_item
     links = set()
     evidence = []
     for row in candidates:
@@ -260,7 +308,12 @@ def _model_answer(message, state, context, candidates, item, *, tool_results=Non
         relevant = [line for line in history.splitlines()
                     if re.search(r"₪|אומדן|מתקין|חשמל|שלט", line)]
         links.update(link.rstrip(".,;)") for link in _URL.findall(raw.get("source_reference", "")))
+        gate = lifecycle_for_item(context, row)
+        lifecycle_hint = ({"recorded_stage": gate.get("stage"), "next_gate": gate.get("next_gate"),
+                           "status": gate.get("status"), "financial_recognition": False}
+                          if gate.get("lead_id") else None)
         evidence.append({**{k: row.get(k) for k in ("subject", "action", "status", "owner", "due_date", "disposition")},
+                         "lifecycle": lifecycle_hint,
                          "history_end": history[-(600 if row is item else 250):],
                          "relevant_evidence": "\n".join(relevant[-2:])[-(920 if row is item else 380):], "row": raw.get("range")})
     prompt = json.dumps({"message": message, "focus": item["subject"] if item else None,
@@ -276,9 +329,7 @@ def _model_answer(message, state, context, candidates, item, *, tool_results=Non
                              [state["subject"]] if state.get("subject") else []),
                          "matching_live_leads": [
                              {"id": row["id"], "name": row["name"]}
-                             for row in context.get("prospect_records", [])
-                             if ((row.get("id") and row["id"] in message)
-                                 or (row.get("name") and row["name"] in message))
+                             for row in _read_lead_matches(message, context.get("prospect_records", []))
                          ][:3],
                          "crm": evidence, "as_of": context.get("as_of_date_il"),
                          "links": sorted(links)[:15]}, ensure_ascii=False)
@@ -312,7 +363,7 @@ def _model_answer(message, state, context, candidates, item, *, tool_results=Non
         "אם ניתן לענות מהראיות, ענה ישירות. אם נדרש מידע מכלים, בחר כלים לפי מטרת המשתמש. "
         "לבדיקה אחת ולהצגת תוצאתה השתמש ישירות ב-intent המתאים. להשוואה, החלטה או שילוב תוצאות "
         "החזר intent=investigate ו-steps עם 1–3 אובייקטים עם intent ו-subject לפי הצורך. "
-        "ב-steps מותר project, changes, prospecting, tasks, deals, calls, update, external_action, pricing. בשילוב תיעוד עם בקשת טיוטה או ניתוח, בחר update עם fact ו-subject והשלם את יתר הבקשה בתשובה לאחר הכלים. external_action מסמן חלק שדורש אישור, ומאפשר להשלים את החלק הפנימי. "
+        "ב-steps מותר project, changes, prospecting, tasks, deals, calls, update, external_action, pricing, lifecycle, lifecycle_evidence. בשילוב תיעוד עם בקשת טיוטה או ניתוח, בחר update עם fact ו-subject והשלם את יתר הבקשה בתשובה לאחר הכלים. external_action מסמן חלק שדורש אישור, ומאפשר להשלים את החלק הפנימי. "
         "תמחור פתחים חדשים = pricing. קלוט openings כרשימה של אובייקטים עם package, width_mm, height_mm, quantity, "
         "ורק במידות שמופיעות בהודעת המשתמש. חבילות מותרות: 7000 מונובלוק בידודית, 4500 קיפ בידודית חלבית, "
         "7000 ללא תריס, 7000 מונובלוק טריפלקס, 7000 מונובלוק קבוע תחתון. "
@@ -328,6 +379,8 @@ def _model_answer(message, state, context, candidates, item, *, tool_results=Non
         "כשיש tool_results, בקר אותם וענה ב-intent=answer בלבד. אל תחזור על דוח כשנשאלה שאלה ממוקדת. "
         "השתמש בתוצאות ובחוסרים בפועל. הסבר מה היית עושה ולמה, כאשר זה נדרש. "
         "prospecting = לאתר, לסנן או למצוא עוד לקוחות פוטנציאליים, גם אם מזכירים שיחות כמטרת המשך; "
+        "הכלי prospecting כבר קורא את היסטוריית המועמדים, בוחן התאמה, ערוץ התקשרות, חסמים, פעולות המשך ומפעיל מנכ״ל ובקרה. "
+        "כאשר אלה נדרשים לגבי המועמדים שאותרו, בחר prospecting יחיד ולא investigate; tasks/deals/calls רק לבקשה עצמאית ונפרדת לתור העבודה. "
         "בקשה לשנות את ההצגה של פרטי קשר שכבר הוצגו היא contact_cards. השתמש בה גם לבקשה להעתיק או לחייג בעצמו. "
         "בחר contact_ids מתוך previous_contacts לפי הרשומות המבוקשות, לפי סדרן, או את כולן כשהבקשה כללית. "
         "שינוי הצגה אחר של תשובה קודמת הוא revision גם כאשר נושא התשובה הקודמת היה תור השיחות. "
@@ -338,32 +391,44 @@ def _model_answer(message, state, context, candidates, item, *, tool_results=Non
         "tasks = סדר עדיפויות חדש, all_tasks = מלוא הרשימה לרבות המתנה, מעקבים ועתיד. "
         "אם כבר הוצגו משימות והבעלים מציין שחסרים פריטים או מבקש את היתרה, בחר more להמשך. "
         "all_calls = כל השיחות, more = המשך הרשימה הקודמת, deals = עסקאות פעילות לקידום, "
-        "project = לשלוף מצב קיים של לקוח או ספק, changes = שינוי מאז אתמול, "
+        "project = לשלוף מצב קיים של לקוח או ספק, lifecycle = לבדוק מצב עסקה מוכח, מה חסר לסגירה, "
+        "חתימה, מקדמה, רכש, ייצור, התקנה, מסירה, גבייה ורווח בפועל מתוך שער הראיות הקיים. "
+        "לשאלת עובדה קצרה או שאלת המשך על שלבי עסקה, גם אם הנוסח חדש, בחר lifecycle ולא תשובה מומצאת. "
+        "לבדיקה מפורשת של אסמכתאות מקור/טביעת מסמך משתמשים ב-lifecycle_evidence רק עבור ליד יחיד. "
+        "subject ב-lifecycle וב-lifecycle_evidence הוא מזהה או שם ליד מדויק מתוך matching_live_leads או הקשר השיחה, או null לתיק כולו ב-lifecycle בלבד. "
+        "אין להסיק תשלום, חוזה או רווח מתיעוד הצעה או ממועמד QA. "
+        "changes = שינוי מאז אתמול, "
         "update = בעל העסק מדווח עובדה עסקית שהתרחשה ומבקש לתעד, pricing = בדיקת תמחור ממקור חי למפרט חדש, external_action = לבצע פנייה או התחייבות, "
         "draft = להכין תוצר או טיוטה, revision = לשכתב תוצר קודם, research = לנתח מידע או לחקור שאלה, answer = שיחה אחרת. "
         "בקשה להכין טיוטת פנייה אינה external_action. תיקון כוונה אינו עדכון CRM. "
         "ל־prospecting מותר להחזיר areas רק עבור מיקומים מפורשים בבקשה או בבקשת האיתור הקודמת. "
-        "ציין subject רק אם זו בדיוק רשומה אחת מ־known_projects שהבקשה עוסקת בה. "
+        "פרט ל-lifecycle ו-lifecycle_evidence, ציין subject רק אם זו בדיוק רשומה אחת מ־known_projects שהבקשה עוסקת בה. "
         "ל־update החזר fact שהוא ציטוט רציף ומדויק של עובדה מדווחת בהודעה הנוכחית. "
         "החזר JSON בלבד: intent, subject (מחרוזת או null), areas (רשימת מחרוזות), contact_ids (מזהי הרשומות שנבחרו), only_previous, steps, fact, openings, scenario, answer. "
-        "שדות נדרשים שאינם רלוונטיים: subject=null, areas=[], departments=[], steps=[], answer=\"\". השמט scenario אם אין כל הנתונים. "
+        "שדות נדרשים שאינם רלוונטיים: subject=null, areas=[], departments=[], steps=[], answer=\"\". שדות אופציונליים שאינם רלוונטיים יהיו null, ובפרט scenario אם אין כל הנתונים. "
         "מלא answer רק עבור answer, research, draft או revision, עד 1000 תווים, או 1800 אם ביקש להרחיב. בתשובה חופשית בלבד השתמש בשדה areas (שאינו משמש למיקום במסלול זה) לעד שלוש שורות row מדויקות מתוך crm שעליהן נשענות העובדות; אם אין ראיה מספקת, ציין חוסר ולא מסקנה. בחר procurement לבדיקת ספק ולא sales כברירת מחדל."
     )
     user_prompt = _PRIVATE.sub("[פרטי קשר הוסרו]", prompt)
     deadline = context.get("owner_model_deadline")
-    choices = (("claude_sonnet", 24), ("claude_haiku", 15)) if deadline is not None else (
-        ("claude_sonnet", 18), ("claude_haiku", 12))
-    for model_key, timeout in choices:
+    # Exactly one bounded OpenAI attempt: no legacy provider or surprise retry.
+    for model_key, timeout in (("openai_owner", 24 if deadline is not None else 18),):
         try:
-            payload = model_router.call_model(get_model(model_key), system, user_prompt, 900,
-                                              use_cache=bool(live_rules),
-                                              timeout=bounded_timeout(timeout, deadline),
-                                              **({"output_schema": _OWNER_PLAN_SCHEMA} if deadline is not None else {}))
+            payload = invoke_owner(system, user_prompt, max_tokens=1200,
+                                   timeout=bounded_timeout(timeout, deadline),
+                                   output_schema=_OWNER_PLAN_SCHEMA)
+            if (getattr(payload, "provider", None) == "openai"
+                    and getattr(payload, "actual_model", None)
+                    and getattr(payload, "provider_response_id", None)):
+                context.setdefault("owner_planner_receipts", []).append({
+                    "provider": "openai", "model": payload.actual_model,
+                    "provider_response_id": payload.provider_response_id,
+                    "measured_usage": payload.measured_usage,
+                })
             if getattr(payload, "stop_reason", None) in {"max_tokens", "refusal"}:
                 log.warning("Owner conversation output incomplete: %s %s", model_key, payload.stop_reason)
                 continue
             payload = payload.strip().removeprefix("```json").removesuffix("```").strip()
-            result = json.loads(payload)
+            result = _without_null_fields(json.loads(payload))
             intent = result.get("intent")
             if not isinstance(intent, str):
                 continue
@@ -435,7 +500,7 @@ def _refresh_owner_context(previous):
         return None
     if previous.get("governing_spec"):
         fresh = {**fresh, "governing_spec": previous["governing_spec"]}
-    for key in ("owner_model_deadline", "owner_review_delivery_id"):
+    for key in ("owner_model_deadline", "owner_review_delivery_id", "owner_planner_receipts"):
         if key in previous:
             fresh[key] = previous[key]
     return fresh
@@ -481,7 +546,7 @@ def respond(text, state, *, source_ref=SOURCE_REF):
         # the 120-second web worker. Every explicit owner message gets its own
         # read-only review receipt; a transport replay retains the same ID.
         context = {**context, "owner_model_deadline": deadline,
-                   "owner_review_delivery_id": state.get("delivery_id")}
+                   "owner_review_delivery_id": state.get("delivery_id"), "owner_planner_receipts": []}
         response, status = _respond_context(message, state, source, context, source_ref)
         return _web_evidence(response, status, source, context)
     return _respond_context(message, state, source, context, source_ref)
@@ -489,9 +554,17 @@ def respond(text, state, *, source_ref=SOURCE_REF):
 
 def _domain_roles(message, item, requested):
     """Trusted minimum expertise for critical business domains; model choices supplement it."""
-    preferred = []
+    direct = re.match(r"^למחלקת ([^:\n]+):", message)
+    preferred = list({
+        "מכירות": ("sales",), "כספים": ("finance",),
+        "שיווק ואסטרטגיה": ("marketing", "strategy"),
+        "הנדסה ורכש": ("engineering", "procurement"),
+        "ביצוע": ("operations",), "לשכה וידע": ("pmo", "knowledge"),
+    }.get(direct.group(1), ())) if direct else []
     growth = re.search(r"שיווק|פרסום|מודעות|ממומן|פייסבוק|אינסטגרם|נוכחות ברשת|אתר אינטרנט|אסטרטגי|עוד (?:עבודות|פרויקטים|לקוחות|עסקאות)|להגדיל (?:את )?(?:המכירות|הצבר)|קמפיין|פוסטים?", message)
-    if growth:
+    if re.search(r"שותפי (?:הפניה|הפניות)|שיתו[ףפ] פעולה|לידים|הזדמנויות|שלושת הצירים|בתי[ם] פרטיי[ם].*בנייני", message):
+        preferred.extend(("sales", "marketing", "strategy", "finance"))
+    elif growth:
         preferred.extend(("marketing", "strategy", "finance", "sales"))
     elif re.search(r"הנח[הת]|באוהאוס|באו האוס|סדרה מיוחדת|מחירון ספק|כדאי לקחת את העבודה", message):
         preferred.extend(("procurement", "finance", "pricing",
@@ -571,13 +644,50 @@ def _explicit_source_status(message, items):
     return {"subject": safe_subject, "status": safe_status, "ref": ref}
 
 
-def _source_project_audit(message):
+def _resolve_prospecting_areas(message, planned, state=None):
+    """Honor explicit current cities and safe configured default; no four-city cap."""
+    configured = [a.strip() for a in os.getenv("ASHBEL_OPPORTUNITY_AREAS", "").split(",") if a.strip()]
+    typed = [a.strip() for a in (planned or []) if isinstance(a, str) and 2 <= len(a.strip()) <= 40] if isinstance(planned, (list, tuple)) else []
+    canonical = {_topic_words(a): a for a in configured}
+    for a in typed:
+        canonical.setdefault(_topic_words(a), a)
+
+    def matches(text, names):
+        words = _topic_words(text)
+        return [name for key, name in names.items() if key
+                and re.search(r"(?:^| )(?:[ובכלמ]{1,2})?" + re.escape(key) + r"(?= |$)", words)]
+
+    # Current explicit scope overrides any prior request. Model-misparsed
+    # scope does not cause an empty or widened scan.
+    explicit = matches(message, canonical)
+    if explicit:
+        return tuple(sorted(set(explicit)))
+    # Only inherit explicitly referenced prior scope on the model's proposed
+    # follow-up; no stale city list merely because a previous question had it.
+    if typed and state and re.search(r"\b(?:שם|אותם|האלה|אותו אזור|תמשיך)\b", message):
+        prior = matches(state.get("last_request", ""), {_topic_words(a): canonical[_topic_words(a)] for a in typed})
+        if prior:
+            return tuple(sorted(set(prior)))
+    return tuple(sorted(set(configured)))
+
+
+def _source_project_audit(message, *, source=None, context=None):
     """Explicit internal read-only diagnostic, not a substitute for AI."""
-    match = re.fullmatch(r"(?:בדוק פערי מפרט של|מה פערי המפרט של|בדוק מפרט ועלויות של) (.{1,80}?)\s*[?]?", message)
-    if not match:
+    match = re.fullmatch(r"(?:בדוק פערי מפרט של|מה פערי המפרט של|בדוק מפרט ועלויות של|השווה הצעות ספקים של|השווה הצעות מחיר של) (.{1,80}?)\s*[?]?", message)
+    from services.integrations.pricing_reference import audit_project_spec, audit_project_question
+    words = _topic_words(message)
+    audit_request = (re.search(r"(?:^| )(?:בדוק|תבדוק|השווה|תשווה|נתח|תנתח|בחן|תבחן)(?= |$)", words)
+                     and re.search(r"(?:^| )(?:מפרט|המפרט|פתחים|הצעות|ההשוואה)(?= |$)", words)
+                     and re.search(r"(?:^| )(?:עלויות|ועלויות|עלות|מחיר|מחירים|רווחיות|תזרים|ספקים|הצעות)(?= |$)", words))
+    if not match and not audit_request:
         return None
-    from services.integrations.pricing_reference import audit_project_spec
-    report = audit_project_spec(match.group(1).strip())
+    # Keep exact short diagnostic prompts compatible; longer free language
+    # resolves the unique project from the same live planning workbook.
+    name = match.group(1).strip() if match else ""
+    if match and len(name.split()) <= 4 and not re.search(r"[.!;,:]|(?:^| )(?:תן|ותן|השווה|ותבדוק|ובדוק|תבדוק|והמלץ|בדוק)(?= |$)", name):
+        report = audit_project_spec(name)
+    else:
+        report = audit_project_question(message)
     if report["status"] != "review_required":
         return _error("לא ניתן לאמת את הפרויקט במחירון החי. אין תמחור או הצעה.", 503)
     openings = report["openings"]
@@ -595,6 +705,20 @@ def _source_project_audit(message):
                          + ", ".join(q["price_types"]) + ". לא עלות נוכחית מאומתת.")
         else:
             lines.append(f"{q['quote']}: סכום המקור לא תואם לבקרה; אין להשתמש בו.")
+    for comparison in report.get("quote_comparisons", []):
+        left, right = comparison["quotes"]
+        lines.append(f"השוואה {left} מול {right}: {comparison['matched_parts']} קבוצות פתחים "
+                     f"עם זהות תואמת; {comparison['exact_recorded_matches']} תואמות בשדות המתועדים בלבד, "
+                     f"{len(comparison['differences'])} עם פער/חסר, "
+                     f"{len(comparison['unmatched_parts'])} ללא התאמה. בסיסי המחיר ותכולת העבודה אינם מאומתים כשקולים.")
+        for row in comparison["differences"]:
+            lines.append(f"• פתח {row['part']}: {', '.join(row['issues'])}")
+        if comparison["reason"] in {"source_totals_unverified", "ambiguous_part_identity"}:
+            lines.append("השוואת המחיר חסומה מפני שסכום או זהות פתח לא אומתו.")
+        lines.append("אין לחשב הפרש מחיר, עלות מלאה או רווח מהצעות אלה. "
+                     "לבקש פנימית אימות מפרט שקול והפרדת ייצור/התקנה, מדידה, הובלה, אחריות ותשלום.")
+    if report.get("comparison_status") == "no_second_candidate":
+        lines.append("אין הצעת מקור נוספת להשוואה לפרויקט זה.")
     lines.append(f"פערים רשומים במקור: {len(report['recorded_gaps'])}.")
     for gap in report["recorded_gaps"]:
         lines.append(f"• {gap['part']}: {gap['gap']} — {gap['action']} ({gap['ref']})")
@@ -604,8 +728,246 @@ def _source_project_audit(message):
     lines.append("אין רווח או הצעה מחייבת: חסרים " + "; ".join(report["missing"]) + ".")
     detail = "\n".join(lines)
     detail = _URL.sub("[קישור הוסר]", _PRIVATE.sub("[פרטי קשר הוסרו]", detail))
-    return _receipt({"intent": "owner_source_project_audit", "source_read_only": True,
-                     "pricing_source_version": report["pricing_source_version"]}, detail)
+    audit_detail = detail
+    summary_lines = lines[:2] + [line for line in lines[2:] if line.startswith("השוואה ") or "סכום מקור בלבד" in line]
+    summary_lines.append(f"{len(report['recorded_gaps'])} פערים רשומים; אין לחשב הפרש מחיר, רווח או מחיר מחייב לפני מפרט שקול, עלות מלאה ותנאי תשלום מאומתים.")
+    # Preserve a material first source gate even when the independent model
+    # review is rejected; this is a recorded prerequisite, not CEO approval.
+    from services.business_events.ai_specialists import _project_dependency
+    try:
+        dependency = _project_dependency(report)
+    except ValueError:
+        dependency = {}
+    if dependency.get("source_ref"):
+        summary_lines.append("HOLD — שער מקור לפני תמחור: " + dependency["next_action"]
+                             + " (" + dependency["source_ref"] + "). " + dependency["followup"] + ".")
+    detail = _URL.sub("[קישור הוסר]", _PRIVATE.sub("[פרטי קשר הוסרו]", "\n".join(summary_lines)))
+    result = {"intent": "owner_source_project_audit", "source_read_only": True,
+              "pricing_source_version": report["pricing_source_version"],
+              "project_audit_detail": audit_detail,
+              "quote_comparisons": report.get("quote_comparisons", []),
+              "procurement_routes": report.get("procurement_routes", {})}
+    if context is not None and source is not None:
+        item = _spoken_item(report["project"], context.get("actions", []), None)
+        if item and item.get("kind") == "customer" and item.get("evidence", {}).get("range"):
+            # Bind the complete audited report to the existing business event;
+            # no inferred supplier price or model-derived evidence is written.
+            review = _review(source, {**context, "project_spec_review": report}, item, "deal",
+                             roles=("engineering", "procurement", "pricing", "operations", "finance", "sales"),
+                             question=message, source_ref="ashbelos:owner-console")
+            if review:
+                result.update({k: v for k, v in review.items() if k not in {"intent", "message"}})
+                ai = review.get("ai_specialists") or {}
+                from services.business_events.ai_specialists import project_chain_verified
+                receipt = ai.get("deliberation") or {}
+                proposal = receipt.get("ceo_synthesis") or {}
+                qa = ai.get("qa") or {}
+                if (ai.get("status") == "qa_verified_advice_only"
+                        and receipt.get("status") == "qa_verified_hold_synthesis"
+                        and project_chain_verified(ai, {"project_spec_review_sha256": hashlib.sha256(
+                            json.dumps(report, ensure_ascii=False, sort_keys=True).encode()).hexdigest()},
+                            context["snapshot_sha256"])
+                        and qa.get("ceo_passed") is True
+                        and proposal.get("proposal_sha256") == qa.get("ceo_draft_sha256")
+                        and proposal.get("message")):
+                    summary = proposal.get("summary")
+                    appendix = proposal.get("evidence_appendix")
+                    if isinstance(summary, str) and isinstance(appendix, str) and summary + appendix == proposal["message"]:
+                        result["project_ceo_bundle"] = proposal["message"]
+                        detail += "\n\nהמלצת מנכ״ל מבוקרת, פנימית בלבד:\n" + summary
+                    else:
+                        detail += "\n\nהמלצת מנכ״ל מבוקרת, פנימית בלבד:\n" + proposal["message"]
+                else:
+                    detail += "\nדיון המומחים לא אומת; החלטה מחייבת חסומה."
+            else:
+                detail += "\nדיון המומחים לא הושלם."
+        else:
+            detail += "\nלא נמצאה התאמה ייחודית לעסקה פעילה ב־CRM; אין שילוב מומחים."
+    return _receipt(result, detail)
+
+
+def _lifecycle_target(context, state, message, selected=None, item=None, *, use_context=False, allow_read_alias=False):
+    """Exact existing CRM identity; never let an ambiguous fresh name inherit a prior lead."""
+    from services.business_events.lifecycle import lifecycle_for_item
+    leads = [r for r in context.get("prospect_records", []) if r.get("id") and r.get("name")]
+    text = " ".join(message.split())
+    explicit = [r for r in leads if
+                (re.search(r"(?<![A-Za-z0-9_-])" + re.escape(r["id"]) + r"(?![A-Za-z0-9_-])", text)
+                 or re.search(r"(?<!\w)(?:ו?[לכבמ]|ו)?" + re.escape(" ".join(r["name"].split())) + r"(?!\w)", text))]
+    if allow_read_alias and not explicit:
+        explicit = _read_alias_matches(text, leads)
+    if len({r["id"] for r in explicit}) > 1:
+        return None, "ambiguous"
+    chosen = [r for r in leads if selected and selected in (r["id"], r["name"])]
+    if selected and not chosen:
+        exact_items = [r for r in context.get("actions", []) if r.get("subject") == selected]
+        if len(exact_items) == 1:
+            gate = lifecycle_for_item(context, exact_items[0])
+            chosen = [r for r in leads if r["id"] == gate.get("lead_id")]
+    if selected and not chosen and allow_read_alias and len(explicit) == 1:
+        # Only permit a selected shorthand actually present in the current
+        # question and the unique matched CRM name; no guessing or writes.
+        if selected in _topic_words(explicit[0]["name"]).split() and selected in _topic_words(text).split():
+            chosen = explicit
+    if selected and len(chosen) != 1:
+        return None, "unverified"
+    if explicit and chosen and explicit[0]["id"] != chosen[0]["id"]:
+        return None, "ambiguous"
+    if explicit or chosen:
+        lead = (explicit or chosen)[0]
+        return lead, None
+    if use_context:
+        remembered = state.get("subject")
+        matches = [r for r in leads if r["name"] == remembered or r["id"] == remembered]
+        if len(matches) == 1:
+            return matches[0], None
+        if item and remembered and item.get("subject") == remembered:
+            gate = lifecycle_for_item(context, item)
+            matches = [r for r in leads if r["id"] == gate.get("lead_id")]
+            if len(matches) == 1:
+                return matches[0], None
+        if len(matches) > 1:
+            return None, "ambiguous"
+    return None, None
+
+
+def _lifecycle_reply(context, lead=None, *, check_documents=False, focus=None):
+    from services.business_events.lifecycle import owner_lifecycle_view, OWNER_STAGE_LABELS, check_owner_lifecycle_documents
+    result = owner_lifecycle_view(context, lead["id"] if lead else None)
+    if result["status"] == "blocked":
+        return _error("שלבי העסקה לא אומתו מול ה-CRM החי. אין להסיק חתימה, גבייה או רווח.", 503)
+    if check_documents and not lead:
+        return _error("לאיזו עסקה לבדוק אסמכתאות מקור? נדרש ליד יחיד.", 422)
+    if lead:
+        lines = [lead["name"]]
+        if focus:
+            lines.append(focus)
+        lines.append("שלב מתועד: " + OWNER_STAGE_LABELS[result["recorded_stage"]])
+        if result.get("candidate_stage"):
+            lines.append("מועמד לפי תיעוד QA: " + OWNER_STAGE_LABELS[result["candidate_stage"]] + " — טרם אומתו מסמכי המקור.")
+        if result.get("gate_status") == "hold_attestation_invalid":
+            lines.append("ראיית המעבר אינה תקינה; אין להתקדם על פיה.")
+        lines.append("הצעד הבא לאימות: " + result["next_action"])
+        if result.get("recorded_next_action") and (focus is None or check_documents):
+            lines.append("פעולה מתועדת ב-CRM: " + result["recorded_next_action"] +
+                         (" | מעקב פנימי: " + result["recorded_followup_date"] if result.get("recorded_followup_date") else ""))
+        lines.append("גבייה ורווח בפועל לא אומתו; אין אישור להתחייב או לשחרר ייצור.")
+        if check_documents:
+            proof=check_owner_lifecycle_documents(context,lead["id"])
+            result["document_check"]=proof
+            if proof["status"]=="source_bytes_matched":
+                lines.append(f"טביעות המקור של {proof['verified_count']} מסמכים בשלב האחרון תואמות; עדיין נדרשת בדיקת תוכן עצמאית, לא הכרה כספית.")
+            elif proof["status"] in {"candidate_documents_read","candidate_inventory_only"}:
+                lines.append(f"בתיק הקיים אותרו {proof['inventory_count']} קבצים רלוונטיים לבדיקה לפי מיקום; "
+                             f"נקראו {proof['verified_count']} קבצים, מהם {proof['text_read_count']} עם טקסט קריא.")
+                for doc in proof.get("candidate_documents",[]):
+                    state_label={"text_read":"טקסט נקרא (נדרשת בקרה)","bytes_read":"קובץ נקרא, תוכן לא פוענח",
+                                 "not_read":"לא אומת"}[doc["status"]]
+                    lines.append("• " + doc["name"] + " — " + state_label)
+                if proof.get("listing_partial") or proof.get("sampled"):
+                    lines.append("בדיקה מדגמית/חלקית; אין להסיק שאין מסמכים נוספים.")
+                lines.append("הקבצים מועמדים לבדיקה בלבד. נדרש אימות תוכני עצמאי של גרסאות, אישורים וראיות לפני תיעוד שלב ב-CRM.")
+            else:
+                lines.append("אסמכתאות המקור לא אומתו: " + str(proof.get("reason") or "חסר מקור") + ".")
+    else:
+        stages = result["stage_counts"]
+        lines = [f"מצב עסקאות לפי {result['rows_scanned']} רשומות CRM שנבדקו (לא מספר חוזים):",
+                 f"הצעות שדווחו כנשלחו: {stages.get('quote_reported_sent', 0)}; קבלה שדווחה: {stages.get('quote_reported_received', 0)}.",
+                 f"שרשראות עם מועמד מתועד לפי QA: {sum(result['attested_candidate_counts'].values())}.",
+                 "לא אומתו אסמכתאות חתימה, גבייה או רווח בפועל במנגנון שלבי העסקה. "
+                 "אין להסיק מכך שלא התקבל כסף; דרושות אסמכתאות תשלום ומועדים לפי עסקה."]
+    return _receipt({"intent": "owner_lifecycle_source", "source_read_only": True,
+                     "lifecycle": result}, "\n".join(lines), lead["name"] if lead else None)
+
+
+def _record_lifecycle_reply(message, state, context, source_ref):
+    """An explicitly requested internal attestation, never inferred from a question."""
+    if source_ref != "ashbelos:owner-console" or "?" in message or "？" in message:
+        return None
+    query = " ".join(message.strip().rstrip(".!").split())
+    match = re.fullmatch(r"(?:תעד|עדכן) (?:את )?ה?שלב המאומת(?: ב[-־]?CRM)?(?: (?:של|אצל) (.+))?", query, re.I)
+    if not match:
+        return None
+    selected = match.group(1)
+    lead, error = _lifecycle_target(context, state, query, selected=selected, use_context=not selected)
+    if not lead or error:
+        return _error("לא זוהתה עסקה ייחודית לתיעוד. אין שינוי ב-CRM.", 422)
+    from services.integrations.lead_writeback import write_owner_verified_lifecycle_stage
+    receipt = write_owner_verified_lifecycle_stage(lead, context, source_ref=source_ref)
+    if receipt.get("status") != "verified":
+        return _error("לא התקבל אישור כתיבה מאומת לשלב: "+str(receipt.get("reason") or "unverified")+
+                      ". אין להניח שהשלב התקדם; נדרשת קריאה ואימות של ראיות המקור.", 409)
+    from services.business_events.lifecycle import OWNER_STAGE_LABELS
+    fresh = _refresh_owner_context(context)
+    confirmed = bool(fresh and fresh.get("source_freshness")=="verified_same_version"
+                     and (fresh.get("lifecycle_by_lead") or {}).get(lead["id"],{}).get("attested_candidate_stage")==receipt["stage"])
+    receipt["complete_snapshot_readback"] = confirmed
+    return _receipt({"intent":"owner_lifecycle_attestation", "lifecycle":receipt},
+                    ("התיעוד הקיים אומת ללא כתיבה חוזרת" if receipt.get("replayed") else "תיעוד השלב נכתב ונקרא בחזרה")+
+                    ": "+OWNER_STAGE_LABELS[receipt["stage"]]+" ("+receipt["cell"]+"). "+
+                    ("צילום המצב הרענן תואם." if confirmed else "צילום מצב מלא לאחר הכתיבה טרם אומת.")+
+                    " אין בכך אישור ייצור, תשלום או הכרה ברווח.", lead["name"])
+
+
+def _source_lifecycle_reply(message, state, context):
+    """Fast source tool for unambiguous short factual questions; all other
+    wording still goes through the free-form planner, not a command grammar."""
+    query = _topic_words(message)
+    if not re.search(r"חסר|שלב הבא|מצב העסקה|התקנ|להתקין|ייצור|שיל|מקדמ|נחתם|להזמין|נכנס|גבינו|רווח|חתומ|גבייה|צריך לשלם|צפוי להיכנס|אסמכת", query):
+        return None
+    # Only explicit short queries. Statements such as "הוא שילם" or
+    # "נחתם" without a question mark are not interpreted as a query.
+    lead, error = _lifecycle_target(context, state, message, use_context=True, allow_read_alias=True)
+    if lead:
+        for value in (lead["name"], lead["id"]):
+            query = query.replace(_topic_words(value), "").strip()
+        query = re.sub(r"\b(?:של|אצל|לגבי)\s*$", "", query).strip()
+    if query in {"אמת אסמכתאות","בדוק אסמכתאות","יש אסמכתאות","מה הראיות"} and (lead or error):
+        if error:
+            return _error("לא זוהתה עסקה ייחודית. ציין לקוח אחד או מזהה ליד.", 422)
+        return _lifecycle_reply(context,lead,check_documents=True)
+    contextual = re.fullmatch(
+        r"מה חסר(?: כדי לסגור)?|מה השלב הבא|מה מצב העסקה|מה עם ההתקנה|מה עם הייצור|"
+        r"(?:האם )?(?:הוא |הם )?(?:כבר )?שיל(?:ם|מו)|(?:האם )?קיבלנו(?: כבר)? מקדמה|"
+        r"(?:האם )?נחתם(?: כבר)?|אפשר להזמין|אפשר להתחיל ייצור|אפשר להתקין|"
+        r"כמה (?:נכנס|גבינו|הרווחנו|כסף נכנס)|מה הרווח", query)
+    is_question = ("?" in message or "？" in message or query.startswith(("מה ", "כמה ", "האם ", "אפשר ")))
+    if contextual and is_question and (lead or error):
+        if error:
+            return _error("לא זוהתה עסקה ייחודית. ציין לקוח אחד או מזהה ליד.", 422)
+        focus = None
+        if re.search(r"שיל(?:ם|מו)|כמה (?:נכנס|גבינו|כסף נכנס)", query):
+            focus = "לא אומתה גבייה; אין כאן אסמכתת תשלום."
+        elif "מקדמה" in query:
+            focus = "לא אומתה אסמכתת מקדמה."
+        elif "נחתם" in query:
+            focus = "לא אומתה חתימה על הסכם; הצעה אינה חוזה."
+        elif "ייצור" in query or "להזמין" in query:
+            focus = "לא אומת אישור רכש או שחרור לייצור."
+        elif "התקנ" in query or "להתקין" in query:
+            focus = "לא אומתה התקנה או ראיית בקרת איכות התקנה."
+        elif re.search(r"רווח", query):
+            focus = "לא ניתן לקבוע רווח בפועל ללא גבייה ועלויות מאומתות."
+        return _lifecycle_reply(context, lead, focus=focus)
+    if query in {"מי צריך לשלם לי", "מי צריך לשלם", "איזה עסקאות חתומות", "מה מצב הגבייה בעסקאות"}:
+        return _lifecycle_reply(context)
+    # Portfolio facts use the existing live dashboard fields, with their
+    # reported (not accounting-verified) status; one metric, not a long report.
+    metric = {"כמה נכנס":"collected", "כמה כסף נכנס":"collected", "כמה גבינו":"collected",
+              "כמה הרווחנו":"actual_profit", "מה הרווח":"actual_profit",
+              "כמה צפוי להיכנס":"expected_collection"}.get(query)
+    if metric and not lead:
+        dashboard = context.get("dashboard_metrics") or {}
+        row = (dashboard.get("metrics") or {}).get(metric)
+        if (context.get("source_freshness") != "verified_same_version"
+                or dashboard.get("status") != "source_recorded_only" or not isinstance(row, dict)
+                or not all(k in row for k in ("label","value","ref"))):
+            return _error("המדד המדווח בלוח הבקרה לא אומת. לא יוצג סכום משוער.", 503)
+        return _receipt({"intent": "owner_source_kpi_only", "source_read_only": True},
+                        f"{row['label']}: {row['value']} — {row.get('basis') or 'כפי שנרשם במקור'} ({row['ref']}). "
+                        f"מועד דיווח: {dashboard.get('reported_date') or 'לא אומת'}. "
+                        "נתון מדווח מלוח הבקרה, לא אימות חשבונאי או אסמכתת בנק.")
+    return None
 
 
 def _source_kpi_reply(message, context):
@@ -630,13 +992,93 @@ def _source_kpi_reply(message, context):
     return _receipt({"intent": "owner_source_kpi_only", "source_read_only": True}, detail)
 
 
+def _source_cashflow_reply(message):
+    """Use the existing finance calculator, without invoking AI or writing CRM."""
+    from services.business_events.departments import (
+        owner_cashflow_requested, parse_owner_cashflow, cashflow_scenario)
+    if not owner_cashflow_requested(message):
+        return None
+    scenario = parse_owner_cashflow(message)
+    result = cashflow_scenario(scenario)
+    if result["status"] == "invalid_or_incomplete":
+        return _receipt({"intent": "owner_cashflow_scenario", "source_read_only": True,
+                         "cashflow_status": "invalid_or_incomplete"},
+                        "התרחיש חסר או עמום. נדרשים מועד התחלה, יתרת פתיחה, רזרבה, "
+                        "סכומים כולל מע״מ ותאריך וסכום לכל תקבול ותשלום. "
+                        "לא חושבה יתרה ולא הונחו סכומים חסרים כאפס.")
+    gap = result["funding_gap_agorot"] / 100
+    minimum = result["minimum_balance_agorot"] / 100
+    closing = result["closing_balance_agorot"] / 100
+    detail = "בדיקת תזרים ממוחשבת ל־13 שבועות — תרחיש בלבד, ללא AI.\n"
+    if result["status"] == "blocked_funding_gap":
+        detail += (f"פער מימון מרבי כולל רזרבה: ₪{gap:,.2f}; "
+                   f"פער ראשון ביום {result['first_shortfall_date']}. "
+                   "אין להמליץ על התחייבות לפני שינוי תנאי התשלום ואימות הכיסוי.\n")
+    else:
+        detail += "התשלומים שהוזנו מכוסים בתרחיש לפי מועדיהם בלבד. אין אישור להתחייב.\n"
+    detail += (f"יתרת מינימום ₪{minimum:,.2f}; יתרת סיום ₪{closing:,.2f}. "
+               "לא אומתו גבייה, תנאי ספק, שלמות תשלומי מע״מ, יתר התחייבויות או רווח בפועל.")
+    return _receipt({"intent": "owner_cashflow_scenario", "source_read_only": True,
+                     "cashflow_status": result["status"], "cashflow_scenario": result}, detail)
+
+
 def _respond_context(message, state, source, context, source_ref):
     transport = {} if source_ref == SOURCE_REF else {"source_ref": source_ref}
     if source_ref == "ashbelos:owner-console":
+        # The exact existing source-focus action is deterministic; do not
+        # spend tokens on reclassifying a known read-only chat intent.
+        focused = re.fullmatch(r"אתר הזדמנויות חדשות (בתים פרטיים|בנייני מגורים|שותפי הפניה) במקור ([a-z0-9.-]+)", message)
+        if focused:
+            from services.business_events.research_receipt import configured_domains, research_axis_for_question
+            axis = research_axis_for_question(message)
+            host = focused.group(2)
+            domains = configured_domains(axis)
+            if not any(host == d or host.endswith("." + d) for d in domains):
+                return _error("המקור אינו ברשימת המקורות המורשים לציר זה.", 403)
+            return _execute_plan({"intent":"prospecting"}, source, context, [], None, state, message, **transport)
+        # A bounded direct tool for explicit reconciliation of the existing
+        # event, not a general natural-language instruction to create/move one.
+        calendar_intent = re.fullmatch(
+            r"(?:בדוק|אמת|סנכרן) (?:את )?(?:קישור |אירוע |סנכרון )?ה?יומן (?:של |לליד )?([A-Za-z0-9_-]{6,70})[?.]?", message)
+        if calendar_intent:
+            from services.integrations.lead_writeback import reconcile_owner_lead_calendar
+            matches = [r for r in context.get("prospect_records", [])
+                       if r.get("id") == calendar_intent.group(1)]
+            if len(matches) != 1:
+                return _error("לא זוהה ליד ייחודי ב־CRM.", 422)
+            lead = matches[0]
+            receipt = reconcile_owner_lead_calendar(lead, context, source_ref=source_ref,
+                                                    allow_write=message.startswith("סנכרן "))
+            if receipt.get("status") != "verified":
+                return _error("קישור היומן לא אומת: " + str(receipt.get("reason") or "unknown")
+                              + ". לא נוצר או הוזז אירוע.", 409)
+            return _receipt({"intent": "owner_lead_calendar_verified",
+                             "crm_cell": receipt["crm_cell"]},
+                            f"אומת מול היומן וה־CRM: {lead['id']} | {receipt['start']} | אירוע {receipt['event_id']}. "
+                            + ("הקישור עודכן ונקרא בחזרה." if receipt.get("crm_written") or receipt.get("calendar_written")
+                               else "הקישור הקיים נשמר ללא כתיבה נוספת."), lead["name"])
+        cashflow = _source_cashflow_reply(message)
+        if cashflow is not None:
+            return cashflow
+        from services.business_events.ai_specialists import full_council_question, ROLES as COUNCIL_ROLES
+        if full_council_question(message):
+            # Read-only review on the existing source/queue, no classifier
+            # action or additional scheduler. The runtime gates model access.
+            data = _review(source, context, scope="portfolio", roles=COUNCIL_ROLES,
+                           question=message, source_ref=source_ref)
+            if not data:
+                return _error("סקירת ההנהלה טרם אומתה.", 503)
+            return _receipt(data, data["message"])
+        recorded = _record_lifecycle_reply(message, state, context, source_ref)
+        if recorded is not None:
+            return recorded
+        lifecycle = _source_lifecycle_reply(message, state, context)
+        if lifecycle is not None:
+            return lifecycle
         kpi = _source_kpi_reply(message, context)
         if kpi is not None:
             return kpi
-        audit = _source_project_audit(message)
+        audit = _source_project_audit(message, source=source, context=context)
         if audit is not None:
             return audit
     items, item, candidates = _conversation_scope(context, state, message)
@@ -653,7 +1095,8 @@ def _respond_context(message, state, source, context, source_ref):
                     view = overview(context, context["governing_spec"])
                 except ValueError:
                     return _error("אין אימות עדכני לנתוני ההנהלה.", 503)
-                return _receipt({"intent": "owner_source_marketing_only", "source_read_only": True},
+                return _receipt({"intent": "owner_source_marketing_only", "source_read_only": True,
+                                 "marketing_plan": view["marketing_plan"], "source_revision": view["revision"]},
                                 "בדיקה לפי כללי העסק, ללא הפעלת מומחים.\n" + view["marketing"] +
                                 "\n" + view["experiment"] + "\n" + view["measure"])
             continuing_tasks = (state.get("last_intent") == "owner_source_tasks_only" and
@@ -711,6 +1154,42 @@ def _respond_context(message, state, source, context, source_ref):
     event_ids = []
     verified_write = {}
     web = source_ref == "ashbelos:owner-console"
+    # Discovery and candidate-specific next action belong to the same native
+    # prospecting event: its audited shortlist is not an ordinary work queue.
+    # If the planner additionally requests read-only queue views, retain them
+    # separately, without deferring the shortlist council to an unrelated
+    # generic portfolio draft or running a second planner. Do not collapse
+    # mixed requests involving a named project, write, pricing or permission.
+    prospect_steps = [step for step in plan["steps"] if step["intent"] == "prospecting"]
+    if (web and len(prospect_steps) == 1
+            and all(step["intent"] in {"prospecting", "tasks", "deals", "calls"}
+                    and not step.get("subject") for step in plan["steps"])):
+        response, status = _execute_plan(prospect_steps[0], source, context, items, item, state, message, **transport)
+        if status != 200:
+            return response, status
+        data = response.get_json()["data"]
+        primary = data["message"]
+        ids = [data["event_id"]] if data.get("event_id") else []
+        extra = []
+        # Preserve independently requested source queue views as receipts;
+        # they are not evidence of the candidates' own history or AI advice.
+        for step in plan["steps"]:
+            if step["intent"] == "prospecting":
+                continue
+            queue_response, queue_status = _execute_plan(
+                step, source, {**context, "owner_defer_models": True}, items, item, state, message, **transport)
+            queue = queue_response.get_json()
+            if queue_status == 200:
+                record = queue["data"]
+                extra.append({"tool": step["intent"], "status": "source_only", "detail": record["message"]})
+                if record.get("event_id"):
+                    ids.append(record["event_id"])
+            else:
+                extra.append({"tool": step["intent"], "status": "unverified", "detail": queue.get("error")})
+        # The main answer stays within the selected candidates. Queue views
+        # remain accessible as separately labelled source evidence.
+        return _receipt({**data, "intent": "business_prospecting", "event_ids": list(dict.fromkeys(ids)),
+                         "additional_source_results": extra}, primary, data.get("subject"))
     # A reported business fact changes priority. Apply its authorized write
     # first, then re-plan the subsequent read-only steps from fresh data.
     steps = sorted(plan["steps"], key=lambda step: step.get("intent") != "update")
@@ -736,6 +1215,12 @@ def _respond_context(message, state, source, context, source_ref):
             event_ids.append(data["event_id"])
             event = runtime.get_event(data["event_id"]) or {}
             output = event.get("output") or {}
+            research = output.get("public_opportunity_research")
+            if research is not None:
+                # The same durable research is supplied to the CEO BEFORE its
+                # final synthesis and to QA, not appended to an earlier draft.
+                results[-1]["public_opportunity_research"] = research
+                context = {**context, "public_opportunity_research": research}
             results[-1]["findings"] = {
                 role: {"summary": finding.get("summary"), "status": finding.get("status")}
                 for role, finding in output.get("departments", {}).items()
@@ -764,7 +1249,7 @@ def _respond_context(message, state, source, context, source_ref):
                         detail or "לא התקבלה תוצאת תמחור מאומתת.", item["subject"] if item else None)
     answer = _model_answer(message, state, context, candidates, item, tool_results=results)
     if answer and answer.get("answer"):
-        receipts = [result["detail"] for result in results if result["tool"] in {"update", "external_action"}]
+        receipts = [result["detail"] for result in results if result["tool"] in {"update", "external_action", "lifecycle", "lifecycle_evidence"}]
         reply = "\n\n".join([answer["answer"], *filter(None, receipts)])
         if web:
             review = _review_generated_reply(source, context, items, message, answer, reply,
@@ -786,6 +1271,12 @@ def _respond_context(message, state, source, context, source_ref):
 
 def _execute_plan(plan, source, context, items, item, state, message, *, source_ref=SOURCE_REF):
     route = plan["intent"]
+    if route in {"lifecycle", "lifecycle_evidence"}:
+        lead, error = _lifecycle_target(context, state, message, selected=plan.get("subject"),
+                                        item=item, use_context=bool(plan.get("subject")), allow_read_alias=True)
+        if error:
+            return _error("לא זוהתה עסקה ייחודית. ציין לקוח אחד או מזהה ליד.", 422)
+        return _lifecycle_reply(context, lead, check_documents=route=="lifecycle_evidence")
     requested = plan.get("departments")
     roles = tuple(dict.fromkeys(role for role in (requested or [])[:4] if role in ROLES[:-1])) if isinstance(requested, list) else ()
     selected = plan.get("subject")
@@ -803,6 +1294,12 @@ def _execute_plan(plan, source, context, items, item, state, message, *, source_
                                      scenario=plan.get("scenario"))
         if analysis["status"] != "reference_only":
             details = ", ".join(str(part.get("line")) for part in analysis.get("missing", []))
+            if analysis.get("reason") == "owner_opening_coverage_unverified":
+                return _receipt({"intent": "business_pricing", "pricing_status": "blocked",
+                                 "pricing_reason": analysis["reason"]},
+                                "לא אומתה התאמה בין כל הפתחים המפורשים לחילוץ המפרט. "
+                                "יש לברר את הסדרה, המידות והכמות לכל פתח לפני חישוב סכום. "
+                                "לא חושב מחיר חלקי כמחיר כולל.")
             return _receipt({"intent": "business_pricing", "pricing_status": "blocked",
                              "pricing_reason": analysis.get("reason")},
                             "אי אפשר לתמחר את כל הפתחים על סמך המחירון הנוכחי. "
@@ -830,7 +1327,9 @@ def _execute_plan(plan, source, context, items, item, state, message, *, source_
         text += "\nלא ניתן לשלוח הצעה מחייבת.\nמקור: " + analysis["source"]
         return _receipt({"intent": "business_pricing", "pricing_status": "reference_only",
                          "scenario_status": (analysis.get("scenario") or {}).get("status"),
-                         "source_url": analysis["source"]}, text)
+                         "source_url": analysis["source"],
+                         "pricing_source_version": analysis["pricing_source_version"],
+                         "opening_evidence_scope": analysis["opening_evidence_scope"]}, text)
     if route == "external_action":
         return _error("כדי לפנות או להתחייב צריך אישור לפעולה המדויקת. אפשר להכין טיוטה כאן.", 403)
     if route == "call_brief":
@@ -838,6 +1337,7 @@ def _execute_plan(plan, source, context, items, item, state, message, *, source_
         candidates = [row for row in context.get("lead_followups", [])
                       if today and row.get("due_date") == today and row.get("disposition") == "actionable"
                       and not row.get("blocked_reasons")
+                      and _call_stage(row, lead=True) == "למעקב טלפוני"
                       and re.fullmatch(r"(?:0|\+972[ -]?)\d{1,2}[ -]?\d{7}", row.get("phone") or "")]
         if plan.get("only_previous"):
             allowed = previous_contacts(context, state).values()
@@ -861,12 +1361,7 @@ def _execute_plan(plan, source, context, items, item, state, message, *, source_
                  for key in dict.fromkeys(ids)]
         return _receipt({"intent": "business_contact_cards"}, "\n\n".join(cards))
     if route == "prospecting":
-        regions = plan.get("areas")
-        query = _topic_words(f"{state.get('last_request', '')} {message}")
-        areas = tuple(sorted({region.strip() for region in regions[:4]
-                              if isinstance(region, str) and 2 <= len(region.strip()) <= 40
-                              and _topic_words(region) and _topic_words(region) in query}
-                             )) if isinstance(regions, (list, tuple)) else ()
+        areas = _resolve_prospecting_areas(message, plan.get("areas"), state)
         response, status = _business_review(runtime, source, context, None, "prospecting", source_ref, areas=areas, question=message)
         if status != 200:
             return response, status
@@ -934,6 +1429,15 @@ def _execute_plan(plan, source, context, items, item, state, message, *, source_
         if notes and "אימות מערכת בלבד" not in notes[-1] and "אימות שיחה עסקית" not in notes[-1]:
             text += f"\nעדכון שנרשם ב־CRM · {_short(notes[-1], 170)}"
         text += f"\n\nהצעד הבא\n{_short(item['action'], 205)}"
+        if source_ref == "ashbelos:owner-console":
+            from services.business_events.lifecycle import lifecycle_for_item, owner_lifecycle_view, OWNER_STAGE_LABELS
+            gate = lifecycle_for_item(context, item)
+            if gate.get("lead_id"):
+                view = owner_lifecycle_view(context, gate["lead_id"])
+                if view["status"] == "source_recorded_only":
+                    text += "\nשלב מתועד בשרשרת: " + OWNER_STAGE_LABELS[view["recorded_stage"]]
+                    text += ". שער הבא: " + view["next_action"] + " גבייה ורווח לא אומתו."
+                    data = {**data, "lifecycle": view}
         return _receipt(data, text, item["subject"])
 
     result = {"intent": f"business_{route}"}
@@ -945,6 +1449,60 @@ def _execute_plan(plan, source, context, items, item, state, message, *, source_
         result["owner_model_prose"] = True
         result["draft_review_event_id"] = review.get("event_id")
     return _receipt(result, plan["answer"], item["subject"] if item else None)
+
+
+def _full_council_proposal_verified(ai, event, context, selected_roles, source_refs):
+    """Bind an explicit council's new conclusion to both rounds and separate QA.
+
+    Unlike an ordinary generated reply, an explicit full-council request has
+    no earlier model draft. Its only replaceable answer is the event's native
+    overview. All receipts must be from the same independently reviewed run.
+    """
+    facts = event.get("facts") or {}
+    out = event.get("output") or {}
+    deliberation = ai.get("deliberation") or {}
+    initial = deliberation.get("initial") or {}
+    revisions = deliberation.get("revisions") or {}
+    specialists = ai.get("specialists") or {}
+    qa = ai.get("qa") or {}
+    proposal = deliberation.get("ceo_synthesis") or {}
+    message = proposal.get("message")
+    roles = set(selected_roles)
+    if not (event.get("status") == "analyzed"
+            and out.get("external_execution") is False
+            and (out.get("source_writeback") or {}).get("status") == "not_attempted"
+            and ai.get("external_execution") is False
+            and bool(context.get("snapshot_sha256"))
+            and len(roles) == len(selected_roles)
+            and facts.get("snapshot_sha256") == ai.get("source_fingerprint") == context.get("snapshot_sha256")
+            and deliberation.get("status") == "qa_verified_ceo_synthesis"
+            and deliberation.get("open_questions") == []
+            and set(initial) == set(revisions) == set(specialists) == roles
+            and revisions == specialists
+            and proposal.get("status") == "completed_proposal_only"
+            and proposal.get("external_execution") is False
+            and qa.get("passed") is True and qa.get("ceo_passed") is True
+            and isinstance(message, str) and message.strip()
+            and proposal.get("proposal_sha256") == qa.get("ceo_draft_sha256")
+                == hashlib.sha256(message.encode()).hexdigest()
+            and proposal.get("revision_task_ids") == {r: specialists[r].get("task_id") for r in roles}):
+        return False
+    for role in roles:
+        for finding in (initial[role], revisions[role]):
+            refs = finding.get("evidence_refs") or []
+            if not (finding.get("status") == "completed_advice_only"
+                    and finding.get("role") == role and refs
+                    and set(refs).issubset(source_refs)):
+                return False
+        if not revisions[role].get("revision_reason"):
+            return False
+    receipts = [*initial.values(), *revisions.values(), proposal, qa]
+    if not all(r.get("provider") == "openai" and r.get("model")
+               and r.get("task_id") and r.get("provider_response_id") for r in receipts):
+        return False
+    # Independence includes both rounds, not merely the last specialist pass.
+    return (len({r["task_id"] for r in receipts}) == len(receipts)
+            and len({r["provider_response_id"] for r in receipts}) == len(receipts))
 
 
 def _web_evidence(response, status, source, context):
@@ -959,11 +1517,23 @@ def _web_evidence(response, status, source, context):
         "qa_scope": "not_verified",
         "runs": [],
     }
+    if context.get("owner_planner_receipts"):
+        evidence["planner_calls"] = list(context["owner_planner_receipts"])
     if data.get("pricing_source_version"):
         evidence["pricing_source_version"] = data["pricing_source_version"]
+    if data.get("lifecycle"):
+        evidence["lifecycle"] = data["lifecycle"]
+    if data.get("additional_source_results"):
+        evidence["additional_source_results"] = data.pop("additional_source_results")
+    if isinstance(data.get("project_audit_detail"), str):
+        evidence["project_audit_detail"] = data.pop("project_audit_detail")
+    project_ceo_bundle = data.pop("project_ceo_bundle", None)
     ids = list(dict.fromkeys([*(data.get("event_ids") or []),
                               *([data["event_id"]] if data.get("event_id") else [])]))
     advice = []
+    council_replacements = {}
+    full_synthesis_displayed = False
+    project_synthesis_displayed = False
     for eid in ids:
         event = runtime.get_event(eid) or {}
         if event.get("source") != source or event.get("source_ref") != "ashbelos:owner-console":
@@ -981,7 +1551,14 @@ def _web_evidence(response, status, source, context):
         source_refs = coverage.get("reviewed_refs") or []
         facts = event.get("facts") or {}
         declared_refs = facts.get("owner_review_refs") or []
-        required_roles = (facts.get("review_roles") or [])[:2]
+        # An expanded council must cover every explicitly requested role in its
+        # bounded batch; never present a partial batch as verified coverage.
+        from services.business_events.ai_specialists import full_council_requested, project_chain_verified, ROLES as COUNCIL_ROLES
+        full = full_council_requested(event)
+        project = bool(facts.get("project_spec_review_sha256"))
+        blocked = coverage.get("blocked_roles") or {}
+        required_roles = ([r for r in COUNCIL_ROLES if r not in blocked] if full
+                          else (facts.get("review_roles") or [])[:4 if len(selected_roles) > 2 else 2])
         assurance = (bool(source_refs and coverage.get("record_digest") and selected_roles)
                      and coverage.get("record_scope") == "whole_selected_work_records_contact_redacted"
                      and set(declared_refs).issubset(source_refs)
@@ -994,12 +1571,32 @@ def _web_evidence(response, status, source, context):
                      and ai_qa.get("provider_response_id") not in provider_ids
                      and out.get("source_fingerprint") == context.get("snapshot_sha256")
                      and facts.get("spec_revision") == context["governing_spec"]["revision"])
+        if full:
+            assurance = (assurance and coverage.get("role_scope") == "full_existing_contracts"
+                         and set(coverage.get("requested_roles") or []) == set(COUNCIL_ROLES)
+                         and blocked == ({"marketing": "marketing_paused"} if context.get("marketing_paused") else {})
+                         and set(selected_roles) == set(required_roles)
+                         and ai.get("status") == "qa_verified_advice_only" and audit.get("passed") is True
+                         and data.get("event_id") == eid and len(ids) == 1
+                         and _full_council_proposal_verified(ai, event, context, selected_roles, source_refs))
+        if project:
+            # Pricing audit has its own source digest, not the generic
+            # whole-CRM portfolio draft contract. Revalidate the actual
+            # independent calls and exact HOLD before exposing advice.
+            assurance = (audit.get("passed") is True
+                         and ai.get("status") == "qa_verified_advice_only"
+                         and facts.get("snapshot_sha256") == context["snapshot_sha256"]
+                         and facts.get("spec_revision") == context["governing_spec"]["revision"]
+                         and project_chain_verified(ai, facts, context["snapshot_sha256"])
+                         and (ai.get("deliberation") or {}).get("status") == "qa_verified_hold_synthesis"
+                         and coverage.get("pricing_source_version") == data.get("pricing_source_version"))
         run = {"event_id": eid, "trace_id": event.get("trace_id"),
                "status": event.get("status"),
                "deterministic_roles": sorted(out.get("departments", {})),
                "deterministic_qa": audit.get("passed") is True,
                "model_status": ai.get("status", "not_run"),
-               "model_qa": ai_qa.get("passed") is True and (not facts.get("ceo_draft_sha256") or assurance),
+               "model_reason": ai.get("reason") or ai.get("error_code"),
+               "model_qa": ai_qa.get("passed") is True and (not (facts.get("ceo_draft_sha256") or full or project) or assurance),
                "qa_task_id": ai_qa.get("task_id"),
                "qa_provider_response_id": ai_qa.get("provider_response_id"),
                "qa_model": ai_qa.get("model"),
@@ -1007,13 +1604,114 @@ def _web_evidence(response, status, source, context):
                "qa_status": ai_qa.get("status"),
                "qa_stop_reason": ai_qa.get("stop_reason"),
                "qa_reason": ai_qa.get("reason"),
+               "qa_validation_code": ai_qa.get("validation_code"),
                "ceo_draft_passed": ai_qa.get("ceo_passed") is True,
                "ceo_draft_sha256": ai_qa.get("ceo_draft_sha256"),
                "ceo_draft_reason": ai_qa.get("ceo_reason"),
                "source_and_role_assurance": assurance, "coverage": coverage,
                "specialists": []}
+        public_research = out.get("public_opportunity_research")
+        if public_research is not None:
+            from services.business_events.owner_decisions import project_candidate
+            run["public_opportunity_research"] = {
+                "status": public_research.get("status"), "reason": public_research.get("reason"),
+                "research": public_research.get("research"),
+                "source_performance":public_research.get("source_performance"),
+                "screened_candidates": len(public_research.get("candidates", [])),
+                "candidates": [project_candidate(row,event_id=eid,council=public_research.get("phase1_council"))
+                    for row in public_research.get("candidates", []) if row.get("opportunity_id")],
+                "owner_rejected_count": public_research.get("owner_rejected_count", 0),
+                "revenue_axis_coverage": public_research.get("revenue_axis_coverage", {}),
+                "verified_new_leads": public_research.get("verified_new_leads", 0),
+                "verified_open_rfqs": public_research.get("verified_open_rfqs", 0),
+            }
+        if full:
+            verified = actual_roles if assurance and ai_qa.get("passed") is True else []
+            policy_blocked = {"marketing": "marketing_paused"} if context.get("marketing_paused") else {}
+            role_status = {}
+            for role in COUNCIL_ROLES:
+                if role in policy_blocked:
+                    role_status[role] = {"status": "blocked", "reason": policy_blocked[role]}
+                elif role in verified:
+                    role_status[role] = {"status": "verified_advice_only"}
+                elif role in specialists:
+                    role_status[role] = {"status": "not_verified", "reason": "council_or_qa_incomplete"}
+                else:
+                    role_status[role] = {"status": "not_run", "reason": ai.get("reason") or ai.get("status", "not_run")}
+            run["council_coverage"] = {
+                "requested": list(COUNCIL_ROLES), "selected": selected_roles,
+                "blocked": policy_blocked, "verified": verified, "role_status": role_status,
+                "status": "reviewed_selected_records_only" if verified else "not_verified",
+                "portfolio_complete": False}
+            evidence["ceo_synthesis_status"] = "verified" if verified else "not_verified"
+            if not verified:
+                data["message"] += "\n\nסקירת מומחים מלאה לא אומתה; אין להציג כיסוי מלא."
+            else:
+                # This explicit run has no prior model draft to replace.
+                # The same-event, source-bound synthesis is independently QA checked.
+                proposal = ai["deliberation"]["ceo_synthesis"]
+                data["message"] = (proposal["message"] +
+                    "\n\nנבדקו " + str(len(verified)) + " מתוך " + str(len(COUNCIL_ROLES)) +
+                    " תחומי המומחיות הקיימים, על הרשומות שנבחרו בלבד. ייעוץ פנימי, לא ביצוע." +
+                    (" שיווק מושהה ולא הופעל." if policy_blocked else ""))
+                run["ceo_synthesis_task_id"] = proposal["task_id"]
+                run["ceo_synthesis_provider_response_id"] = proposal["provider_response_id"]
+                full_synthesis_displayed = True
+        deliberation = ai.get("deliberation") or {}
+        proposal = deliberation.get("ceo_synthesis") or {}
+        if deliberation or project:
+            run["deliberation_status"] = deliberation.get("status")
+            run["ceo_synthesis_status"] = proposal.get("status", "not_run")
+            # Failure diagnostics are transport/validation metadata only,
+            # never unverified recommendations or raw exception text.
+            run["ceo_synthesis_task_id"] = proposal.get("task_id")
+            run["ceo_synthesis_provider_response_id"] = proposal.get("provider_response_id")
+            run["ceo_synthesis_error_code"] = proposal.get("error_code")
+            run["ceo_synthesis_validation_code"] = proposal.get("validation_code")
+            run["ceo_synthesis_stop_reason"] = proposal.get("stop_reason")
+            run["initial_specialists"] = [
+                {"role": role, **{k: finding.get(k) for k in (
+                    "phase", "status", "task_id", "model", "provider_response_id",
+                    "measured_usage", "error_code", "validation_code", "stop_reason")}}
+                for role, finding in (deliberation.get("initial") or {}).items()]
+        if project:
+            summary, appendix = proposal.get("summary"), proposal.get("evidence_appendix")
+            split_verified = (isinstance(summary, str) and isinstance(appendix, str)
+                              and summary + appendix == proposal.get("message") == project_ceo_bundle
+                              and summary in data["message"])
+            project_synthesis_displayed = bool(assurance and proposal.get("message")
+                                               and (proposal["message"] in data["message"] or split_verified))
+            evidence["ceo_synthesis_status"] = "verified_hold" if project_synthesis_displayed else "not_verified"
+            if project_synthesis_displayed and split_verified:
+                evidence["ceo_evidence_appendix"] = appendix
+            if not project_synthesis_displayed and isinstance(proposal.get("message"), str) and proposal["message"]:
+                # A stale/tampered persisted event cannot leave model prose
+                # marked verified by the earlier source-audit handler.
+                for text in (proposal["message"], summary):
+                    if isinstance(text, str) and text:
+                        data["message"] = data["message"].replace(
+                            "\n\nהמלצת מנכ״ל מבוקרת, פנימית בלבד:\n" + text,
+                            "\nדיון המומחים לא אומת; החלטה מחייבת חסומה.")
+        proposal_message = proposal.get("message")
+        # Bind the replacement to the current event, original draft, source,
+        # specialist receipts, independent CEO invocation and separate QA.
+        if (assurance and audit.get("passed") is True and ai.get("status") == "qa_verified_advice_only"
+                and deliberation.get("status") == "qa_verified_ceo_synthesis"
+                and proposal.get("status") == "completed_proposal_only"
+                and ai_qa.get("passed") is True and ai_qa.get("ceo_passed") is True
+                and isinstance(proposal_message, str) and proposal_message
+                and proposal.get("proposal_sha256") == ai_qa.get("ceo_draft_sha256")
+                    == hashlib.sha256(proposal_message.encode()).hexdigest()
+                and proposal.get("task_id") and proposal.get("provider_response_id")
+                and proposal["task_id"] not in [ai_qa.get("task_id"), *[specialists[r]["task_id"] for r in actual_roles]]
+                and proposal["provider_response_id"] not in [ai_qa.get("provider_response_id"), *provider_ids]
+                and proposal.get("revision_task_ids") == {r: specialists[r]["task_id"] for r in actual_roles}
+                and facts.get("ceo_draft_sha256")):
+            council_replacements[eid] = (facts["ceo_draft_sha256"], proposal_message)
+            run["ceo_synthesis_task_id"] = proposal["task_id"]
+            run["ceo_synthesis_provider_response_id"] = proposal["provider_response_id"]
         for role, finding in (ai.get("specialists") or {}).items():
-            run["specialists"].append({"role": role, "status": finding.get("status"),
+            run["specialists"].append({"role": role, "status": finding.get("status"), "phase": finding.get("phase"),
                                        "task_id": finding.get("task_id"),
                                        "model": finding.get("model"),
                                        "provider_response_id": finding.get("provider_response_id"),
@@ -1025,6 +1723,32 @@ def _web_evidence(response, status, source, context):
                     and finding.get("status") == "completed_advice_only"):
                 run["specialists"][-1]["verified_next_action"] = finding.get("next_action", "")
                 advice.append(f"{role}: {finding.get('next_action', '')}")
+                # Department drill-down is restricted to independently verified,
+                # source-bound receipts. Never display model payloads on failure.
+                if assurance and audit.get("passed") is True:
+                    view = run["specialists"][-1]
+                    view["department_result"] = {
+                        "assessment": finding.get("assessment", ""),
+                        "next_action": finding.get("next_action", ""),
+                        "missing": finding.get("missing", []),
+                        "evidence_refs": finding.get("evidence_refs", []),
+                    }
+                    initial = (deliberation.get("initial") or {}).get(role) or {}
+                    revision = (deliberation.get("revisions") or {}).get(role) or {}
+                    if (deliberation.get("status") in {"qa_verified_two_pass", "qa_verified_ceo_synthesis",
+                                                       "qa_verified_hold_synthesis"}
+                            and initial.get("status") == "completed_advice_only"
+                            and initial.get("task_id") and initial.get("provider_response_id")
+                            and initial["task_id"] not in [ai_qa.get("task_id"), *[specialists[r]["task_id"] for r in actual_roles]]
+                            and initial["provider_response_id"] not in [ai_qa.get("provider_response_id"), *provider_ids]
+                            and revision == finding and finding.get("revision_reason")
+                            and set(initial.get("evidence_refs") or []).issubset(source_refs)):
+                        view["department_result"]["initial"] = {
+                            "assessment": initial.get("assessment", ""),
+                            "next_action": initial.get("next_action", ""),
+                            "task_id": initial["task_id"],
+                        }
+                        view["department_result"]["revision_reason"] = finding["revision_reason"]
         evidence["runs"].append(run)
     if evidence["runs"] and all(r["deterministic_qa"] for r in evidence["runs"]):
         evidence["qa_scope"] = "deterministic_event_review"
@@ -1032,10 +1756,16 @@ def _web_evidence(response, status, source, context):
            for r in evidence["runs"]):
         evidence["model_status"] = "specialist_advice_qa_verified"
         evidence["qa_scope"] = "specialist_advice_only"
+    if full_synthesis_displayed or project_synthesis_displayed:
+        evidence["qa_scope"] = "ceo_proposal_and_specialist_advice"
     generated_reply = data.pop("owner_model_prose", False)
     if generated_reply:
         digest = hashlib.sha256(data["message"].encode()).hexdigest()
         draft_event_id = data.pop("draft_review_event_id", None)
+        replacement = council_replacements.get(draft_event_id)
+        if replacement and replacement[0] == digest and not data.get("verified_tool_receipts"):
+            data["message"] = replacement[1]
+            digest = hashlib.sha256(data["message"].encode()).hexdigest()
         draft_verified = any(r["event_id"] == draft_event_id and r["deterministic_qa"] and r["model_qa"]
                              and r["model_status"] == "qa_verified_advice_only"
                              and r["source_and_role_assurance"]
@@ -1055,10 +1785,12 @@ def _web_evidence(response, status, source, context):
                 data["message"] += "\n\n" + "\n\n".join(receipts)
             else:
                 data["message"] += "\n\nלא אציג המלצה או נתון שלא אומתו לבקשה זו."
-    if advice and not generated_reply and "מומחים עצמאיים (ייעוץ פנימי" not in data["message"]:
+    if advice and not generated_reply and not (full_synthesis_displayed or project_synthesis_displayed) and "מומחים עצמאיים (ייעוץ פנימי" not in data["message"]:
         data["message"] += "\n\nהמלצות מומחים שעברו בקרת איכות (ייעוץ בלבד):\n" + "\n".join(advice[:4])
     elif not advice and evidence.get("ceo_draft_status") != "verified":
         data["message"] += "\n\nהפעלת מומחי AI ובקרתם לא אומתה בבקשה זו."
     data.pop("verified_tool_receipts", None)
     data["evidence"] = evidence
     return ok(data)
+
+

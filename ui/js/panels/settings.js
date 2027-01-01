@@ -78,7 +78,8 @@ const SettingsPanel = (() => {
             ['DATABASE_URL',      'חיבור PostgreSQL — מוגדר אוטומטית ע"י Railway'],
             ['OS_API_KEY',        'מפתח API לכל נתיבי ה-API'],
             ['SECRET_KEY',        'מפתח הצפנת session של Flask'],
-            ['ANTHROPIC_API_KEY', 'מפתח Claude AI לניתוח ו-AI engines'],
+            ['ASHBEL_OPENAI_PILOT_ENABLED', 'פיילוט OpenAI מאושר בלבד; כבוי כברירת מחדל'],
+            ['ASHBEL_SPECIALIST_PROVIDER', 'ספק מותר: OpenAI בלבד'],
             ['BUSINESS_ID',       'מזהה עסק פעיל — ברירת מחדל: ashbel'],
           ].map(([k, desc]) => `
             <div style="display:flex;justify-content:space-between;align-items:flex-start;gap:12px;padding:6px 0;border-bottom:1px solid var(--border)">

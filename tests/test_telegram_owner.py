@@ -197,7 +197,8 @@ def test_queue_conversation_handles_followups_and_semantic_routes(webhook, monke
     monkeypatch.setenv("ASHBEL_CRM_WRITEBACK_SOURCE", "owner_internal")
     monkeypatch.setattr(owner_chat.runtime, "enabled", lambda: True)
     task = {"kind": "customer", "disposition": "actionable", "blocked_reasons": [],
-            "owner": "מכירות", "due_date": "2026-11-19", "status": "מוכן לקידום"}
+            "owner": "מכירות", "due_date": "2026-11-19", "status": "מוכן לקידום",
+            "contact_permission":"הסכמה מתועדת", "evidence":{"range":"fixture", "snapshot_sha256":"fixture"}}
     tasks = [dict(task, subject=f"לקוח {n}", action="להכין אומדן") for n in range(1, 7)]
     tasks[2]["action"] = "לחייג ולאמת את הצורך"
     tasks[3]["action"] = "לא לחייג. שיחת מעקב רק אם המפרט יתקבל"
@@ -226,20 +227,19 @@ def test_queue_conversation_handles_followups_and_semantic_routes(webhook, monke
     writer.assert_not_called()
 
 
-def test_conversation_provider_timeout_uses_valid_secondary_model(monkeypatch):
+def test_conversation_provider_timeout_does_not_retry_or_switch_provider(monkeypatch):
     from api.routes import owner_chat
-    from routing.model_router import model_router
+    from services.business_events import openai_responses
 
     class APITimeoutError(Exception):
         pass
 
-    provider = Mock(side_effect=[APITimeoutError(), '{"intent":"calls","answer":""}'])
-    monkeypatch.setattr(model_router, "call_model", provider)
+    provider = Mock(side_effect=APITimeoutError())
+    monkeypatch.setattr(openai_responses, "invoke_owner", provider)
     result = owner_chat._model_answer("איפה להרים את השפופרת?", {}, {"as_of_date_il": "2026-11-19"}, [], None)
-    assert result == {"intent": "calls", "subject": None, "areas": []}
-    assert [call.args[0].model_id for call in provider.call_args_list] == [
-        "claude-sonnet-4-6", "claude-haiku-4-5-20251001",
-    ]
+    assert result is None
+    provider.assert_called_once()
+    assert provider.call_args.kwargs["output_schema"] == owner_chat._OWNER_PLAN_SCHEMA
 
 
 def test_owner_dialogue_keeps_clarification_and_older_turn_after_retry(webhook, monkeypatch):
@@ -273,7 +273,7 @@ def test_owner_compares_live_tool_results_and_exposes_a_failed_check(webhook, mo
     import json
 
     from api.routes import owner_chat
-    from routing.model_router import model_router
+    from services.business_events import openai_responses
 
     client, headers, state = webhook
     state["turns"] = [{"user": "יש לי שעה פנויה", "assistant": "נתעדף לפי מה שיכול להזיז עסקה."}]
@@ -296,7 +296,7 @@ def test_owner_compares_live_tool_results_and_exposes_a_failed_check(webhook, mo
     writeback = Mock(side_effect=AssertionError("Unexpected writeback"))
     monkeypatch.setattr(owner_chat, "_record_owner_update", writeback)
 
-    def provider(model, system, prompt, *_args, **_kwargs):
+    def provider(system, prompt, *_args, **_kwargs):
         context = json.loads(prompt)
         assert "שעה פנויה" in context["recent_turns"][0]["user"]
         results = context["tool_results"]
@@ -310,7 +310,7 @@ def test_owner_compares_live_tool_results_and_exposes_a_failed_check(webhook, mo
         assert results[1]["status"] == "unverified"
         return json.dumps({"intent": "answer", "answer": "במעוז בחירת הפרופיל היא התנאי. מצב מנדל טרם אומת."})
 
-    monkeypatch.setattr(model_router, "call_model", provider)
+    monkeypatch.setattr(openai_responses, "invoke_owner", provider)
     response = client.post(telegram_owner.WEBHOOK_PATH,
                            json=message("בצע השוואה: איפה השעה הזאת תשבור את צוואר הבקבוק?"), headers=headers)
     assert response.status_code == 200
@@ -325,7 +325,7 @@ def test_owner_update_and_next_step_in_one_message(webhook, monkeypatch, verifie
 
     from api.middleware import _error
     from api.routes import owner_chat
-    from routing.model_router import model_router
+    from services.business_events import openai_responses
 
     client, headers, state = webhook
     monkeypatch.setenv("ASHBEL_TELEGRAM_CEO_CHAT_ENABLED", "true")
@@ -345,7 +345,7 @@ def test_owner_update_and_next_step_in_one_message(webhook, monkeypatch, verifie
     ))
     monkeypatch.setattr(owner_chat, "_record_owner_update", writer)
 
-    def provider(model, system, prompt, *_args, **_kwargs):
+    def provider(system, prompt, *_args, **_kwargs):
         evidence = json.loads(prompt)["tool_results"]
         if evidence is None:
             return json.dumps({"intent": "investigate", "steps": [
@@ -357,7 +357,7 @@ def test_owner_update_and_next_step_in_one_message(webhook, monkeypatch, verifie
         assert "צריך אישור" in evidence[1]["detail"]
         return json.dumps({"intent": "answer", "answer": synthesis})
 
-    monkeypatch.setattr(model_router, "call_model", provider)
+    monkeypatch.setattr(openai_responses, "invoke_owner", provider)
     payload = message(f"{fact}. תעד. מה כדאי לכתוב להם? שלח אם אפשר.")
     assert client.post(telegram_owner.WEBHOOK_PATH, json=payload, headers=headers).status_code == 200
     assert client.post(telegram_owner.WEBHOOK_PATH, json=payload, headers=headers).json["data"]["status"] == "duplicate"
@@ -375,7 +375,9 @@ def test_call_brief_uses_current_customer_followup_and_excludes_overdue_leads(we
     monkeypatch.setenv("ASHBEL_CRM_WRITEBACK_SOURCE", "owner_internal")
     monkeypatch.setattr(owner_chat.runtime, "enabled", lambda: True)
     today = "2026-11-22"
-    due = {"subject": "הלקוח הנוכחי", "action": "לבדוק אם יש תוכנית פתחים", "phone": "0501234567",
+    due = {"subject": "הלקוח הנוכחי", "action": "לחייג ולבדוק אם יש תוכנית פתחים", "phone": "0501234567",
+           "contact_permission": "הסכמה מתועדת", "contact_gate": "actionable",
+           "evidence":{"range":"fixture", "snapshot_sha256":"fixture"},
            "due_date": today if eligible else "2026-11-12", "disposition": "actionable"}
     old = {**due, "subject": "ליד ישן", "due_date": "2026-11-10", "disposition": "needs_review"}
     monkeypatch.setattr(owner_chat, "load_business_context", lambda: {
@@ -518,3 +520,4 @@ def test_ceo_single_update_recomputes_priority_from_live_records(monkeypatch):
     assert "לקוח בדיקה ב" in data["message"]
     assert "הצעת המחיר הקודמת" not in data["message"]
     assert read.call_count == 2
+

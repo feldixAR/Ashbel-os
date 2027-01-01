@@ -129,3 +129,42 @@ def test_revision_unavailable_is_fresh_content_hash():
     assert b.startswith("sha256:")
     assert a != b
     assert governing_spec._resolved_revision({"revisionId": "rev-native"}, first) == "rev-native"
+
+
+def test_extended_canonical_118_read_and_bounded_model_excerpt(monkeypatch):
+    import pytest
+    from google.oauth2.service_account import Credentials
+    from services.business_events.ai_specialists import _rules_excerpt
+    monkeypatch.delenv("ASHBEL_GOVERNING_SPEC_DOC_ID", raising=False)
+    monkeypatch.setenv("ASHBEL_SHEETS_SERVICE_ACCOUNT_JSON",json.dumps({
+        "type":"service_account","token_uri":"https://oauth2.googleapis.com/token"}))
+    monkeypatch.setattr(Credentials,"from_service_account_info",classmethod(
+        lambda cls,info,scopes:type("Credential",(),{"token":"fixture","refresh":lambda self,req:None})()))
+    doc=_example_document()
+    doc["documentId"]=governing_spec.DOCUMENT_ID
+    doc["revisionId"]="fixture-1.18"
+    def build(size):
+        paragraphs=["גרסה 1.18","6א. שלב עסקי 1 — איתור, בחירה והכנת פנייה",
+                    "אין לשלוח ללא אישור", "9. הרשאות וסיכונים","אימות חובה",
+                    "11א. מבחן סיום מחייב","השלמה מותנית בראיות","א"*size,"סוף האפיון"]
+        doc["tabs"][0]["documentTab"]["body"]["content"]=[
+            {"paragraph":{"elements":[{"textRun":{"content":text+"\n"}}]}} for text in paragraphs]
+    class FakeResponse:
+        def __enter__(self): return self
+        def __exit__(self,*args): pass
+        def raise_for_status(self): pass
+        def iter_content(self,chunk_size):
+            yield json.dumps(doc,ensure_ascii=False).encode()
+    get=lambda url,**kwargs:FakeResponse()
+    monkeypatch.setattr(governing_spec.requests,"get",get)
+    build(57500)
+    result=governing_spec.load_governing_spec()
+    assert result["health"]=="read_ok" and result["revision"]=="fixture-1.18"
+    assert len(result["text"])>57248 and result["text"].endswith("סוף האפיון")
+    excerpt=_rules_excerpt(result["text"],budget=4000,phase1=True)
+    assert len(excerpt)<=4000 and "6א." in excerpt and "9. הרשאות" in excerpt
+    build(governing_spec._MAX_TEXT_CHARS+1)
+    assert governing_spec.load_governing_spec()["health"]=="unavailable"
+    build(57500)
+    doc["documentId"]="incorrect"
+    assert governing_spec.load_governing_spec()["health"]=="unavailable"

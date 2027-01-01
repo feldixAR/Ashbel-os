@@ -1,3 +1,5 @@
+> **Technical reference only (2026-12-30).** Not a policy, plan, enablement claim or authoritative runtime status. Verify actual code, current production SHA and live owner decisions; obsolete provider, scope, branch and phase examples below are illustrative history only. Do not follow obsolete commands or activate any additional provider/channel.
+
 # Existing business source: read-only daily planning
 
 This opt-in adapter reads the existing Google Sheets CRM, without importing its

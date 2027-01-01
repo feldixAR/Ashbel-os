@@ -46,7 +46,7 @@ jobs:
       - name: Full isolated regression suite
         run: python scripts/verify.py full --junitxml=test-results.xml
       - name: Owner web mobile and desktop browser acceptance
-        if: github.head_ref == 'feat/owner-web-stage1' || startsWith(github.head_ref, 'feat/owner-')
+        if: github.head_ref == 'feat/owner-web-stage1' || startsWith(github.head_ref, 'feat/owner-') || github.head_ref == 'feat/native-council-coordination'
         run: |
           python -m pip install playwright
           if ! command -v google-chrome && ! command -v chromium; then

@@ -1,6 +1,8 @@
+> **Technical reference only (2026-12-30).** Not a policy, plan, enablement claim or authoritative runtime status. Verify actual code, current production SHA and live owner decisions; obsolete provider, scope, branch and phase examples below are illustrative history only. Do not follow obsolete commands or activate any additional provider/channel.
+
 # AshbelOS — UI/UX and Mobile Rules
 
-> Binding design and implementation rules for all AshbelOS UI work.
+> Historical UI design reference; only current owner-approved UX and the live specification govern. No UI expansion while business acceptance is open.
 
 ---
 
