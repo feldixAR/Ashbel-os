@@ -20,6 +20,7 @@ from services.storage.models.memory import MemoryModel
 from services.storage.models.approval import ApprovalModel
 from services.storage.models.message import MessageModel
 from services.storage.models.business_event import BusinessEventModel
+from services.storage.models.task import TaskModel
 from datetime import datetime, timedelta
 from zoneinfo import ZoneInfo
 import hashlib
@@ -30,7 +31,7 @@ root = Path.cwd()
 BASE = "https://owner.test"
 calls = []
 engine = create_engine("sqlite://", poolclass=StaticPool, connect_args={"check_same_thread": False})
-for table in (MemoryModel, ApprovalModel, MessageModel, BusinessEventModel):
+for table in (MemoryModel, ApprovalModel, MessageModel, BusinessEventModel, TaskModel):
     table.__table__.create(engine)
 db.SessionLocal = sessionmaker(bind=engine, expire_on_commit=False)
 os.environ["ASHBEL_CANONICAL_WHATSAPP_SEND_ENABLED"]=""
