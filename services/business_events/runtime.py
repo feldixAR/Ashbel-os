@@ -301,6 +301,7 @@ def process_event(event_id, context=None, clock=None):
             _finish(event_id, token, status='blocked', last_error_code='business_source_unavailable',
                     attempts=max(0, event['attempts'] - 1), next_attempt_at=(clock + dt.timedelta(minutes=15)).isoformat())
             return {'id': event_id, 'status': 'blocked', 'reason': 'business_source_unavailable'}
+        project_discovery = False
         if event["source"] == "scheduled_management":
             spec = context.get("governing_spec") or {}
             facts = event.get("facts") or {}
@@ -320,6 +321,22 @@ def process_event(event_id, context=None, clock=None):
                             last_error_code="project_request_not_verified", next_attempt_at=None)
                     return {"id": event_id, "status": "review_required",
                             "reason": "project_request_not_verified"}
+                if facts.get("review_scope") == "prospecting":
+                    from zoneinfo import ZoneInfo
+                    day = clock.astimezone(ZoneInfo("Asia/Jerusalem")).date().isoformat()
+                    try:
+                        occurred = dt.datetime.fromisoformat(event["occurred_at"].replace("Z", "+00:00"))
+                        fresh = (occurred.tzinfo is not None
+                                 and occurred.astimezone(ZoneInfo("Asia/Jerusalem")).date().isoformat() == day
+                                 and facts.get("request_slot") == day == context.get("as_of_date_il"))
+                    except (ValueError, TypeError, AttributeError):
+                        fresh = False
+                    if not fresh:
+                        _finish(event_id, token, status="review_required",
+                                last_error_code="prospecting_request_expired", next_attempt_at=None)
+                        return {"id": event_id, "status": "review_required",
+                                "reason": "prospecting_request_expired"}
+                    project_discovery = True
             if (event["event_type"] != "source.snapshot"
                     or event["source_ref"] != context.get("spreadsheet_id")
                     or spec.get("health") != "read_ok"
@@ -342,7 +359,7 @@ def process_event(event_id, context=None, clock=None):
         trace_id = new_uuid()
         event_scope = event['facts'].get('review_scope')
         selected_roles = roles_for(event['event_type'], event_scope)
-        if event["source"] == "scheduled_management":
+        if event["source"] == "scheduled_management" and not project_discovery:
             selected_roles = management_roles(context)
         elif (event['event_type'] == 'source.snapshot'
                 and event_scope in {'portfolio', 'deal', 'deal_priorities'}
@@ -501,7 +518,11 @@ def process_event(event_id, context=None, clock=None):
                                and context.get("as_of_date_il") == event["source_event_id"].removeprefix("daily-plan:"))
         owner_discovery = (event.get("source_ref") == "ashbelos:owner-console"
                            and event_scope == "prospecting")
-        if (auditor.get("passed") and (scheduled_discovery or owner_discovery)
+        if project_discovery and not auditor.get("passed"):
+            public_research = {"status": "blocked", "reason": "management_audit_rejected"}
+        elif project_discovery and os.getenv("ASHBEL_OPENAI_PILOT_RESEARCH_ENABLED", "").lower() != "true":
+            public_research = {"status": "blocked", "reason": "public_research_disabled"}
+        if (auditor.get("passed") and (scheduled_discovery or owner_discovery or project_discovery)
                 and os.getenv("ASHBEL_OPENAI_PILOT_RESEARCH_ENABLED", "").lower() == "true"):
             try:
                 from services.business_events.openai_responses import screen_live_opportunities
@@ -511,7 +532,7 @@ def process_event(event_id, context=None, clock=None):
                     public_research = {"status": "not_applicable", "reason": "non_workday"}
                 else:
                     configured = [a.strip() for a in os.getenv("ASHBEL_OPPORTUNITY_AREAS", "").split(",") if a.strip()]
-                    areas = facts.get("areas") or configured
+                    areas = configured if project_discovery else facts.get("areas") or configured
                     # Public search receives only configured public city names,
                     # never arbitrary owner text or private CRM information.
                     import unicodedata
@@ -950,6 +971,10 @@ def poll_source_and_process(*, request_only=False):
         safe["project_request_id"] = request_id
         logging.getLogger(__name__).warning("project_background_receipt %s",
                                              json.dumps(safe, ensure_ascii=True, sort_keys=True))
+        if (project_receipt.get("status") != "already_recorded"
+                and project_receipt.get("event_id")):
+            from scheduler.job_claim import log_daily_aggregate
+            log_daily_aggregate(context.get("as_of_date_il"), project_event_id=project_receipt["event_id"])
         if request_only:
             status = project_receipt.get("status")
             if status == "already_recorded":

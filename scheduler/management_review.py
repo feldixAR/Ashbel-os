@@ -10,13 +10,13 @@ from zoneinfo import ZoneInfo
 
 
 PROJECT_SUBJECT = "הפעלת החברה הרב־סוכנית — ביצוע ובקרת תוצאה"
-PROJECT_REQUEST = re.compile(r"\[ashbel-project-review:([0-9a-f]{32})(?::(deal-priorities))?\]")
+PROJECT_REQUEST = re.compile(r"\[ashbel-project-review:([0-9a-f]{32})(?::(deal-priorities|prospecting))?\]")
 
 def parse_project_marker(line):
     match = PROJECT_REQUEST.fullmatch(line)
     if not match:
         raise ValueError("project_request_invalid_or_ambiguous")
-    return {"request_id": match.group(1), "review_scope": "deal_priorities" if match.group(2) else "portfolio"}
+    return {"request_id": match.group(1), "review_scope": (match.group(2) or "portfolio").replace("-", "_")}
 
 
 def project_request_details(context):
@@ -214,7 +214,8 @@ def run_management_review(context, *, runtime=None, project_request=None):
                     and prior_facts.get("snapshot_sha256") == context["snapshot_sha256"]
                     and prior_facts.get("source_version") == context["source_version"]
                     and prior_facts.get("spec_revision") == spec["revision"]
-                    and prior_facts.get("project_request_id") == project_request):
+                    and prior_facts.get("project_request_id") == project_request
+                    and (review_scope != "prospecting" or prior_facts.get("request_slot") == slot)):
                 # The existing event lease and retry bound decide whether it
                 # can resume. Never create a replacement event on retry.
                 recovery_attempted = True
@@ -251,6 +252,7 @@ def run_management_review(context, *, runtime=None, project_request=None):
                 "lead_count": context["lead_count"],
                 "work_count": context["work_count"],
                 **({"project_request_id": project_request} if project_request else {}),
+                **({"request_slot": slot} if review_scope == "prospecting" else {}),
             },
         })
     except ValueError:
@@ -313,7 +315,7 @@ def run_management_review(context, *, runtime=None, project_request=None):
     # authorized business action and its readback are required for completion.
     return receipt
 
-def read_daily_management_result(*, runtime=None, clock=None):
+def read_daily_management_result(*, runtime=None, clock=None, project_event_id=None):
     """Read only today's durable scheduled event; never invoke discovery or a retry.
 
     A provider/scheduler failure is not a zero-lead outcome. Expose the
@@ -329,7 +331,17 @@ def read_daily_management_result(*, runtime=None, clock=None):
     try:
         if runtime is None:
             from services.business_events import runtime
-        event = runtime.get_source_event("scheduled_management", f"daily-plan:{slot}")
+        if project_event_id is not None:
+            event = runtime.get_event(project_event_id)
+            facts = (event or {}).get("facts") or {}
+            if (not event or event.get("source") != "scheduled_management"
+                    or facts.get("review_scope") != "prospecting"
+                    or not re.fullmatch(r"[0-9a-f]{32}", str(facts.get("project_request_id") or ""))
+                    or event.get("source_event_id") != f"project-review:{facts['project_request_id']}"
+                    or facts.get("request_slot") != slot):
+                return result
+        else:
+            event = runtime.get_source_event("scheduled_management", f"daily-plan:{slot}")
     except Exception:
         return {**result, "status": "receipt_unavailable"}
     if not event:

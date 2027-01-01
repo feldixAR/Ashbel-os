@@ -201,13 +201,14 @@ def _invoke_claimed(job_id, slot, callback, *, recovery_from=None):
             log.exception('[Scheduler] claim result unavailable job=%s slot=%s', job_id, slot)
 
 
-def log_daily_aggregate(slot):
+def log_daily_aggregate(slot, *, project_event_id=None):
     """Privacy-safe receipt from the persisted event, not model/CRM data."""
     try:
         from scheduler.management_review import read_daily_management_result
         from zoneinfo import ZoneInfo
         stamp = datetime.datetime.fromisoformat(slot).replace(tzinfo=ZoneInfo('Asia/Jerusalem'))
-        result = read_daily_management_result(clock=stamp)
+        result = (read_daily_management_result(clock=stamp, project_event_id=project_event_id)
+                  if project_event_id else read_daily_management_result(clock=stamp))
         # Fixed codes only: arbitrary provider/customer text is never logged.
         statuses = {'not_recorded', 'not_verified', 'receipt_unavailable', 'analyzed',
                     'pending', 'blocked', 'failed', 'review_required', 'screened_read_only',
@@ -217,7 +218,8 @@ def log_daily_aggregate(slot):
                     'provider_checked', 'qa_verified_advice_only', 'unverified',
                     'direct_scan_partial_no_qualified', 'direct_sources_checked_no_qualified',
                     'direct_sources_discovered', 'revalidated_sources_new_discovery_blocked',
-                    'focused_no_new_material_evidence', 'focused_receipt_reused_no_new_scan'}
+                    'focused_no_new_material_evidence', 'focused_receipt_reused_no_new_scan',
+                    'not_applicable', 'processing', 'retry', 'dead_letter'}
         reasons = {'governing_spec_unavailable', 'business_execution_not_verified',
                    'openai_pilot_lifetime_limit', 'public_research_direct_evidence_preferred',
                    'public_research_unavailable', 'focused_receipt_reused_no_new_scan',
@@ -225,7 +227,10 @@ def log_daily_aggregate(slot):
                    'direct_sources_unavailable', 'no_previous_source_evidence',
                    'source_access_unavailable', 'no_new_qualified_candidates',
                    'public_research_time_budget_exhausted', 'direct_sources_checked_no_qualified',
-                   'direct_scan_partial_no_qualified'}
+                   'direct_scan_partial_no_qualified', 'non_workday', 'prospecting_request_expired',
+                   'public_research_areas_not_configured', 'public_research_requested_area_outside_configured_scope',
+                   'public_research_source_focus_direct_only', 'public_task_projection_unverified',
+                   'management_audit_rejected', 'public_research_disabled'}
         def code(v, allowed):
             return v if isinstance(v,str) and v in allowed else ('unclassified' if v else None)
         def count(v):
@@ -243,14 +248,16 @@ def log_daily_aggregate(slot):
                           'ready_count':sum(r.get('revenue_axis')==axis and r.get('ready_for_approval') is True
                                             for r in candidates if isinstance(r,dict))
                                         if 'candidates' in result else None}
-        payload = {'slot':slot,'event_id':event_id,'status':code(result.get('status'),statuses),
+        payload = {'slot':slot,'scope':'project_prospecting' if project_event_id else 'daily_plan','event_id':event_id,'status':code(result.get('status'),statuses),
                    'research_status':code(result.get('research_status'),statuses),
                    'research_reason':code(result.get('research_reason'),reasons),
                    'verified_new_leads':count(result.get('verified_new_leads')),
                    'verified_open_rfqs':count(result.get('verified_open_rfqs')),
                    'qa_passed':result.get('qa_passed') is True,'axes':axes,
                    'business_acceptance':False}
-        log.warning('[Scheduler] daily_business_aggregate %s',json.dumps(payload,sort_keys=True))
+        if not project_event_id or event_id is not None:
+            log.warning('[Scheduler] %s %s', 'project_business_aggregate' if project_event_id else 'daily_business_aggregate',
+                        json.dumps(payload,sort_keys=True))
     except Exception:
         log.warning('[Scheduler] daily_business_aggregate_unavailable slot=%s',slot)
 

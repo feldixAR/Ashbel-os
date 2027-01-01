@@ -388,7 +388,10 @@ class DepartmentExpert(BaseAgent):
             if any(d.get('mode') != 'native_deterministic' for d in departments.values()):
                 violations.append('unproven_agent_mode')
             if event.get('source') == 'scheduled_management':
-                if set(departments) != set(management_roles(context)):
+                expected_roles = management_roles(context)
+                if facts.get("review_scope") == "prospecting" and facts.get("project_request_id"):
+                    expected_roles = roles_for(event["event_type"], "prospecting")
+                if set(departments) != set(expected_roles):
                     violations.append('management_role_coverage_mismatch')
             elif event['event_type'] == 'quote.received':
                 if not set(roles_for(event['event_type'])).issubset(departments):

@@ -1258,3 +1258,87 @@ def test_previous_public_review_due_survives_days_and_ignores_unverified_history
                 "ceo_decision":{"public_opportunity_tasks":[{"id":task_id if passed else "c"*64,
                                                              "internal_due":day}]}}
     assert rt._previous_public_task_dates("2030-04-05")=={task_id:"2030-04-01"}
+
+def test_explicit_project_prospecting_on_friday_uses_all_axes_without_authorizing_writes(monkeypatch, caplog):
+    from scheduler.management_review import PROJECT_SUBJECT, run_management_review
+    from services.integrations import business_source, governing_spec
+    from services.business_events import openai_responses
+    rid = "d" * 32
+    friday = dt.datetime(2027,1,1,8,tzinfo=dt.timezone.utc)
+    monkeypatch.setattr(rt, "now", lambda: friday)
+    monkeypatch.setenv("ASHBEL_OPENAI_PILOT_RESEARCH_ENABLED", "true")
+    monkeypatch.setenv("ASHBEL_OPPORTUNITY_AREAS", "אריאל,פתח תקווה")
+    monkeypatch.setenv("ASHBEL_PROJECT_REVIEW_WRITE_REQUEST_ID", rid)
+    monkeypatch.setenv("ASHBEL_AI_SPECIALISTS_ENABLED", "false")
+    source = context()
+    source.update(spreadsheet_id="synthetic", fetched_at=friday.isoformat(),
+        as_of_date_il="2027-01-01", source_freshness="verified_same_version", source_version="10",
+        source_coverage={name: {"sha256":"digest","range_count":2}
+                         for name in ("לידים","תור עבודה","לוח בקרה")},
+        lead_review={"identified_records":1,"active_unclosed_records":1,"missing_next_action":0,
+                     "missing_followup_date":0,"dated_due_today":0,"dated_overdue":0})
+    source["actions"].append({"subject":PROJECT_SUBJECT,"kind":"internal","disposition":"actionable",
+        "action":f"private arbitrary text\n[ashbel-project-review:{rid}:prospecting]",
+        "blocked_reasons":[],"due_date":None,"evidence":{"range":"'תור עבודה'!A13:H13"}})
+    spec = {"health":"read_ok","revision":"v1"}
+    monkeypatch.setattr(business_source,"project_request_probe",lambda:{"status":"request",
+        "request_id":rid,"review_scope":"prospecting"})
+    monkeypatch.setattr(business_source,"load_business_context",lambda:source)
+    monkeypatch.setattr(governing_spec,"load_governing_spec",lambda:spec)
+    scan=Mock(return_value={"status":"blocked","reason":"openai_pilot_lifetime_limit",
+        "revenue_axis_coverage":{a:{"status":"research_blocked","reason":"openai_pilot_lifetime_limit"}
+                                 for a in ("private_homes","residential_buildings","referral_partners")}})
+    monkeypatch.setattr(openai_responses,"screen_live_opportunities",scan)
+    daily=run_management_review({**source,"governing_spec":spec})
+    daily_event=rt.get_event(daily["event_id"])
+    assert daily_event["output"]["public_opportunity_research"]=={"status":"not_applicable","reason":"non_workday"}
+    scan.assert_not_called()
+    result=rt.poll_source_and_process(request_only=True)
+    receipt=result["project_review"]
+    stored=rt.get_event(receipt["event_id"])
+    assert stored["status"]=="analyzed", stored
+    assert stored["facts"]["review_scope"]=="prospecting"
+    assert stored["facts"]["request_slot"]=="2027-01-01"
+    assert "owner_question" not in stored["facts"]
+    assert stored["output"]["external_execution"] is False
+    assert stored["output"]["source_writeback"]["status"]=="not_attempted"
+    scan.assert_called_once()
+    assert scan.call_args.args[1]==["אריאל","פתח תקווה"]
+    assert scan.call_args.kwargs["axis"]=="all"
+    assert "project_business_aggregate" in caplog.text
+    assert "private arbitrary text" not in caplog.text
+    assert rt.poll_source_and_process(request_only=True)["project_review"]["event_id"]==receipt["event_id"]
+    assert scan.call_count==1
+    assert rt.get_event(daily["event_id"])["output"]==daily_event["output"]
+    # Cross-day replay of the same marker is receipt-only, not a second run.
+    source["as_of_date_il"]="2027-01-02"
+    source["fetched_at"]="2027-01-02T08:00:00+00:00"
+    monkeypatch.setattr(rt,"now",lambda:dt.datetime(2027,1,2,8,tzinfo=dt.timezone.utc))
+    assert rt.poll_source_and_process(request_only=True)["project_review"]["status"]=="already_recorded"
+    assert scan.call_count==1
+
+
+def test_project_prospecting_rejects_stale_or_unverified_event_before_scan(monkeypatch):
+    from scheduler.management_review import PROJECT_SUBJECT
+    from services.business_events import openai_responses
+    scan=Mock()
+    monkeypatch.setattr(openai_responses,"screen_live_opportunities",scan)
+    source=context()
+    now=dt.datetime(2027,1,2,8,tzinfo=dt.timezone.utc)
+    monkeypatch.setattr(rt,"now",lambda:now)
+    source.update(spreadsheet_id="synthetic",as_of_date_il="2027-01-02")
+    rid="e"*32
+    data=envelope(f"project-review:{rid}")
+    data.update(source="scheduled_management",source_ref="synthetic",event_type="source.snapshot",
+                occurred_at="2027-01-01T08:00:00+00:00",
+                facts={"project_request_id":rid,"review_scope":"prospecting","request_slot":"2027-01-01"})
+    a=rt.ingest_event(data)["id"]
+    assert rt.process_event(a,context=source)["reason"]=="project_request_not_verified"
+    rid="f"*32
+    source["actions"].append({"subject":PROJECT_SUBJECT,"kind":"internal","disposition":"actionable",
+                              "action":f"[ashbel-project-review:{rid}:prospecting]"})
+    data["source_event_id"]=f"project-review:{rid}"
+    data["facts"]["project_request_id"]=rid
+    b=rt.ingest_event(data)["id"]
+    assert rt.process_event(b,context=source)["reason"]=="prospecting_request_expired"
+    scan.assert_not_called()

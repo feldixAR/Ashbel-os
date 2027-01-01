@@ -421,6 +421,8 @@ def test_explicit_marketing_pause_overrides_confirmed_capacity():
 @pytest.mark.parametrize("action,expected", [
     ("existing task", "idle"),
     ("existing task\n[ashbel-project-review:" + "a" * 32 + "]", "request"),
+    ("[ashbel-project-review:" + "a" * 32 + ":prospecting]", "request"),
+    ("[ashbel-project-review:" + "a" * 32 + ":prospecting] send", "blocked"),
     ("[ashbel-project-review:" + "a" * 32 + "]\n[ashbel-project-review:" + "b" * 32 + "]", "blocked"),
 ])
 def test_project_probe_is_only_a_small_routing_hint(monkeypatch, action, expected):
